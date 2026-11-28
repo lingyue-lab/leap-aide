@@ -51,6 +51,53 @@ _REASONING_SEP_MARK = "<|reasoning_sep|>"
 _MAX_TOOL_OUTPUT_CHARS = 50 * 1024  # 50 KB
 
 
+def _estimate_turn_tokens(text: str) -> int:
+    """Estimate the token count of the turn's accumulated text.
+
+    The provider's exact usage is only available on the final stream chunk,
+    so a live count can only ever be an estimate.  We reuse the Hermes Agent
+    SDK's estimator instead of shipping a second copy of the heuristic:
+    ASCII text is ~4 chars/token, CJK/Hangul/Kana ~1 char/token.
+
+    The SDK is imported lazily (inside the function) because it is only
+    importable after the agent directory has been added to sys.path.
+    """
+    if not text:
+        return 0
+    try:
+        from agent.model_metadata import estimate_tokens_rough
+    except Exception:
+        # SDK not bootstrapped yet — fall back to the ASCII rule.
+        return (len(text) + 3) // 4
+    return estimate_tokens_rough(text)
+
+
+def _build_metering_payload(stats: dict, stream_id: str, reasoning_text: str) -> dict:
+    """Add this turn's estimated token counts to a `metering` payload.
+
+    The counts are ESTIMATES — the provider's exact usage only arrives on the
+    final stream chunk — and they are cumulative across the turn's assistant
+    messages.  They are read from the two accumulators the streaming closure
+    already maintains: ``STREAM_PARTIAL_TEXT[stream_id]`` (assistant text) and
+    the caller's ``reasoning_text`` (reasoning text).
+
+    Only the live, throttled emitter calls this helper.  The 1 Hz ticker and
+    the post-``done`` snapshot deliberately omit the counts (the turn is over,
+    and the ticker has no access to the turn's text); the frontend tolerates
+    their absence by keeping the last known value.
+
+    This lives at module level, rather than inline in the streaming closure,
+    so the "the counts must be on this payload" contract is unit-testable:
+    a scope or ordering bug inside the closure would otherwise pass a
+    source-text assertion unnoticed.
+    """
+    stats['output_tokens'] = _estimate_turn_tokens(
+        STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
+    )
+    stats['reasoning_tokens'] = _estimate_turn_tokens(reasoning_text)
+    return stats
+
+
 def _truncate_tool_output(text, max_chars: int = _MAX_TOOL_OUTPUT_CHARS):
     """Cap a tool result string for the SSE `tool_complete` event payload.
 
@@ -1573,7 +1620,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 _metering_last_emit[0] = now
                 stats = meter().get_stats()
                 stats['session_id'] = stream_id
-                put('metering', stats)
+                # The payload builder runs as the `put` argument, so the
+                # estimated counts are always computed before the event is
+                # emitted (#20).  Only this live emitter carries them; the
+                # 1 Hz ticker and the post-done snapshot deliberately omit
+                # them, and the frontend tolerates their absence.
+                put('metering', _build_metering_payload(stats, stream_id, _reasoning_text))
 
             def on_token(text):
                 try:
