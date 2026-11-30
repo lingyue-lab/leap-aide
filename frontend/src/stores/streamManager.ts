@@ -37,6 +37,8 @@ export interface SessionStreamState {
   completedAt: number | null;
   /** Error message if stream ended with an error */
   error: string | null;
+  /** Estimated output tokens generated so far in the current turn (live). */
+  liveTokens: number;
   /** Number of messages before the current stream started (used to identify new messages for timestamp POST) */
   initialMessageCount: number;
 }
@@ -227,6 +229,62 @@ function _updateToolMessage(messages: Message[], toolCallId: string, updates: Pa
   );
 }
 
+/**
+ * Attach the live token estimate to the message that is currently being
+ * generated, and clear it from every other message.
+ *
+ * Ownership rule: walk the message list BACKWARDS and stop at the first
+ * message with `_live === true` (assistant or tool).  Backwards matters:
+ * a finished assistant message keeps `_live === true` forever, so a
+ * forward scan would attach the count to the oldest assistant row instead
+ * of the one being generated right now.
+ *
+ * Reference stability: messages that need no change are returned as-is, and
+ * when nothing changed at all the original array is returned — the store
+ * compares `updated.messages !== state.messages` and would otherwise
+ * re-render on every 100 ms metering event.
+ */
+function _attachLiveTokens(messages: Message[], tokens: number): Message[] {
+  // Find the owner first, scanning backwards.
+  let ownerIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m._live === true && (m.role === 'assistant' || m.role === 'tool')) {
+      ownerIndex = i;
+      break;
+    }
+  }
+  let changed = false;
+  const next = messages.map((m, i) => {
+    if (i === ownerIndex) {
+      if (m._live_tokens === tokens) return m;
+      changed = true;
+      return { ...m, _live_tokens: tokens };
+    }
+    if (m._live_tokens !== undefined) {
+      changed = true;
+      const copy = { ...m };
+      delete copy._live_tokens;
+      return copy;
+    }
+    return m;
+  });
+  return changed ? next : messages;
+}
+
+/** Clear the live token estimate from every message. */
+function _clearLiveTokens(messages: Message[]): Message[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m._live_tokens === undefined) return m;
+    changed = true;
+    const copy = { ...m };
+    delete copy._live_tokens;
+    return copy;
+  });
+  return changed ? next : messages;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
@@ -286,6 +344,7 @@ export async function reconnectStream(
     completedAt: null,
     error: null,
     // Reconnect: all existing messages are already in the backend.
+    liveTokens: 0,
     initialMessageCount: existingMessages.length,
   });
 
@@ -370,6 +429,7 @@ export async function startSessionStream(sessionId: string, streamId?: string): 
     streaming: true,
     completedAt: null,
     error: null,
+    liveTokens: 0,
     initialMessageCount: seedMessages.length,
   });
 
@@ -633,6 +693,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
         streaming: false,
         completedAt: Date.now(),
         lastUsage: data.usage || null,
+        liveTokens: 0,
+        messages: _clearLiveTokens(s.messages),
         ...(doneFailed ? { error: String(data.summary || 'Subagent task failed') } : {}),
       });
       if (doneFailed) {
@@ -693,6 +755,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errorMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errorMsg,
+        liveTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -706,6 +769,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,
+        liveTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -721,7 +785,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       _dismissCompressing(sessionId);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(),
-        messages: [...s.messages, { role: 'assistant', content: '*Task cancelled.*', timestamp: Date.now() / 1000 }],
+        liveTokens: 0,
+        messages: _clearLiveTokens([...s.messages, { role: 'assistant', content: '*Task cancelled.*', timestamp: Date.now() / 1000 }]),
       });
       _notifyImmediate(sessionId);
       window.dispatchEvent(new CustomEvent('bg-stream-done', { detail: { sessionId, streamId: s.streamId } }));
@@ -801,9 +866,16 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       break;
     }
 
-    case 'metering':
-      // Metering events are for token usage tracking — silently ignore
+    case 'metering': {
+      const tokens = Number(data?.output_tokens);
+      // The 1 Hz ticker and the post-done snapshot carry no counts — keep
+      // the last known value instead of resetting it to zero.
+      if (!Number.isFinite(tokens)) break;
+      const messages = _attachLiveTokens(s.messages, tokens);
+      _sessionStates.set(sessionId, { ...s, liveTokens: tokens, messages });
+      _notifyThrottled(sessionId);
       break;
+    }
 
     case 'phase':
       // Phase events indicate agent execution phases — silently ignore

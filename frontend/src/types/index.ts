@@ -104,6 +104,8 @@ export interface Message {
   timestamp?: number;
   timestamp__webui?: number;        // WebUI display timestamp captured during streaming (Unix seconds)
   _live?: boolean;
+  /** Estimated output tokens generated so far in the current turn (live estimate, not provider usage). */
+  _live_tokens?: number;
   attachments?: string[];
   reasoning?: string;
   tool_call_id?: string;
