@@ -117,7 +117,15 @@ describe('ChatMessages — live token count rendering', () => {
     ];
     const { container } = render(<ChatMessages messages={messages} streaming />);
     const badges = container.querySelectorAll('.live-token-count');
-    expect(badges.length).toBeLessThanOrEqual(1);
+    // Exactly one — `<= 1` would also pass on zero, which is precisely the
+    // state the C1/C2 defects produced (no badge at all).
+    expect(badges.length).toBe(1);
+    expect(badges[0].textContent).toBe('≈42');
+    // The in-flight (last) row owns it, not the stale assistant row above.
+    expect(container.querySelectorAll('[data-msg-idx="0"] .live-token-count')).toHaveLength(0);
+    const owner = badges[0].closest('.msg-row');
+    expect(owner?.classList.contains('tool-message')).toBe(true);
+    expect(container.querySelector('[data-msg-idx="1"] .live-token-count')).toBe(badges[0]);
   });
 
   it('shows the count on the tool card while the tool is running', () => {
@@ -137,6 +145,20 @@ describe('ChatMessages — live token count rendering', () => {
     ];
     const { container } = render(<ChatMessages messages={messages} streaming={false} />);
     expect(container.querySelector('.live-token-count')).toBeNull();
+  });
+
+  it('shows the count on the reasoning card of a reasoning-only turn', () => {
+    // ChatMessages derives thinkingText itself via extractThinkingText, so the
+    // fixture is a real <think> body — not a thinkingText prop — which is the
+    // shape the backend produces while the model is still reasoning.
+    const messages: Message[] = [
+      { role: 'assistant', content: '<think>reasoning trace</think>', _live: true, _live_tokens: 42 },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming />);
+    const badges = container.querySelectorAll('.live-token-count');
+    expect(badges.length).toBe(1);
+    expect(badges[0].textContent).toBe('≈42');
+    expect(badges[0].closest('.collapse-card--reasoning')).not.toBeNull();
   });
 
   it('shows no count on a plain assistant text message', () => {

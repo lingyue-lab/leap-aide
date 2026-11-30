@@ -109,6 +109,43 @@ describe('streamManager — live token count attribution', () => {
     expect(withCount[0]._live_tokens).toBe(60);
   });
 
+  it('moves the count onto the tool row at the tool event, with no metering', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
+
+    // The backend sends no count-carrying metering while a tool executes —
+    // only the 1 Hz ticker, which carries no counts — so attribution has to
+    // happen on the tool event itself.
+    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
+
+    const withCount = rowsWithCount();
+    expect(withCount).toHaveLength(1);
+    expect(withCount[0].role).toBe('tool');
+    expect(withCount[0].tool_call_id).toBe('t1');
+    expect(withCount[0]._live_tokens).toBe(42);
+  });
+
+  it('removes the count from the finished tool row with no metering', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
+    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
+    expect(rowsWithCount()[0].role).toBe('tool');
+
+    StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'done' });
+
+    const toolRow = messagesOf().find((m) => m.role === 'tool')!;
+    expect(toolRow._live).toBe(false);
+    // `_live: false` alone is not enough: the render gate never reads it.
+    expect(toolRow._live_tokens).toBeUndefined();
+    // The count is not lost — it returns to the still-live assistant row.
+    const withCount = rowsWithCount();
+    expect(withCount).toHaveLength(1);
+    expect(withCount[0].role).toBe('assistant');
+    expect(withCount[0]._live_tokens).toBe(42);
+  });
+
   it('never puts the count on a historical assistant row', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});

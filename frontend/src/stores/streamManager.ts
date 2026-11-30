@@ -643,7 +643,14 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const newToolCall: ToolCall = {
         name: data.name, tid, args: data.args || {}, snippet: '', done: false, preview: data.preview || '',
       };
-      _sessionStates.set(sessionId, { ...s, messages: msgs, toolCalls: [...s.toolCalls, newToolCall] });
+      // Move the live count onto the new tool row now: while the tool runs the
+      // only metering events are the count-less 1 Hz tickers, so no later
+      // event would re-attribute it before the tool finishes.
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _attachLiveTokens(msgs, s.liveTokens),
+        toolCalls: [...s.toolCalls, newToolCall],
+      });
       _notifyImmediate(sessionId);
       break;
     }
@@ -658,7 +665,14 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const toolCalls = s.toolCalls.map((tc) =>
         tc.tid === tid ? { ...tc, snippet: output.substring(0, 200), done: true, duration: data.duration, is_error: data.is_error } : tc
       );
-      _sessionStates.set(sessionId, { ...s, messages: msgs, toolCalls });
+      // `_live: false` stops the finished row from being the owner, but the
+      // count itself must leave it too — the render gate does not consult
+      // `_live`. Re-attributing hands it back to the live assistant row.
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _attachLiveTokens(msgs, s.liveTokens),
+        toolCalls,
+      });
       _notifyImmediate(sessionId);
       break;
     }

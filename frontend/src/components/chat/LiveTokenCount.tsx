@@ -2,9 +2,9 @@ import { useTranslation } from 'react-i18next';
 
 /**
  * Format an estimated token count the same way the repo already formats
- * approximate token counts (CompressionCard.fmtTokens): ≈N, or ≈NK above
- * 1000. The ≈ prefix is what marks the number as an estimate rather than
- * the provider's exact usage.
+ * approximate token counts (CompressionCard.fmtTokens): ≈N below 1000, ≈NK
+ * at or above 1000. The ≈ prefix is what marks the number as an estimate
+ * rather than the provider's exact usage.
  */
 export function formatLiveTokens(n: number): string {
   if (n >= 1000) return `≈${Math.round(n / 1000)}K`;
