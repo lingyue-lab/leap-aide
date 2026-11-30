@@ -2,21 +2,26 @@
  * sessionSeen — Unified "mark session as seen" with msg_count dedup.
  *
  * All trigger points (click, scroll, focus, auto-read) call `markSessionSeen()`.
- * The function tracks `lastSentMsgCount` per session and skips the API call
- * when the count hasn't changed, avoiding redundant network requests.
+ * The local store update ALWAYS runs — it is the action that clears the unread
+ * badge. The per-session `lastSentMsgCount` map only guards the NETWORK
+ * request: it skips the API call when the count has not changed, but it never
+ * prevents the local update. Otherwise a stale push that rolled the read
+ * position back would leave the badge permanently stuck.
  */
 import { useSessionStore } from '@/stores/useSessionStore';
 import { sessionService } from '@/services/api';
 import { ts } from '@/utils/logTs';
 
-/** Per-session msg_count already sent to the backend. */
+/** Per-session msg_count already persisted to the backend. */
 const lastSentMsgCount = new Map<string, number>();
 
 /**
  * Mark a session as seen (clear unread badge).
  *
- * Dedup: skips the API call when `msg_count` equals the last sent value.
- * Optimistic: updates the store immediately before the network round-trip.
+ * Optimistic: the local store read position is always advanced to
+ * `message_count` before the network round-trip.
+ * Dedup: guards the network request only — the API call is skipped when
+ * `msg_count` equals the last value already sent to the backend.
  */
 export function markSessionSeen(sessionId: string): void {
   const sessions = useSessionStore.getState().sessions;
@@ -29,12 +34,6 @@ export function markSessionSeen(sessionId: string): void {
   // No unread messages — nothing to do
   if (msgCount <= lastSeen) return;
 
-  // Already sent this exact count — skip
-  if (lastSentMsgCount.get(sessionId) === msgCount) {
-    console.debug(`[${ts()}] [SessionSeen] skipped (dedup)`, { sessionId: sessionId.slice(0, 12), msgCount });
-    return;
-  }
-
   console.debug(`[${ts()}] [SessionSeen] marking seen`, {
     sessionId: sessionId.slice(0, 12),
     msgCount,
@@ -42,8 +41,16 @@ export function markSessionSeen(sessionId: string): void {
     unread: msgCount - lastSeen,
   });
 
-  // Optimistic update
+  // Optimistic update — ALWAYS runs. The local update is what clears the
+  // badge; "this count was already sent" must never skip it, otherwise a
+  // stale push that rolled the read position back becomes permanent.
   useSessionStore.getState().updateSessionLastSeen(sessionId, msgCount);
+
+  // Dedup guards the NETWORK request only.
+  if (lastSentMsgCount.get(sessionId) === msgCount) {
+    console.debug(`[${ts()}] [SessionSeen] skipped network (dedup)`, { sessionId: sessionId.slice(0, 12), msgCount });
+    return;
+  }
   lastSentMsgCount.set(sessionId, msgCount);
 
   // Persist to backend (fire-and-forget)
