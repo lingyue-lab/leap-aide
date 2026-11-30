@@ -4,14 +4,13 @@ import { useSessionStore } from '@/stores/useSessionStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { resolveWorkspaceDisplay } from '@/hooks/useWorkspaceDisplay';
+import { useDelegateChildren } from '@/hooks/useDelegateChildren';
 import SessionItem from './SessionItem';
 import CustomScrollbar from '@/components/common/CustomScrollbar';
 import SessionSearchModal from '@/components/common/SessionSearchModal';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import { Icon } from '@/components/common/Icons';
 import M3Dialog from '@/components/common/M3Dialog';
-import type { DelegateChildSession } from '@/types';
-
 
 export default function SessionList() {
   const { t } = useTranslation('common');
@@ -88,57 +87,12 @@ export default function SessionList() {
     return map;
   }, [filteredSessions]);
 
-  // Delegate children map (lazy-loaded when expanded)
-  const [delegateChildrenMap, setDelegateChildrenMap] = useState<Map<string, DelegateChildSession[]>>(new Map());
-
-  const loadDelegateChildren = useCallback(async (sessionId: string) => {
-    if (delegateChildrenMap.has(sessionId)) return;
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}/children`);
-      const data = await res.json();
-      setDelegateChildrenMap(prev => {
-        const next = new Map(prev);
-        next.set(sessionId, data.children || []);
-        return next;
-      });
-    } catch {
-      // non-fatal
-    }
-  }, [delegateChildrenMap]);
-
-  // Re-fetch children for every currently-expanded parent when the backend
-  // reports a delegate-children change (child added, completed, or deleted).
-  // Without this, stale child IDs — e.g. from a delegation that was dropped
-  // and rolled back out of state.db — stay cached forever and 404 on click.
-  const refreshDelegateChildren = useCallback(async (parentIds: string[]) => {
-    await Promise.all(parentIds.map(async (pid) => {
-      try {
-        const res = await fetch(`/api/sessions/${pid}/children`);
-        if (!res.ok) return;
-        const data = await res.json();
-        setDelegateChildrenMap(prev => {
-          const next = new Map(prev);
-          next.set(pid, data.children || []);
-          return next;
-        });
-      } catch {
-        // non-fatal
-      }
-    }));
-  }, []);
-
-  useEffect(() => {
-    if (delegateChildrenVersion === 0) return;
-    const parentIds = Array.from(delegateChildrenMap.keys());
-    if (parentIds.length > 0) {
-      refreshDelegateChildren(parentIds);
-    }
-    // Intentionally omit delegateChildrenMap — it's read fresh each time the
-    // version bumps; including it would re-run this effect on every fetch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [delegateChildrenVersion]);
-
-
+  // Delegate children are lazy-loaded when a parent is expanded and refreshed
+  // whenever notifyManager bumps delegateChildrenVersion (child added,
+  // completed, or deleted). The hook coalesces overlapping refreshes so an
+  // in-flight first fetch cannot drop a child that spawns meanwhile.
+  const { childrenByParent: delegateChildrenMap, load: loadDelegateChildren } =
+    useDelegateChildren(delegateChildrenVersion);
 
   // All sessions (WebUI + gateway/CLI), excluding archived compaction snapshots
   // and subagent sessions.  Deduplicate by session_id — race conditions between
