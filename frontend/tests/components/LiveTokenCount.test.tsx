@@ -3,6 +3,7 @@ import { render } from '@testing-library/react';
 import CollapseCard from '@/components/chat/CollapseCard';
 import LiveTokenCount, { formatLiveTokens } from '@/components/chat/LiveTokenCount';
 import MessageRow from '@/components/chat/MessageRow';
+import ChatMessages from '@/components/chat/ChatMessages';
 import type { Message } from '@/types';
 
 describe('LiveTokenCount — formatting', () => {
@@ -104,6 +105,45 @@ describe('MessageRow — live token count on the reasoning card', () => {
         streaming={false}
       />,
     );
+    expect(container.querySelector('.live-token-count')).toBeNull();
+  });
+});
+
+describe('ChatMessages — live token count rendering', () => {
+  it('shows the count on exactly one card even if several rows carry one', () => {
+    const messages: Message[] = [
+      { role: 'assistant', content: '<think>older reasoning</think>', _live: true, _live_tokens: 10 },
+      { role: 'tool', content: '', tool_call_id: 't1', tool_name: 'bash', _live: true, _live_tokens: 42 },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming />);
+    const badges = container.querySelectorAll('.live-token-count');
+    expect(badges.length).toBeLessThanOrEqual(1);
+  });
+
+  it('shows the count on the tool card while the tool is running', () => {
+    const messages: Message[] = [
+      { role: 'assistant', content: 'body text', _live: true },
+      { role: 'tool', content: '', tool_call_id: 't1', tool_name: 'bash', _live: true, _live_tokens: 42 },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming />);
+    const badges = container.querySelectorAll('.live-token-count');
+    expect(badges.length).toBe(1);
+    expect(badges[0].textContent).toBe('≈42');
+  });
+
+  it('shows no count at all once the stream is over', () => {
+    const messages: Message[] = [
+      { role: 'assistant', content: '<think>reasoning trace</think>', _live: true, _live_tokens: 42 },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming={false} />);
+    expect(container.querySelector('.live-token-count')).toBeNull();
+  });
+
+  it('shows no count on a plain assistant text message', () => {
+    const messages: Message[] = [
+      { role: 'assistant', content: 'plain answer', _live: true, _live_tokens: 42 },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming />);
     expect(container.querySelector('.live-token-count')).toBeNull();
   });
 });

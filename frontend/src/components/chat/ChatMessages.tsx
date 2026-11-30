@@ -269,6 +269,7 @@ const ChatMessages = React.memo(forwardRef<HTMLDivElement, ChatMessagesProps>(
                         toolCalls={displayToolCalls}
                         streaming={streaming}
                         isStreaming={streaming && i === sortedMessages.length - 1}
+                        isCurrentMessage={i === sortedMessages.length - 1}
                         onFileOpen={onFileOpen}
                         thinkingText={thinkingText}
                       />
@@ -294,6 +295,7 @@ const ChatMessages = React.memo(forwardRef<HTMLDivElement, ChatMessagesProps>(
                             toolCalls={displayToolCalls}
                         streaming={streaming}
                             isStreaming={false}
+                            isCurrentMessage={j === sortedMessages.length - 1}
                             onFileOpen={onFileOpen}
                           />
                         </div>
@@ -314,6 +316,7 @@ const ChatMessages = React.memo(forwardRef<HTMLDivElement, ChatMessagesProps>(
                         toolCalls={displayToolCalls}
                         streaming={streaming}
                         isStreaming={false}
+                        isCurrentMessage={i === sortedMessages.length - 1}
                         onFileOpen={onFileOpen}
                       />
                     </div>
@@ -348,6 +351,7 @@ const ChatMessages = React.memo(forwardRef<HTMLDivElement, ChatMessagesProps>(
                           toolCalls={displayToolCalls}
                           streaming={streaming}
                           isStreaming={false}
+                          isCurrentMessage={i === sortedMessages.length - 1}
                           onFileOpen={onFileOpen}
                         />
                       </div>
