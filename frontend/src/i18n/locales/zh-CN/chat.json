@@ -61,5 +61,8 @@
     "high": "高",
     "xhigh": "极高",
     "unsupported": "此模型不支持扩展思考"
+  },
+  "liveTokens": {
+    "tooltip": "本轮已生成的 Output Token 估算数（近似值，非服务商精确用量）"
   }
 }

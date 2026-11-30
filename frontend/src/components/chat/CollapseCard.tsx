@@ -13,6 +13,8 @@ export interface CollapseCardProps {
   snippet?: ReactNode;
   /** Extra header content (duration, steer badge, spinner, time). */
   extra?: ReactNode;
+  /** Trailing header content rendered just before the chevron (e.g. live token count). */
+  trailing?: ReactNode;
   /** Color variant; defaults to 'tool'. */
   tone?: CollapseTone;
   defaultExpanded?: boolean;
@@ -31,6 +33,7 @@ export default function CollapseCard({
   title,
   snippet,
   extra,
+  trailing,
   tone = 'tool',
   defaultExpanded = false,
   className,
@@ -51,6 +54,7 @@ export default function CollapseCard({
         {extra}
         {snippet && <span className="collapse-card-snippet">{snippet}</span>}
         <span className="collapse-card-spacer" />
+        {trailing}
         <ChevronRightIcon className={`collapse-card-chevron${expanded ? ' is-expanded' : ''}`} />
       </button>
       {expanded && children != null && <div className="collapse-card-body">{children}</div>}

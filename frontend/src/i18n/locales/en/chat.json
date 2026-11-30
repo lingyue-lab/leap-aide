@@ -61,5 +61,8 @@
     "high": "High",
     "xhigh": "XHigh",
     "unsupported": "This model does not support extended thinking"
+  },
+  "liveTokens": {
+    "tooltip": "Estimated output tokens generated so far in this turn (approximate, not the provider's exact usage)"
   }
 }
