@@ -97,6 +97,13 @@ async function _loadBaseline(): Promise<void> {
       StreamManager.clearSessionStream(sid);
     }
   }
+
+  // The baseline refreshes session rows (including delegate badge counts) but
+  // not the delegate child lists themselves. Bump so any open list revalidates
+  // immediately after a reconnect: count notifications sent while the events
+  // socket was down were never delivered, so the badge and list could
+  // otherwise disagree until a manual page refresh (#113).
+  useSessionStore.getState().bumpDelegateChildrenVersion();
 }
 
 /**

@@ -87,11 +87,11 @@ export default function SessionList() {
     return map;
   }, [filteredSessions]);
 
-  // Delegate children are lazy-loaded when a parent is expanded and refreshed
-  // whenever notifyManager bumps delegateChildrenVersion (child added,
-  // completed, or deleted). The hook coalesces overlapping refreshes so an
-  // in-flight first fetch cannot drop a child that spawns meanwhile.
-  const { childrenByParent: delegateChildrenMap, load: loadDelegateChildren } =
+  // Delegate children are fetched on every expand and revalidated while the
+  // section is open. Live notifications still refresh immediately, but the
+  // list no longer depends on them: a missed event (e.g. the events socket
+  // was disconnected when a child spawned) is corrected by the next poll.
+  const { childrenByParent: delegateChildrenMap, setExpanded: setDelegateChildrenExpanded } =
     useDelegateChildren(delegateChildrenVersion);
 
   // All sessions (WebUI + gateway/CLI), excluding archived compaction snapshots
@@ -359,7 +359,7 @@ export default function SessionList() {
                       onClick={() => selectSession(session.session_id, (session as any).match_message_id ?? null)}
                       archivedChildren={archivedMap.get(session.session_id)}
                       delegateChildren={delegateChildrenMap.get(session.session_id)}
-                      onToggleDelegateChildren={loadDelegateChildren}
+                      onToggleDelegateChildren={setDelegateChildrenExpanded}
                     />
                   ))}
                 </div>
