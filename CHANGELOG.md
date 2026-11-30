@@ -16,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning and tool cards now show the estimated number of output tokens generated so far in the turn, right next to the chevron, so you can tell the agent is still working without expanding the card. The number is an **estimate** (marked with `≈`), not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream, so the figure is computed from the text generated so far. It disappears as soon as the reply is done.
+
 ### Changed
 
 - The release notes are no longer hard-wrapped: the renderer joins the changelog prose into one line per paragraph and per list item, so the notes fill the width of the release page instead of stopping at the changelog's column.

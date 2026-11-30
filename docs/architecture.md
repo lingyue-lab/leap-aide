@@ -221,6 +221,7 @@ Two extra reapers cover what a clean close does not reach:
 - The agent thread runs `AIAgent.run_conversation()`, putting token/tool/approval/done events into the queue
 - `/api/ws/events` reads events from the queue and forwards them to the browser
 - On `done`: update session messages, save to on-disk JSON
+- During streaming, the `metering` event also carries `output_tokens` and `reasoning_tokens`: **estimated** token counts for the current turn, computed from the accumulated text with the Hermes Agent SDK's own estimator. The provider's exact usage only arrives on the final chunk, so these are estimates — the chat UI currently renders the output count only, with a `≈` prefix on the collapsed reasoning and tool cards, and removes it when the turn ends.
 
 ---
 
