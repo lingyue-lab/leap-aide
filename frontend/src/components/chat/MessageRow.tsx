@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useEffect, memo } from 'react';
 import type { Message, ContentBlock, ToolCall } from '@/types';
 import { renderMarkdown } from '@/utils/markdown';
 import CollapseCard from './CollapseCard';
+import LiveTokenCount from './LiveTokenCount';
 import { ReasoningIcon, Icon } from '@/components/common/Icons';
 import { formatTimestamp } from '@/utils/time';
 
@@ -11,6 +12,8 @@ interface MessageRowProps {
   toolCalls?: ToolCall[];
   isStreaming?: boolean;
   streaming?: boolean;         // true while any stream is active (for transient indicators)
+  /** True when this message is the last one in the list (the one being generated). */
+  isCurrentMessage?: boolean;
   onFileOpen?: (path: string) => void;
   thinkingText?: string;
 }
@@ -203,13 +206,20 @@ export default MessageRow;
 
 // Inline reasoning block - rendered within a MessageRow's msg-body, collapsed by default
 // No separate msg-row or separator; reasoning is part of the same message.
-export const ReasoningBlock = memo(function ReasoningBlock({ thinkingText }: { thinkingText: string }) {
+export const ReasoningBlock = memo(function ReasoningBlock({
+  thinkingText,
+  liveTokens,
+}: {
+  thinkingText: string;
+  liveTokens?: number;
+}) {
   return (
     <CollapseCard
       tone="reasoning"
       title="reasoning"
       icon={<ReasoningIcon />}
       className="reasoning-inline"
+      trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
     >
       {thinkingText.split('<|reasoning_sep|>').map((block, idx) => (
         <div key={idx} className="reasoning-content" dangerouslySetInnerHTML={{ __html: renderMarkdown(block.trim()) }} />
@@ -528,7 +538,17 @@ function MessageTimestamp({ message }: { message: Message }) {
   return <div className="msg-timestamp">{text}</div>;
 }
 
-function ToolMessageRow({ message, messages, toolCallMap }: { message: Message; messages: Message[]; toolCallMap: Map<string, ToolCall> }) {
+function ToolMessageRow({
+  message,
+  messages,
+  toolCallMap,
+  liveTokens,
+}: {
+  message: Message;
+  messages: Message[];
+  toolCallMap: Map<string, ToolCall>;
+  liveTokens?: number;
+}) {
   const content = typeof message.content === 'string'
     ? message.content
     : '';
@@ -671,6 +691,7 @@ function ToolMessageRow({ message, messages, toolCallMap }: { message: Message; 
             <span className="tool-duration">· {formatDuration(duration * 1000)}</span>
           ) : undefined}
           snippet={question ? truncate(question, 60) : undefined}
+          trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
         >
           <div className="tool-args-block">
             <span className="tool-args-label">IN</span>
@@ -710,6 +731,7 @@ function ToolMessageRow({ message, messages, toolCallMap }: { message: Message; 
           </>
         }
         snippet={cmdSnippet ? truncate(cmdSnippet, 60) : undefined}
+        trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
       >
         <ToolCommandBlock toolName={toolName} args={commandArgs} />
         <ToolOutputBlock toolName={toolName} content={content} />
@@ -732,7 +754,7 @@ function fallbackCopy(text: string) {
   document.body.removeChild(ta);
 }
 
-function MessageRowComponent({ message, messages = [], toolCalls = [], isStreaming, streaming, thinkingText }: MessageRowProps) {
+function MessageRowComponent({ message, messages = [], toolCalls = [], isStreaming, streaming, thinkingText, isCurrentMessage }: MessageRowProps) {
   // Refs must be declared before any useEffect that references them,
   // otherwise esbuild's minifier may reorder const declarations and trigger TDZ.
   const msgBodyRef = useRef<HTMLDivElement>(null);
@@ -980,9 +1002,17 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
     });
   }, [contentHash, isStreaming]); // Re-run when streaming finishes to inject copy buttons
 
+  // The live token estimate is shown only on the message that is currently
+  // being generated: it must be the last message in the list, the stream
+  // must still be active, and this message must actually carry the count.
+  const liveTokens =
+    isCurrentMessage && streaming && message._live_tokens != null && message._live_tokens > 0
+      ? message._live_tokens
+      : undefined;
+
   // Handle tool role messages separately - after all hooks are called
   if (message.role === 'tool') {
-    return <ToolMessageRow message={message} messages={messages} toolCallMap={toolCallMap} />;
+    return <ToolMessageRow message={message} messages={messages} toolCallMap={toolCallMap} liveTokens={liveTokens} />;
   }
 
   const isQueued = !!(message._queued);
@@ -1010,7 +1040,7 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
       >
         <div className="msg-body" ref={msgBodyRef}>
           {thinkingText && (
-            <ReasoningBlock thinkingText={thinkingText} />
+            <ReasoningBlock thinkingText={thinkingText} liveTokens={liveTokens} />
           )}
           {content}
 

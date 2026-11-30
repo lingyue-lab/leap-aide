@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { render } from '@testing-library/react';
 import CollapseCard from '@/components/chat/CollapseCard';
 import LiveTokenCount, { formatLiveTokens } from '@/components/chat/LiveTokenCount';
+import MessageRow from '@/components/chat/MessageRow';
+import type { Message } from '@/types';
 
 describe('LiveTokenCount — formatting', () => {
   it('formats small counts with the ≈ prefix', () => {
@@ -48,5 +50,60 @@ describe('LiveTokenCount — rendering', () => {
     expect(el.textContent).toBe('≈42');
     expect(el.getAttribute('title')).toBeTruthy();
     expect(el.getAttribute('title')).toMatch(/estimat/i);
+  });
+});
+
+describe('MessageRow — live token count on the reasoning card', () => {
+  it('shows the count on the reasoning card when the message is the current one', () => {
+    const msg: Message = {
+      role: 'assistant',
+      content: '<think>reasoning trace</think>',
+      _live: true,
+      _live_tokens: 42,
+    };
+    const { container } = render(
+      <MessageRow
+        message={msg}
+        messages={[msg]}
+        toolCalls={[]}
+        thinkingText="reasoning trace"
+        isCurrentMessage
+        streaming
+      />,
+    );
+    expect(container.querySelector('.live-token-count')?.textContent).toBe('≈42');
+  });
+
+  it('hides the count when the message is not the current one', () => {
+    const msg: Message = {
+      role: 'assistant',
+      content: '<think>reasoning trace</think>',
+      _live: true,
+      _live_tokens: 42,
+    };
+    const { container } = render(
+      <MessageRow message={msg} messages={[msg]} toolCalls={[]} thinkingText="reasoning trace" streaming />,
+    );
+    expect(container.querySelector('.live-token-count')).toBeNull();
+  });
+
+  it('hides the count when the stream is not active', () => {
+    const msg: Message = {
+      role: 'assistant',
+      content: '<think>reasoning trace</think>',
+      _live: true,
+      _live_tokens: 42,
+    };
+    const { container } = render(
+      <MessageRow
+        message={msg}
+        messages={[msg]}
+        toolCalls={[]}
+        thinkingText="reasoning trace"
+        isCurrentMessage
+        streaming={false}
+      />,
+    );
+    expect(container.querySelector('.live-token-count')).toBeNull();
   });
 });
