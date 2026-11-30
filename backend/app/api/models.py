@@ -2051,6 +2051,16 @@ def _notify_session_event(event_type: str, session, stream_id: str = None):
     # against _metadata_message_count when set. The push-vs-DB count mismatch
     # is a known leftover (see Spec §11.3 L-1), out of scope for this change.
     _msg_count = len(snap.messages or [])
+    # A delegated subagent session is never read in the sidebar (it is read
+    # through its parent's delegate tree), so it must be pushed as fully seen:
+    # the frontend filters it out of the visible session list, so an unread
+    # push would light the Chat Panel dot with no item carrying the badge.
+    # Mirrors the frontend's own derivation (source_tag === 'subagent' or
+    # parent_session_id != null) so the push and the list filter agree.
+    _is_subagent = (
+        getattr(snap, 'source_tag', None) == 'subagent'
+        or getattr(snap, 'parent_session_id', None) is not None
+    )
     data = {
         'session_id': snap.session_id,
         'parent_session_id': snap.parent_session_id,
@@ -2068,6 +2078,10 @@ def _notify_session_event(event_type: str, session, stream_id: str = None):
         '_delegate_children_count': getattr(snap, '_delegate_children_count', 0),
         '_delegate_running_count': getattr(snap, '_delegate_running_count', 0),
     }
+    if _is_subagent:
+        # Reported as fully seen (last_seen == message_count): a delegated
+        # subagent has no sidebar item that could carry the unread badge.
+        data['last_seen_msg_count'] = _msg_count
     notify_stream.put(event_type, data)
 
 

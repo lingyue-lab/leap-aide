@@ -40,8 +40,13 @@ beforeEach(() => {
   mockedMark = vi
     .spyOn(sessionService, 'markSessionSeen')
     .mockResolvedValue({ ok: true });
-  setChatPanelActive(false);
+  // Order matters: `useSidebarPanelStore.setState` fires the store subscriber
+  // in utils/panelTabs.ts, which re-derives the chat-panel flag from
+  // `activePanel`.  The store reset must therefore come FIRST and the
+  // explicit `setChatPanelActive(false)` LAST — otherwise the subscriber
+  // would flip the flag back to TRUE and the baseline would be a no-op.
   useSidebarPanelStore.setState({ activePanel: 'chat' });
+  setChatPanelActive(false);
   useSessionStore.setState({
     sessions: [],
     currentSessionId: null,

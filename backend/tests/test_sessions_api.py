@@ -179,6 +179,85 @@ def test_archived_snapshot_row_is_fully_seen(tmp_path, monkeypatch):
     )
 
 
+def test_subagent_session_is_pushed_as_fully_seen():
+    """A delegated subagent session must be pushed as fully seen.
+
+    The frontend filters subagent sessions out of the visible session list
+    (SessionList.tsx), so an unread push would light the Chat Panel dot
+    while no session item carries the matching badge — a dot the user can
+    never clear.  A subagent is read through its parent's delegate tree,
+    so the backend pushes it with last_seen_msg_count == message_count.
+    """
+    import queue as _queue
+
+    import app.api.models as models
+    from app.api.notify_stream import notify_stream
+
+    def _pushed(session):
+        """Run _notify_session_event and return the events it published."""
+        sub = notify_stream.subscribe()
+        try:
+            models._notify_session_event('upsert_session', session)
+            events = []
+            while True:
+                try:
+                    events.append(sub.get_nowait())
+                except _queue.Empty:
+                    break
+            return events
+        finally:
+            notify_stream.unsubscribe(sub)
+
+    messages = [{"role": "user", "content": "a"},
+                {"role": "assistant", "content": "b"}]
+
+    # (1) Subagent identified by its parent link (the common case).
+    subagent = models.Session(
+        session_id="sub-1",
+        title="sub",
+        messages=messages,
+        parent_session_id="parent-1",
+        last_seen_msg_count=None,
+    )
+    events = _pushed(subagent)
+    assert len(events) == 1, f"expected one pushed event, got {events}"
+    _event, data = events[0]
+    assert data["message_count"] == 2
+    assert data["last_seen_msg_count"] == data["message_count"], (
+        "a subagent session must be pushed as fully seen, got "
+        f"last_seen_msg_count={data['last_seen_msg_count']!r}"
+    )
+
+    # (2) Subagent identified by its source tag (webui-spawned subagents
+    #     inherit HERMES_SESSION_SOURCE=webui, so the parent link may be
+    #     absent while the source tag still says 'subagent').
+    tagged = models.Session(
+        session_id="sub-2",
+        title="sub",
+        messages=messages,
+        source_tag="subagent",
+        last_seen_msg_count=None,
+    )
+    _event, data = _pushed(tagged)[0]
+    assert data["last_seen_msg_count"] == data["message_count"], (
+        "a source-tagged subagent must be pushed as fully seen, got "
+        f"last_seen_msg_count={data['last_seen_msg_count']!r}"
+    )
+
+    # (3) A regular session keeps the clamped integer watermark.
+    regular = models.Session(
+        session_id="regular-1",
+        title="regular",
+        messages=messages,
+        last_seen_msg_count=1,
+    )
+    _event, data = _pushed(regular)[0]
+    assert data["last_seen_msg_count"] == 1, (
+        "a regular session must keep its clamped read position, got "
+        f"last_seen_msg_count={data['last_seen_msg_count']!r}"
+    )
+
+
 def test_gateway_last_seen_sql_is_monotonic(tmp_path, monkeypatch):
     """The pinned MAX(COALESCE(...)) SQL must never regress the stored value.
 

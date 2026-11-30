@@ -99,4 +99,21 @@ describe('markSessionSeen — local update always runs, dedup only guards the ne
     markSessionSeen('does-not-exist');
     expect(mockedMark).not.toHaveBeenCalled();
   });
+
+  it('touches neither the store nor the network at the equality boundary', () => {
+    // Equality boundary: msgCount === lastSeen.  The guard must be `<=`,
+    // not `<`:  a `<` guard would write the same value back to the store AND
+    // issue one redundant POST per equality (write amplification).
+    // The read position is set to 14 — equal to the session's message_count —
+    // so a value-based assertion cannot distinguish "no write" from "a write
+    // of the same value"; the store action is spied for that.
+    useSessionStore.getState().updateSessionLastSeen('s1', 14);
+    const updateSpy = vi.spyOn(useSessionStore.getState(), 'updateSessionLastSeen');
+
+    markSessionSeen('s1');
+
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(mockedMark).not.toHaveBeenCalled();
+    expect(lastSeenOf('s1')).toBe(14);
+  });
 });
