@@ -75,6 +75,12 @@ def _estimate_turn_tokens(text: str) -> int:
 def _build_metering_payload(stats: dict, stream_id: str, reasoning_text: str) -> dict:
     """Add this turn's estimated token counts to a `metering` payload.
 
+    ``output_tokens`` is the turn's estimated COMPLETION count — assistant body
+    text plus reasoning text — because that is the number the collapsed cards
+    show and it must be non-zero while the model is still reasoning.
+    ``reasoning_tokens`` is the reasoning subset of it, so
+    ``output_tokens >= reasoning_tokens`` always holds.
+
     The counts are ESTIMATES — the provider's exact usage only arrives on the
     final stream chunk — and they are cumulative across the turn's assistant
     messages.  They are read from the two accumulators the streaming closure
@@ -91,10 +97,12 @@ def _build_metering_payload(stats: dict, stream_id: str, reasoning_text: str) ->
     a scope or ordering bug inside the closure would otherwise pass a
     source-text assertion unnoticed.
     """
-    stats['output_tokens'] = _estimate_turn_tokens(
-        STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
-    )
-    stats['reasoning_tokens'] = _estimate_turn_tokens(reasoning_text)
+    body = STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
+    reasoning_tokens = _estimate_turn_tokens(reasoning_text)
+    # Sum two independent estimates rather than estimating the concatenation:
+    # that keeps output_tokens >= reasoning_tokens as an invariant.
+    stats['output_tokens'] = _estimate_turn_tokens(body) + reasoning_tokens
+    stats['reasoning_tokens'] = reasoning_tokens
     return stats
 
 

@@ -83,15 +83,55 @@ class TestMeteringPayloadBuilder(unittest.TestCase):
         finally:
             streaming.STREAM_PARTIAL_TEXT.pop("sid-builder-test", None)
 
-        # Both keys present, with the values of the matching accumulator.
+        # output_tokens is the turn's completion estimate: body + reasoning.
         self.assertEqual(
-            payload["output_tokens"], _estimate_turn_tokens("hello turn text")
+            payload["output_tokens"],
+            _estimate_turn_tokens("hello turn text")
+            + _estimate_turn_tokens("some reasoning"),
         )
         self.assertEqual(
             payload["reasoning_tokens"], _estimate_turn_tokens("some reasoning")
         )
         # Existing stats pass through untouched.
         self.assertEqual(payload["tps"], 1.0)
+
+    def test_reasoning_only_turn_still_reports_output_tokens(self):
+        """C1: the badge must be non-zero during the reasoning phase.
+
+        `on_reasoning` never writes to ``STREAM_PARTIAL_TEXT``, so a
+        body-only ``output_tokens`` was zero for the entire reasoning phase —
+        exactly when the collapsed card is the only visible progress.
+        """
+        streaming.STREAM_PARTIAL_TEXT["sid-reasoning-only"] = ""
+        reasoning = "step by step internal monologue"
+        try:
+            payload = _build_metering_payload(
+                {}, "sid-reasoning-only", reasoning
+            )
+        finally:
+            streaming.STREAM_PARTIAL_TEXT.pop("sid-reasoning-only", None)
+
+        self.assertGreater(payload["output_tokens"], 0)
+        self.assertEqual(
+            payload["output_tokens"], _estimate_turn_tokens(reasoning)
+        )
+        self.assertEqual(
+            payload["reasoning_tokens"], _estimate_turn_tokens(reasoning)
+        )
+
+    def test_output_tokens_never_drops_below_reasoning_tokens(self):
+        """The sum-of-two-estimates choice keeps this invariant."""
+        streaming.STREAM_PARTIAL_TEXT["sid-invariant"] = "ab"
+        try:
+            payload = _build_metering_payload(
+                {}, "sid-invariant", "a much longer reasoning trace"
+            )
+        finally:
+            streaming.STREAM_PARTIAL_TEXT.pop("sid-invariant", None)
+
+        self.assertGreaterEqual(
+            payload["output_tokens"], payload["reasoning_tokens"]
+        )
 
     def test_missing_stream_id_contributes_zero(self):
         payload = _build_metering_payload({}, "no-such-stream", "")
