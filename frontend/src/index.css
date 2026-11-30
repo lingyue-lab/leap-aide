@@ -4743,6 +4743,16 @@
   padding: 0 4px;
 }
 
+/* Unread dot on workspace group headers — M3 badge dot (8dp), same language
+   as .nav-tab-dot. Decorative only; the count lives on the session item. */
+.sidebar-items-group-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-primary);
+  flex: 0 0 auto;
+}
+
 .sidebar-item-date-caret {
   font-size: 9.143px;
   transition: transform 0.15s;

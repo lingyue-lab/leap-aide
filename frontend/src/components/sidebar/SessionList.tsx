@@ -5,6 +5,8 @@ import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { resolveWorkspaceDisplay } from '@/hooks/useWorkspaceDisplay';
 import { useDelegateChildren } from '@/hooks/useDelegateChildren';
+import { isSessionUnread } from '@/utils/unread';
+import { isChatPanelActive } from '@/utils/panelTabs';
 import SessionItem from './SessionItem';
 import CustomScrollbar from '@/components/common/CustomScrollbar';
 import SessionSearchModal from '@/components/common/SessionSearchModal';
@@ -350,6 +352,17 @@ export default function SessionList() {
                     <Icon name="keyboard_arrow_down" size={14} className="sidebar-items-group-caret" />
                     <span className="sidebar-items-group-label">{group.label}</span>
                     <span className="sidebar-items-group-count">{group.sessions.length}</span>
+                    {/* Unread dot — lit when at least one session in this
+                        workspace group is unread (shared predicate, so it can
+                        never disagree with the session item badge). */}
+                    {group.sessions.some((s) =>
+                      isSessionUnread(s, {
+                        currentSessionId,
+                        chatPanelActive: isChatPanelActive(),
+                      })
+                    ) && (
+                      <span className="sidebar-items-group-dot" aria-hidden="true" />
+                    )}
                   </div>
                   {!collapsed && group.sessions.map((session) => (
                     <SessionItem
