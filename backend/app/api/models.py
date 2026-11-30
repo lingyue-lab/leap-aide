@@ -407,6 +407,13 @@ class Session:
         # they survive a round-trip through save() → JSON → load().
         self.__dict__.update(kwargs)
 
+    # ── Read watermark ──────────────────────────────────────────────────
+
+    def mark_seen(self, msg_count: int) -> None:
+        """Advance the read watermark; never move it backwards."""
+        current = int(self.last_seen_msg_count or 0)
+        self.last_seen_msg_count = max(current, int(msg_count))
+
     # ── copy_from / clone ────────────────────────────────────────────────
 
     def copy_from(self, other: 'Session') -> None:
@@ -1298,6 +1305,10 @@ def _append_archived_sessions(result):
                         'workspace': data.get('workspace', ''),
                         'model': data.get('model'),
                         'message_count': len(data.get('messages', [])),
+                        # Archived compaction snapshots are read-only history the
+                        # user is not reading: treat them as fully seen so the
+                        # row never looks unread to the frontend.
+                        'last_seen_msg_count': len(data.get('messages', [])),
                         'created_at': data.get('created_at', 0),
                         'updated_at': data.get('updated_at', 0),
                         'archived': False,
@@ -1377,7 +1388,7 @@ def _all_sessions_from_db(db, active_session_ids):
             'reasoning_effort': row.get('reasoning_effort__webui'),
             'service_tier': row.get('service_tier__webui'),
             'skills': _deserialize_json_field(row.get('skills__webui')),
-            'last_seen_msg_count': row.get('last_seen_msg_count__webui'),
+            'last_seen_msg_count': min(int(row.get('last_seen_msg_count__webui') or 0), row.get('message_count', 0) or 0),
             'compression_anchor_visible_idx': row.get('compression_anchor_visible_idx__webui'),
             'compression_anchor_message_key': row.get('compression_anchor_message_key__webui'),
             'mode': row.get('mode__webui', 'manual'),
@@ -2033,6 +2044,13 @@ def _notify_session_event(event_type: str, session, stream_id: str = None):
     snap = session.clone() if hasattr(session, 'clone') else session
     # Query whether this session currently has an active stream
     active_sid = stream_manager.get_stream_id(snap.session_id)
+    # Push the read watermark as a clamped integer so the pushed value never
+    # exposes the raw (nullable) field. The clamp shares its form with
+    # compact(), but not its bound: here it is clamped against the message
+    # count this push publishes (len(snap.messages)), while compact() clamps
+    # against _metadata_message_count when set. The push-vs-DB count mismatch
+    # is a known leftover (see Spec §11.3 L-1), out of scope for this change.
+    _msg_count = len(snap.messages or [])
     data = {
         'session_id': snap.session_id,
         'parent_session_id': snap.parent_session_id,
@@ -2041,8 +2059,8 @@ def _notify_session_event(event_type: str, session, stream_id: str = None):
         'source_tag': getattr(snap, 'source_tag', None),
         'title': snap.title,
         'workspace': snap.workspace,
-        'message_count': len(snap.messages or []),
-        'last_seen_msg_count': snap.last_seen_msg_count,
+        'message_count': _msg_count,
+        'last_seen_msg_count': min(int(snap.last_seen_msg_count or 0), _msg_count),
         'ts': time.time(),
         # Delegate children info — always included for consistent updates.
         # Defaults to False/0 when not explicitly set (e.g. from DB load).

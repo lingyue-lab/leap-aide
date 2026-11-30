@@ -1829,7 +1829,7 @@ def handle_post(handler, parsed) -> bool:
             s = None
         if s is not None:
             with _get_session_agent_lock(sid):
-                s.last_seen_msg_count = msg_count
+                s.mark_seen(msg_count)
                 s.sync_webui_metadata(touch_updated_at=False)
         else:
             # Session not in WebUI store — could be a gateway/CLI session.
@@ -3274,7 +3274,7 @@ def _write_gateway_last_seen(sid: str, msg_count: int) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if "last_seen_msg_count__webui" in cols:
             conn.execute(
-                "UPDATE sessions SET last_seen_msg_count__webui = ? WHERE id = ?",
+                "UPDATE sessions SET last_seen_msg_count__webui = MAX(COALESCE(last_seen_msg_count__webui, 0), ?) WHERE id = ?",
                 (msg_count, sid),
             )
             conn.commit()

@@ -68,7 +68,7 @@ def _get_agent_sessions_from_db() -> list:
                 _workspace = _resolve_gateway_workspace()
             _msg_count = row['message_count'] or row['actual_message_count'] or 0
             _last_seen = row.get('last_seen_msg_count__webui')
-            _clamped_last_seen = min(_last_seen or 0, _msg_count) if _last_seen is not None else None
+            _clamped_last_seen = min(_last_seen or 0, _msg_count) if _last_seen is not None else _msg_count
             sessions.append({
                 'session_id': row['id'],
                 'title': row['title'] or row.get('first_user_message') or 'Agent Session',
