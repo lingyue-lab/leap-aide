@@ -62,6 +62,18 @@ export interface SessionListItem {
   service_tier?: string | null;
   message_count?: number;
   last_seen_msg_count?: number | null;
+  // Compact identity/usage fields returned by GET /api/sessions — enough to
+  // optimistically build a Session stub on selectSession (ms-level topbar
+  // switch) before GET /api/session returns the full payload.
+  model?: string;
+  model_invalid?: boolean;
+  context_length?: number;
+  last_prompt_tokens?: number;
+  threshold_tokens?: number;
+  last_compression_time?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  estimated_cost?: number | null;
   // Gateway session fields (non-WebUI sessions from agent state.db)
   source_tag?: string;
   is_cli_session?: boolean;

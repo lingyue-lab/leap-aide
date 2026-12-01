@@ -372,8 +372,11 @@ function NonTerminalContent({
     <>
       <div className="main-with-right-panel">
         <div className="main-chat-area">
-          {!sessionLoading && (
-            <div className="topbar">
+          {/* Topbar stays mounted during session switches — selectSession()
+              optimistically updates currentSession from the sidebar row, so
+              the title flips in the same tick as the click. Hiding it until
+              refreshFromBackend made every switch look multi-second. */}
+          <div className="topbar">
             <button
               className="mobile-hamburger"
               onClick={() => {/* Toggle mobile sidebar */}}
@@ -413,9 +416,12 @@ function NonTerminalContent({
               })()}
             </div>
           </div>
-          )}
-          {children}
-          {sessionLoading && <LoadingSpinner mode="overlay" />}
+          {/* Loading overlay covers only the content area (below the topbar)
+              so the header stays visible/interactive during the switch. */}
+          <div className="main-chat-body">
+            {children}
+            {sessionLoading && <LoadingSpinner mode="overlay" />}
+          </div>
         </div>
         <TodosDrawer isOpen={todosPanelOpen} onClose={() => closeAllPanels()} />
       </div>

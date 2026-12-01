@@ -46,11 +46,13 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const prevSessionIdRef = useRef<string | null>(null);
   const { currentSession, loadSession, selectSession, loading: sessionsLoading } = useSessionStore();
-  const [sessionLoading, setSessionLoading] = useState(false);
+  // Loading feedback is forwarded to MainContent solely via the
+  // hermes:session-loading event (message-area overlay). No local flag:
+  // the composer gates on session identity instead — see below.
   // Listen for clear-history operation from sidebar
   useEffect(() => {
-    const onClear = () => { setSessionLoading(true); window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: true })); };
-    const onClearDone = () => { setSessionLoading(false); window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false })); };
+    const onClear = () => { window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: true })); };
+    const onClearDone = () => { window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false })); };
     window.addEventListener('hermes:clear-history', onClear);
     window.addEventListener('hermes:clear-history-done', onClearDone);
     return () => {
@@ -115,7 +117,6 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
     // Notify MainContent FIRST (synchronous DOM manipulation) to show overlay
     // before React state updates cause messages to clear.
     window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: true }));
-    setSessionLoading(true);
 
     // Ensure session store's currentSessionId is in sync. This is critical when
     // sessionId comes from route params (/session/:id) — the store starts with
@@ -165,7 +166,6 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
       const session = useSessionStore.getState().currentSession;
       if (!session) {
         console.log(`[ChatInterface] refreshFromBackend: no session`);
-        setSessionLoading(false);
         window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
         return;
       }
@@ -199,7 +199,6 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
       }
       if (msgs.length) setMessages(msgs);
       if (session.tool_calls) setToolCalls(session.tool_calls);
-      setSessionLoading(false);
       window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
 
       // Restore context usage from persisted compressor data.
@@ -275,7 +274,6 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
         activeStreamId: bgState.streaming ? bgState.streamId : null,
         ...(queuedMessages !== undefined ? { queuedMessages } : {}),
       });
-      setSessionLoading(false);
       window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
       // Load session from backend. When the stream is no longer actively
       // streaming (done/completed), also refresh messages from state.db —
@@ -292,7 +290,6 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
     // 2. Try restoring from cache for instant display, then refresh from backend.
     const cached = useChatStore.getState().restoreFromCache(sessionId);
     if (cached) {
-      setSessionLoading(false);
       window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
       loadSession(sessionId).then(() => refreshFromBackend(sessionId));
       return;
@@ -400,7 +397,14 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
       {!canceling && <BackgroundTaskCard />}
       <InfoCard />
 
-      {!sessionLoading && !currentSession?._readonly && !currentSession?.is_subagent_session && (
+      {/* Compose wrapper gates on session identity, not on sessionLoading:
+          selectSession() optimistically swaps currentSession to the target
+          session's stub in the same tick, so the composer appears
+          immediately on child→main switches. Waiting for refreshFromBackend
+          (sessionLoading=false) made the wrapper lag the full /api/session
+          round-trip. The identity check still prevents rendering the
+          composer while currentSession belongs to the previous session. */}
+      {currentSession?.session_id === sessionId && !currentSession?._readonly && !currentSession?.is_subagent_session && (
         <>
           <QueueStatusBar sessionId={sessionId} />
           <GoalStatusBar sessionId={sessionId} />
