@@ -4757,7 +4757,13 @@
      shape (wider than tall) that stays visibly a pill. */
   min-width: 20px;
   height: 16px;
-  padding: 0 3px;
+  /* Bottom padding is larger than top: the flex centring below centres the
+     LINE BOX, but a "." glyph sits ON the baseline, so its ink renders below
+     the box's vertical centre. Measured in Chromium: without this the ink
+     centre sits ~1.3px low in a 16px pill; 2px of bottom padding brings it
+     to within ~0.3px of centre. The pill's own box is unaffected (border-box,
+     fixed 16px height), so only the text moves. */
+  padding: 0 3px 2px;
   flex: 0 0 auto;
   align-self: center;
   /* The shared rule adds letter-spacing, which makes "..." look ragged. */
