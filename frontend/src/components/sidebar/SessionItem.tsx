@@ -17,7 +17,7 @@ interface SessionItemProps {
   onClick: () => void;
   archivedChildren?: SessionListItem[];
   delegateChildren?: DelegateChildSession[];
-  onToggleDelegateChildren?: (sessionId: string) => void;
+  onToggleDelegateChildren?: (sessionId: string, expanded: boolean) => void;
 }
 
 export default function SessionItem({ session, isActive, onClick, archivedChildren, delegateChildren, onToggleDelegateChildren }: SessionItemProps) {
@@ -265,14 +265,28 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
     markSessionSeen(session.session_id);
   };
 
-  // Subagent icon click handler
+  // Subagent icon click handler. Report every open/close (not just the first
+  // open) so the list re-fetches on each expand and stops polling on close.
   const handleDelegateToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
-    setDelegateExpanded(!delegateExpanded);
-    if (!delegateChildren && onToggleDelegateChildren) {
-      onToggleDelegateChildren(session.session_id);
-    }
+    const nextExpanded = !delegateExpanded;
+    setDelegateExpanded(nextExpanded);
+    onToggleDelegateChildren?.(session.session_id, nextExpanded);
   };
+
+  // If this row unmounts while its delegate section is open, tell the list to
+  // stop polling it (otherwise a filtered-out/removed row keeps polling).
+  const delegateExpandedRef = useRef(delegateExpanded);
+  delegateExpandedRef.current = delegateExpanded;
+  const onToggleDelegateRef = useRef(onToggleDelegateChildren);
+  onToggleDelegateRef.current = onToggleDelegateChildren;
+  useEffect(() => () => {
+    if (delegateExpandedRef.current) {
+      onToggleDelegateRef.current?.(session.session_id, false);
+    }
+    // Only on unmount; the refs above always hold the latest values.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Determine readonly state (subagent sessions are NOT readonly)
   const isSubagentSession = session.is_subagent_session;
