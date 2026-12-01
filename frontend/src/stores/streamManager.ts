@@ -169,7 +169,10 @@ export async function submitStreamRequest(
 const _CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff00-\uffef]/g;
 
 function _estimateTokenDelta(text: string): number {
-  if (!text) return 0;
+  // Guard the shape, not just emptiness: a non-string would fall through the
+  // ASCII test and yield NaN, which would poison the running total for the
+  // rest of the turn.
+  if (typeof text !== 'string' || !text) return 0;
   if (/^[\x00-\x7F]*$/.test(text)) return text.length / 4;
   const cjk = text.match(_CJK_RE)?.length ?? 0;
   return cjk + (text.length - cjk) / 4;
