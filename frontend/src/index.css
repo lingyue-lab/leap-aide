@@ -4743,14 +4743,27 @@
   padding: 0 4px;
 }
 
-/* Unread dot on workspace group headers — M3 badge dot (8dp), same language
-   as .nav-tab-dot. Decorative only; the count lives on the session item. */
-.sidebar-items-group-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--md-primary);
+/* Unread pill on workspace group headers — reuses the shared session badge
+   pill (.sidebar-item-unread, defined inside @layer components) but renders
+   an ellipsis instead of a count, so it cannot be mistaken for the round
+   "session active" dot. This rule is deliberately UNLAYERED: unlayered
+   declarations win over layered ones in the cascade, so the pill keeps its
+   badge look here instead of being reshaped by the group-header rules. */
+.sidebar-items-group-unread {
+  /* The shared pill is sized for a "+N" label: min-width 16px, height 16px,
+     padding 0 2px, border-radius 8px. A 16x16 box with an 8px radius would
+     render as a perfect circle — i.e. exactly the round dot the reviewer
+     wanted to get away from — so the group pill is widened to a stadium
+     shape (wider than tall) that stays visibly a pill. */
+  min-width: 20px;
+  height: 16px;
+  padding: 0 3px;
   flex: 0 0 auto;
+  align-self: center;
+  /* The shared rule adds letter-spacing, which makes "..." look ragged. */
+  letter-spacing: 0;
+  font-size: 12px;
+  line-height: 1;
 }
 
 .sidebar-item-date-caret {

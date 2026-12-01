@@ -351,18 +351,27 @@ export default function SessionList() {
                   >
                     <Icon name="keyboard_arrow_down" size={14} className="sidebar-items-group-caret" />
                     <span className="sidebar-items-group-label">{group.label}</span>
-                    <span className="sidebar-items-group-count">{group.sessions.length}</span>
-                    {/* Unread dot — lit when at least one session in this
+                    {/* Unread pill — shown when at least one session in this
                         workspace group is unread (shared predicate, so it can
-                        never disagree with the session item badge). */}
+                        never disagree with the session item badge). It reuses
+                        the session badge pill and renders an ellipsis instead
+                        of a count, so it cannot be mistaken for the round
+                        "session active" dot. Sits left of the count chip,
+                        which stays the right-most element. */}
                     {group.sessions.some((s) =>
                       isSessionUnread(s, {
                         currentSessionId,
                         chatPanelActive: isChatPanelActive(),
                       })
                     ) && (
-                      <span className="sidebar-items-group-dot" aria-hidden="true" />
+                      <span
+                        className="sidebar-item-unread sidebar-items-group-unread"
+                        aria-label="Unread messages"
+                      >
+                        ...
+                      </span>
                     )}
+                    <span className="sidebar-items-group-count">{group.sessions.length}</span>
                   </div>
                   {!collapsed && group.sessions.map((session) => (
                     <SessionItem
