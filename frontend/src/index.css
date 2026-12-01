@@ -4759,11 +4759,13 @@
   height: 16px;
   /* Bottom padding is larger than top: the flex centring below centres the
      LINE BOX, but a "." glyph sits ON the baseline, so its ink renders below
-     the box's vertical centre. Measured in Chromium: without this the ink
-     centre sits ~1.3px low in a 16px pill; 2px of bottom padding brings it
-     to within ~0.3px of centre. The pill's own box is unaffected (border-box,
-     fixed 16px height), so only the text moves. */
-  padding: 0 3px 2px;
+     the box's vertical centre. 6px of bottom padding centres the ink for the
+     app's body font stack; the exact optimum is font-dependent (measured
+     across four fonts here: 2px for Nimbus Sans / URW Gothic, 6px for
+     Liberation Sans / WenQuanYi), so tune it against the target font rather
+     than assuming a universal value. The pill's own box is unaffected
+     (border-box, fixed 16px height), so only the text moves. */
+  padding: 0 3px 6px;
   flex: 0 0 auto;
   align-self: center;
   /* The shared rule adds letter-spacing, which makes "..." look ragged. */
