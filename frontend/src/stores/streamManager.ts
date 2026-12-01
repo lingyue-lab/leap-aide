@@ -157,13 +157,32 @@ export async function submitStreamRequest(
   return chatService.startChat(sessionId, message, model, workspace, attachments, mode, abortSignal, originalMsg);
 }
 
-function _appendToLastAssistant(messages: Message[], token: string): Message[] {
+/**
+ * Token estimate for one streamed delta, mirroring the Hermes Agent SDK's
+ * `estimate_tokens_rough` heuristic: CJK/Hangul/Kana count as roughly one
+ * token per character, everything else as roughly four characters per token.
+ *
+ * Returns a fractional value on purpose. Each delta contributes its true
+ * share, so a long ASCII stream that arrives one character at a time still
+ * reaches the right total instead of being rounded up to 1 token per delta.
+ */
+const _CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff00-\uffef]/g;
+
+function _estimateTokenDelta(text: string): number {
+  if (!text) return 0;
+  if (/^[\x00-\x7F]*$/.test(text)) return text.length / 4;
+  const cjk = text.match(_CJK_RE)?.length ?? 0;
+  return cjk + (text.length - cjk) / 4;
+}
+
+function _appendToLastAssistant(messages: Message[], token: string, liveTokens?: number): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'assistant') {
+      const live = liveTokens != null ? { _live_tokens: liveTokens } : {};
       const cur = msgs[i].content;
       if (typeof cur === 'string') {
-        msgs[i] = { ...msgs[i], content: cur + token, _live: true };
+        msgs[i] = { ...msgs[i], content: cur + token, _live: true, ...live };
       } else if (Array.isArray(cur)) {
         const blocks = [...(cur as ContentBlock[])];
         let lastText = -1;
@@ -175,9 +194,9 @@ function _appendToLastAssistant(messages: Message[], token: string): Message[] {
         } else {
           blocks.push({ type: 'text', text: token });
         }
-        msgs[i] = { ...msgs[i], content: blocks, _live: true };
+        msgs[i] = { ...msgs[i], content: blocks, _live: true, ...live };
       } else {
-        msgs[i] = { ...msgs[i], content: token, _live: true };
+        msgs[i] = { ...msgs[i], content: token, _live: true, ...live };
       }
       break;
     }
@@ -185,11 +204,16 @@ function _appendToLastAssistant(messages: Message[], token: string): Message[] {
   return msgs;
 }
 
-function _appendReasoningToLast(messages: Message[], text: string): Message[] {
+function _appendReasoningToLast(messages: Message[], text: string, liveTokens?: number): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'assistant') {
-      msgs[i] = { ...msgs[i], reasoning: (msgs[i].reasoning || '') + text, _live: true };
+      msgs[i] = {
+        ...msgs[i],
+        reasoning: (msgs[i].reasoning || '') + text,
+        _live: true,
+        ...(liveTokens != null ? { _live_tokens: liveTokens } : {}),
+      };
       break;
     }
   }
@@ -606,22 +630,36 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     case 'message_start': {
       const ts = data.ts ?? (Date.now() / 1000);
       const newMsg: Message = { role: 'assistant', content: '', timestamp__webui: ts, _live: true };
-      _sessionStates.set(sessionId, { ...s, messages: [...s.messages, newMsg] });
+      // A new message starts its own count; the previous row must lose its
+      // number, or two cards would show one at the same time.
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _clearLiveTokens([...s.messages, newMsg]),
+        liveTokens: 0,
+      });
       _notifyImmediate(sessionId);
       break;
     }
 
     case 'token': {
       const { text } = data;
-      const updated = _appendToLastAssistant(s.messages, text);
-      _sessionStates.set(sessionId, { ...s, messages: updated });
+      // Counted here, from the text this browser is actually rendering, so the
+      // number moves in step with what the user sees.
+      const liveTokens = s.liveTokens + _estimateTokenDelta(text);
+      const updated = _appendToLastAssistant(s.messages, text, liveTokens);
+      _sessionStates.set(sessionId, { ...s, messages: updated, liveTokens });
       _notifyThrottled(sessionId);
       break;
     }
 
     case 'reasoning': {
       const { text } = data;
-      _sessionStates.set(sessionId, { ...s, messages: _appendReasoningToLast(s.messages, text) });
+      const liveTokens = s.liveTokens + _estimateTokenDelta(text);
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _appendReasoningToLast(s.messages, text, liveTokens),
+        liveTokens,
+      });
       _notifyThrottled(sessionId);
       break;
     }
@@ -880,16 +918,11 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       break;
     }
 
-    case 'metering': {
-      const tokens = Number(data?.output_tokens);
-      // The 1 Hz ticker and the post-done snapshot carry no counts — keep
-      // the last known value instead of resetting it to zero.
-      if (!Number.isFinite(tokens)) break;
-      const messages = _attachLiveTokens(s.messages, tokens);
-      _sessionStates.set(sessionId, { ...s, liveTokens: tokens, messages });
-      _notifyThrottled(sessionId);
+    case 'metering':
+      // Throughput stats for the TPS label. The live token count is computed
+      // here in the browser from the streamed deltas, not taken from this
+      // event, so that it stays in step with the rendered text.
       break;
-    }
 
     case 'phase':
       // Phase events indicate agent execution phases — silently ignore

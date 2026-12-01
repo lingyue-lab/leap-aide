@@ -221,7 +221,7 @@ Chrome 不会直接暴露任何 CDP 调试地址，而是由接待员提供 CDP 
 - Agent 线程运行 `AIAgent.run_conversation()`，将 token/tool/approval/done 事件放入队列
 - `/api/ws/events` 从队列读取事件，转发给浏览器
 - 收到 `done`：更新 session messages，保存到磁盘 JSON
-- 流式过程中，`metering` 事件还会携带 `output_tokens` 与 `reasoning_tokens`：本轮的 **估算** token 数，用 Hermes Agent SDK 自带的估算器对本轮累计文本计算。`output_tokens` 是本轮的完成量估算——正文文本加 reasoning 文本——因此模型仍在推理时它就已经是非零值；`reasoning_tokens` 是其中 reasoning 的那一部分，所以 `output_tokens` 不会小于 `reasoning_tokens`。服务商侧的精确 usage 只在最后一个 chunk 上到达，所以这两个数字只是估算值，绝不是服务商精确值——聊天界面只渲染完成量，以 `≈` 前缀显示在折叠的 reasoning / tool 卡片上，并在本轮结束时清除。
+- 流式过程中，聊天界面会在折叠的 reasoning / tool 卡片上、紧邻 chevron 处显示实时 token 数。它由浏览器按实时收到的文本统计——本轮累计，涵盖正文与 reasoning——因此数字的走动与用户所见同步，并在本轮结束时清除。它是近似值（约每 4 个字符 1 个 token，CJK 字符约每字 1 个），绝不是服务商精确用量：服务商只在流的最后一个 chunk 上给出精确计数。
 
 ---
 

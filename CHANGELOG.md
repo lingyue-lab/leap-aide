@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning and tool cards now show the estimated number of output tokens generated so far in the turn, right next to the chevron, so you can tell the agent is still working without expanding the card. The number is an **estimate** (marked with `≈`), not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream, so the figure is computed from the text generated so far. It disappears as soon as the reply is done.
+- **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning and tool cards now show a live token count ("`42 toks`") next to the chevron, so you can tell the agent is still working without expanding the card. The number is counted in the browser from the text as it arrives, so it moves in step with what you see, and it disappears as soon as the reply is done. It is an approximation, not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream.
 
 ### Changed
 

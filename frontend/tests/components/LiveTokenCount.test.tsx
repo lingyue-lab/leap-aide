@@ -7,20 +7,20 @@ import ChatMessages from '@/components/chat/ChatMessages';
 import type { Message } from '@/types';
 
 describe('LiveTokenCount — formatting', () => {
-  it('formats small counts with the ≈ prefix', () => {
-    expect(formatLiveTokens(42)).toBe('≈42');
+  it('formats a count as an exact integer plus its unit', () => {
+    expect(formatLiveTokens(42)).toBe('42 toks');
   });
 
-  it('formats thousand-scale counts as K, matching CompressionCard', () => {
-    expect(formatLiveTokens(1234)).toBe('≈1K');
-    expect(formatLiveTokens(1500)).toBe('≈2K');
+  it('never abbreviates thousands, so the number keeps moving', () => {
+    expect(formatLiveTokens(1234)).toBe('1234 toks');
+    expect(formatLiveTokens(1500)).toBe('1500 toks');
   });
 });
 
 describe('CollapseCard — trailing slot', () => {
   it('renders trailing content immediately before the chevron', () => {
     const { container } = render(
-      <CollapseCard title="reasoning" trailing={<span className="live-token-count">≈42</span>} />,
+      <CollapseCard title="reasoning" trailing={<span className="live-token-count">42 toks</span>} />,
     );
     const header = container.querySelector('.collapse-card-header')!;
     const children = Array.from(header.children);
@@ -45,12 +45,12 @@ describe('CollapseCard — trailing slot', () => {
 });
 
 describe('LiveTokenCount — rendering', () => {
-  it('renders the ≈ count with a tooltip explaining it is an estimate', () => {
+  it('renders the count with a tooltip explaining it is approximate', () => {
     const { container } = render(<LiveTokenCount tokens={42} />);
     const el = container.querySelector('.live-token-count')!;
-    expect(el.textContent).toBe('≈42');
+    expect(el.textContent).toBe('42 toks');
     expect(el.getAttribute('title')).toBeTruthy();
-    expect(el.getAttribute('title')).toMatch(/estimat/i);
+    expect(el.getAttribute('title')).toMatch(/approximat/i);
   });
 });
 
@@ -72,7 +72,7 @@ describe('MessageRow — live token count on the reasoning card', () => {
         streaming
       />,
     );
-    expect(container.querySelector('.live-token-count')?.textContent).toBe('≈42');
+    expect(container.querySelector('.live-token-count')?.textContent).toBe('42 toks');
   });
 
   it('hides the count when the message is not the current one', () => {
@@ -120,7 +120,7 @@ describe('ChatMessages — live token count rendering', () => {
     // Exactly one — `<= 1` would also pass on zero, which is precisely the
     // state the C1/C2 defects produced (no badge at all).
     expect(badges.length).toBe(1);
-    expect(badges[0].textContent).toBe('≈42');
+    expect(badges[0].textContent).toBe('42 toks');
     // The in-flight (last) row owns it, not the stale assistant row above.
     expect(container.querySelectorAll('[data-msg-idx="0"] .live-token-count')).toHaveLength(0);
     const owner = badges[0].closest('.msg-row');
@@ -136,7 +136,7 @@ describe('ChatMessages — live token count rendering', () => {
     const { container } = render(<ChatMessages messages={messages} streaming />);
     const badges = container.querySelectorAll('.live-token-count');
     expect(badges.length).toBe(1);
-    expect(badges[0].textContent).toBe('≈42');
+    expect(badges[0].textContent).toBe('42 toks');
   });
 
   it('shows no count at all once the stream is over', () => {
@@ -157,7 +157,7 @@ describe('ChatMessages — live token count rendering', () => {
     const { container } = render(<ChatMessages messages={messages} streaming />);
     const badges = container.querySelectorAll('.live-token-count');
     expect(badges.length).toBe(1);
-    expect(badges[0].textContent).toBe('≈42');
+    expect(badges[0].textContent).toBe('42 toks');
     expect(badges[0].closest('.collapse-card--reasoning')).not.toBeNull();
   });
 

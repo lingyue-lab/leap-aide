@@ -63,6 +63,6 @@
     "unsupported": "此模型不支持扩展思考"
   },
   "liveTokens": {
-    "tooltip": "本轮已生成的 Output Token 估算数（近似值，非服务商精确用量）"
+    "tooltip": "本轮已生成的 Token 近似数，由浏览器按实时收到的文本统计——非服务商精确计数"
   }
 }

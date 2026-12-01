@@ -38,21 +38,6 @@ The SSE `metering` event payload:
     "low":  31.4,   # lowest average TPS (excl. readings < 1 tps, to ignore idle)
     "active": 1,    # sessions currently streaming
   }
-
-The live emitter additionally carries two ESTIMATED per-turn token counts
-(#20).  They are added by the streaming closure, NOT by this module:
-
-    "output_tokens": 1234,    # estimated output tokens generated this turn
-    "reasoning_tokens": 567  # estimated reasoning tokens generated this turn
-
-The 1 Hz ticker and the post-`done` snapshot deliberately omit them — the
-turn is over by then, and the ticker has no access to the turn's text.
-
-Note the mixed units: `tps` is still derived from CHARACTER counts (this
-module's `record_token` / `record_reasoning` receive `len(text)`), while
-`output_tokens` / `reasoning_tokens` are estimated TOKEN counts.  They are
-not comparable, and `tps` is deliberately left unchanged (issue #20 is
-about the card's count, not about the header's TPS label).
 """
 
 from __future__ import annotations

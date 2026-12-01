@@ -52,7 +52,7 @@ void i18n
             xhigh: 'XHigh',
           },
           liveTokens: {
-            tooltip: 'Estimated output tokens generated so far in this turn (approximate, not the provider\'s exact usage)',
+            tooltip: 'Approximate tokens generated so far in this turn, counted in your browser from the text as it arrives — not the provider\'s exact count',
           },
         },
         common: {

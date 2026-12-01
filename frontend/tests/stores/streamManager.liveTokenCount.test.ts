@@ -30,16 +30,22 @@ async function beginStream(): Promise<void> {
   await StreamManager.startSessionStream(SESSION, 'stream-1');
 }
 
+function state() {
+  return StreamManager.getSessionStreamState(SESSION)!;
+}
+
 function messagesOf() {
-  const state = StreamManager.getSessionStreamState(SESSION)!;
-  return state.messages;
+  return state().messages;
 }
 
 function rowsWithCount() {
   return messagesOf().filter((m) => m._live_tokens !== undefined);
 }
 
-describe('streamManager — live token count attribution', () => {
+/** 4 ASCII characters count as one token. */
+const TOK4 = 'abcd';
+
+describe('streamManager — live token count', () => {
   beforeEach(() => {
     vi.mocked(showInfoCard).mockClear();
     vi.mocked(dismissInfoCard).mockClear();
@@ -52,84 +58,59 @@ describe('streamManager — live token count attribution', () => {
     useChatStore.setState({ messages: [], busy: false });
   });
 
-  it('attaches output_tokens to the message that is currently being generated', async () => {
+  it('counts the streamed text as it arrives, without any server-provided number', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'reasoning', { text: 'thinking' });
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
 
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-
-    const state = StreamManager.getSessionStreamState(SESSION)!;
-    expect(state.liveTokens).toBe(42);
-    // Only one row carries the count.
-    expect(rowsWithCount()).toHaveLength(1);
-    expect(rowsWithCount()[0]._live_tokens).toBe(42);
-  });
-
-  it('keeps the previous count when a metering event carries no output_tokens', async () => {
-    await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-
-    // The 1 Hz ticker and the post-done snapshot have no counts.
-    StreamManager.handleReplayEvent(SESSION, 'metering', { tps: 30.1, active: 1 });
-
-    const state = StreamManager.getSessionStreamState(SESSION)!;
-    expect(state.liveTokens).toBe(42);
-    expect(rowsWithCount()).toHaveLength(1);
-    expect(rowsWithCount()[0]._live_tokens).toBe(42);
-  });
-
-  it('moves the count from the assistant message onto the tool message', async () => {
-    await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-
-    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 50 });
-
-    const withCount = rowsWithCount();
-    expect(withCount).toHaveLength(1);
-    expect(withCount[0].role).toBe('tool');
-    expect(withCount[0]._live_tokens).toBe(50);
-  });
-
-  it('moves the count off the tool message once the tool completes', async () => {
-    await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 50 });
-
-    StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'done' });
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 60 });
-
+    expect(state().liveTokens).toBe(2);
     const withCount = rowsWithCount();
     expect(withCount).toHaveLength(1);
     expect(withCount[0].role).toBe('assistant');
-    expect(withCount[0]._live_tokens).toBe(60);
+    expect(withCount[0]._live_tokens).toBe(2);
   });
 
-  it('moves the count onto the tool row at the tool event, with no metering', async () => {
+  it('counts reasoning text into the same running total', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
+    StreamManager.handleReplayEvent(SESSION, 'reasoning', { text: TOK4 });
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
 
-    // The backend sends no count-carrying metering while a tool executes —
-    // only the 1 Hz ticker, which carries no counts — so attribution has to
-    // happen on the tool event itself.
+    // Body and reasoning are one turn's output: the badge does not restart
+    // when the model stops reasoning and starts writing.
+    expect(state().liveTokens).toBe(2);
+    expect(rowsWithCount()).toHaveLength(1);
+    expect(rowsWithCount()[0]._live_tokens).toBe(2);
+  });
+
+  it('counts CJK characters as roughly one token each', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'reasoning', { text: '你好世界' });
+
+    // Four Chinese characters read as four tokens, not one.
+    expect(state().liveTokens).toBe(4);
+  });
+
+  it('moves the count onto the running tool card at the tool event', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
     StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
 
+    // Nothing streams while a tool runs, so the handoff has to happen here.
     const withCount = rowsWithCount();
     expect(withCount).toHaveLength(1);
     expect(withCount[0].role).toBe('tool');
     expect(withCount[0].tool_call_id).toBe('t1');
-    expect(withCount[0]._live_tokens).toBe(42);
+    expect(withCount[0]._live_tokens).toBe(1);
   });
 
-  it('removes the count from the finished tool row with no metering', async () => {
+  it('takes the count off the tool card as soon as the tool completes', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
     StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
     expect(rowsWithCount()[0].role).toBe('tool');
 
@@ -137,51 +118,51 @@ describe('streamManager — live token count attribution', () => {
 
     const toolRow = messagesOf().find((m) => m.role === 'tool')!;
     expect(toolRow._live).toBe(false);
-    // `_live: false` alone is not enough: the render gate never reads it.
+    // `_live: false` alone is not enough — the render gate never reads it.
     expect(toolRow._live_tokens).toBeUndefined();
-    // The count is not lost — it returns to the still-live assistant row.
     const withCount = rowsWithCount();
     expect(withCount).toHaveLength(1);
     expect(withCount[0].role).toBe('assistant');
-    expect(withCount[0]._live_tokens).toBe(42);
   });
 
-  it('never puts the count on a historical assistant row', async () => {
+  it('starts a fresh count for a new message and clears the previous row', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-    // A second assistant message starts; the first one keeps _live === true.
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
+
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
 
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 43 });
+    // The finished row must lose its number, otherwise two cards would show one.
+    expect(state().liveTokens).toBe(0);
+    expect(rowsWithCount()).toHaveLength(0);
 
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
     const withCount = rowsWithCount();
     expect(withCount).toHaveLength(1);
-    // The LAST message owns the count, not the earlier assistant row.
     expect(withCount[0]).toBe(messagesOf()[messagesOf().length - 1]);
+  });
+
+  it('ignores a metering event that carries a token count', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
+
+    // The count is computed in the browser; a server-side figure must not
+    // overwrite it, or the number would jump away from the rendered text.
+    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 999 });
+
+    expect(state().liveTokens).toBe(1);
+    expect(rowsWithCount()[0]._live_tokens).toBe(1);
   });
 
   it('clears every count when the turn ends', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
 
     StreamManager.handleReplayEvent(SESSION, 'done', {});
 
-    const state = StreamManager.getSessionStreamState(SESSION)!;
-    expect(state.liveTokens).toBe(0);
+    expect(state().liveTokens).toBe(0);
     expect(rowsWithCount()).toHaveLength(0);
-  });
-
-  it('keeps the messages array reference stable when the count does not change', async () => {
-    await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-
-    const before = messagesOf();
-    StreamManager.handleReplayEvent(SESSION, 'metering', { output_tokens: 42 });
-    const after = messagesOf();
-
-    expect(after).toBe(before);
   });
 });
