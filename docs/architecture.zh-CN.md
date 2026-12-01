@@ -221,7 +221,7 @@ Chrome 不会直接暴露任何 CDP 调试地址，而是由接待员提供 CDP 
 - Agent 线程运行 `AIAgent.run_conversation()`，将 token/tool/approval/done 事件放入队列
 - `/api/ws/events` 从队列读取事件，转发给浏览器
 - 收到 `done`：更新 session messages，保存到磁盘 JSON
-- 流式过程中，聊天界面会在折叠的 reasoning / tool 卡片上、紧邻 chevron 处显示实时 token 数。它由浏览器按实时收到的文本统计——本轮累计，涵盖正文与 reasoning——因此数字的走动与用户所见同步，并在本轮结束时清除。它是近似值（约每 4 个字符 1 个 token，CJK 字符约每字 1 个），绝不是服务商精确用量：服务商只在流的最后一个 chunk 上给出精确计数。
+- 流式过程中，聊天界面会在折叠的 reasoning / tool 卡片上、紧邻 chevron 处显示实时 token 数。它由浏览器按实时收到的文本统计——按每条 assistant 消息累计，涵盖该消息的正文与 reasoning——因此数字的走动与用户所见同步，并在该消息结束时清除。它是近似值（约每 4 个字符 1 个 token，CJK 字符约每字 1 个），绝不是服务商精确用量：服务商只在流的最后一个 chunk 上给出精确计数。
 
 ---
 

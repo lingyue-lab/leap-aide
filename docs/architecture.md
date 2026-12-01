@@ -221,7 +221,7 @@ Two extra reapers cover what a clean close does not reach:
 - The agent thread runs `AIAgent.run_conversation()`, putting token/tool/approval/done events into the queue
 - `/api/ws/events` reads events from the queue and forwards them to the browser
 - On `done`: update session messages, save to on-disk JSON
-- During streaming, the chat UI shows a live token count on the collapsed reasoning and tool cards, next to the chevron. It is counted in the browser from the streamed text as it arrives — cumulative for the turn, spanning assistant body text and reasoning — so the number moves in step with what the user can see, and it is removed when the turn ends. It is an approximation (roughly four characters per token, or one per CJK character), never the provider's exact usage: the provider reports exact counts only on the final chunk of a stream.
+- During streaming, the chat UI shows a live token count on the collapsed reasoning and tool cards, next to the chevron. It is counted in the browser from the streamed text as it arrives — cumulative per assistant message, spanning its body text and reasoning — so the number moves in step with what the user can see, and it is removed when that message finishes. It is an approximation (roughly four characters per token, or one per CJK character), never the provider's exact usage: the provider reports exact counts only on the final chunk of a stream.
 
 ---
 

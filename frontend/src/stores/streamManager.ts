@@ -618,6 +618,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
           busy: false,
           streaming: false,
           completedAt: Date.now(),
+          liveTokens: 0,
+          messages: _clearLiveTokens(s.messages),
         });
         _notifyImmediate(sessionId);
         // Also clear useChatStore.busy
@@ -647,9 +649,11 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     case 'token': {
       const { text } = data;
       // Counted here, from the text this browser is actually rendering, so the
-      // number moves in step with what the user sees.
+      // number moves in step with what the user sees. Re-attributing after the
+      // append matters when a delta arrives while a tool row is the live
+      // owner: the badge has to move with the number, not freeze on the tool.
       const liveTokens = s.liveTokens + _estimateTokenDelta(text);
-      const updated = _appendToLastAssistant(s.messages, text, liveTokens);
+      const updated = _attachLiveTokens(_appendToLastAssistant(s.messages, text, liveTokens), liveTokens);
       _sessionStates.set(sessionId, { ...s, messages: updated, liveTokens });
       _notifyThrottled(sessionId);
       break;
@@ -660,7 +664,10 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const liveTokens = s.liveTokens + _estimateTokenDelta(text);
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _appendReasoningToLast(s.messages, text, liveTokens),
+        messages: _attachLiveTokens(
+          _appendReasoningToLast(s.messages, text, liveTokens),
+          liveTokens,
+        ),
         liveTokens,
       });
       _notifyThrottled(sessionId);

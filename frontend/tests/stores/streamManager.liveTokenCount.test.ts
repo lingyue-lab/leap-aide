@@ -93,6 +93,43 @@ describe('streamManager — live token count', () => {
     expect(state().liveTokens).toBe(4);
   });
 
+  it('accumulates fractional shares, so one-character deltas still add up', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    for (const ch of ['a', 'b', 'c', 'd']) {
+      StreamManager.handleReplayEvent(SESSION, 'token', { text: ch });
+    }
+
+    // Four characters are one token. Rounding each delta up would give 4.
+    expect(state().liveTokens).toBe(1);
+  });
+
+  it('mixes dense and sparse text in one delta', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: '你好abcd' });
+
+    // Two CJK characters plus four ASCII characters: 2 + 1.
+    expect(state().liveTokens).toBe(3);
+  });
+
+  it('keeps the badge on the card that is actually live when text arrives mid-tool', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
+    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
+    expect(rowsWithCount()[0].role).toBe('tool');
+
+    // The model can keep emitting while a tool runs: the number must move on
+    // the tool card with it, not freeze on a stale copy there.
+    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
+
+    const withCount = rowsWithCount();
+    expect(withCount).toHaveLength(1);
+    expect(withCount[0].role).toBe('tool');
+    expect(withCount[0]._live_tokens).toBe(2);
+  });
+
   it('moves the count onto the running tool card at the tool event', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});

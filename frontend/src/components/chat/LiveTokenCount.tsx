@@ -6,7 +6,8 @@ import { useTranslation } from 'react-i18next';
  * rounding to `1K` would lose the movement the label exists to show.
  */
 export function formatLiveTokens(n: number): string {
-  return `${Math.max(0, Math.round(n))} toks`;
+  const value = Math.max(0, Math.round(n));
+  return `${value} tok${value === 1 ? '' : 's'}`;
 }
 
 /**

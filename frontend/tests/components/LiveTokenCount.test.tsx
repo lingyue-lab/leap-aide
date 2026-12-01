@@ -9,6 +9,7 @@ import type { Message } from '@/types';
 describe('LiveTokenCount — formatting', () => {
   it('formats a count as an exact integer plus its unit', () => {
     expect(formatLiveTokens(42)).toBe('42 toks');
+    expect(formatLiveTokens(1)).toBe('1 tok');
   });
 
   it('never abbreviates thousands, so the number keeps moving', () => {
