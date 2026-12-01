@@ -5414,6 +5414,17 @@
   position: relative;
 }
 
+/* Content region below the topbar: hosts the session-switch loading overlay
+   so the topbar stays visible/interactive while messages load. */
+.main-chat-body {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
 /* Todos / Skills drawer: flex child in main-with-right-panel, pushes chat area */
 .main-with-right-panel > .right-panel {
   width: 300px;

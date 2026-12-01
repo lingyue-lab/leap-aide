@@ -72,6 +72,48 @@ interface SessionState {
 // matches when the response lands may apply it.
 let _loadSeq = 0;
 
+/**
+ * Build an optimistic Session stub from a sidebar list row so selectSession
+ * can update the topbar/composer in the same tick as the click.
+ *
+ * Only identity + display fields are copied; `messages`/`tool_calls` stay
+ * empty because the real payload arrives via loadSession() — consumers that
+ * render messages read from useChatStore (cache/StreamManager), not from
+ * currentSession.messages.  Fields the list endpoint doesn't carry (e.g.
+ * pending_user_message) stay undefined until the full load lands.
+ */
+function buildSessionStub(item: SessionListItem | undefined): Session | null {
+  if (!item) return null;
+  return {
+    session_id: item.session_id,
+    title: item.title,
+    workspace: item.workspace,
+    model: item.model ?? '',
+    model_invalid: item.model_invalid,
+    reasoning_effort: item.reasoning_effort ?? null,
+    personality: item.personality ?? null,
+    service_tier: item.service_tier ?? null,
+    pinned: item.pinned ?? false,
+    skills: item.skills ?? null,
+    message_count: item.message_count,
+    last_seen_msg_count: item.last_seen_msg_count ?? null,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+    input_tokens: item.input_tokens,
+    output_tokens: item.output_tokens,
+    estimated_cost: item.estimated_cost ?? null,
+    context_length: item.context_length,
+    last_prompt_tokens: item.last_prompt_tokens,
+    threshold_tokens: item.threshold_tokens,
+    last_compression_time: item.last_compression_time,
+    is_subagent_session: item.is_subagent_session,
+    _parent_session_id: item._parent_session_id ?? null,
+    _readonly: item._readonly,
+    active_stream_id: item.active_stream_id ?? null,
+    messages: [],
+  } as Session;
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   sessions: [],
   currentSessionId: null,
@@ -231,17 +273,33 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // on pendingNewSession and the chat view never updates — looks like the
     // click had no response.
     set((state) => {
+      // Optimistic currentSession: materialize a Session stub from the
+      // already-loaded sidebar row so the topbar title, composer gating
+      // (is_subagent_session / _readonly) and model/workspace chips flip in
+      // the same tick as the click — without waiting for the
+      // GET /api/session round-trip (which can take seconds on large
+      // sessions and used to leave the topbar stale until
+      // refreshFromBackend).  loadSession() replaces the stub with the full
+      // payload when it lands; its stale-guard keeps the last write.
+      const stub = id ? buildSessionStub(state.sessions.find((s) => s.session_id === id)) : null;
+      const base = {
+        currentSessionId: id,
+        matchMessageId,
+        // Only overwrite currentSession when actually switching sessions —
+        // re-selecting the current one (e.g. clearing a search match) must
+        // not downgrade the fully-loaded session back to a message-less stub.
+        ...(stub && state.currentSession?.session_id !== id ? { currentSession: stub } : {}),
+      };
       if (state.pendingNewSession) {
         return {
-          currentSessionId: id,
-          matchMessageId,
+          ...base,
           pendingNewSession: null,
-          // currentSession is left as the placeholder — ChatInterface's
-          // session switch useEffect will call loadSession(id) which
-          // replaces it with the real one via the stale-guard.
+          // When no stub is available (unknown id), currentSession stays the
+          // placeholder — ChatInterface's session switch useEffect will call
+          // loadSession(id) which replaces it via the stale-guard.
         };
       }
-      return { currentSessionId: id, matchMessageId };
+      return base;
     });
   },
 
