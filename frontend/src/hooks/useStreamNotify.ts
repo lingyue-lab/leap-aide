@@ -3,10 +3,11 @@ import { ts } from '@/utils/logTs';
 import { addNotifyListener } from '@/stores/notifyManager';
 import { useSessionStore } from '@/stores/useSessionStore';
 
-/** Whether the chat panel is currently active (for bg-stream-done overlay). */
-let _chatPanelActive = false;
-export function setChatPanelActive(active: boolean) { _chatPanelActive = active; }
-export function isChatPanelActive() { return _chatPanelActive; }
+// The chat-panel flag lives in utils/panelTabs so that stores/notifyManager
+// can read it without importing this hook (useStreamNotify already imports
+// notifyManager — the reverse import would be a cycle). Re-exported here so
+// the public API of this module stays unchanged.
+export { setChatPanelActive, isChatPanelActive } from '@/utils/panelTabs';
 
 /**
  * Subscribe to session-level stream notifications via notifyManager (WebSocket).

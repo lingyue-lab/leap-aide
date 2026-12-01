@@ -18,6 +18,8 @@ import { useSessionStore } from '@/stores/useSessionStore';
 import type { SessionListItem } from '@/types';
 import * as StreamManager from '@/stores/streamManager';
 import { ts } from '@/utils/logTs';
+import { isChatPanelActive } from '@/utils/panelTabs';
+import { markSessionSeen } from '@/utils/sessionSeen';
 
 type NotifyEventType = 'begin_stream' | 'upsert_session' | 'delete_session' | 'apperror';
 type NotifyListener = (event: NotifyEventType, data: any) => void;
@@ -204,7 +206,21 @@ function _processNotify(event: string, data: any): void {
                   title: data.title ?? s.title,
                   workspace: data.workspace ?? s.workspace,
                   message_count: data.message_count ?? s.message_count,
-                  last_seen_msg_count: data.last_seen_msg_count ?? s.last_seen_msg_count,
+                  // Monotonic merge: the read watermark never moves backwards
+                  // while the message count grows. A stale push (sent before
+                  // our own POST /api/session/seen landed) must not roll the
+                  // local read position back — that is what made badges
+                  // impossible to clear. When the message count shrank
+                  // (history cleared / compressed / rewound) the pushed
+                  // position is authoritative and is accepted.
+                  last_seen_msg_count: (() => {
+                    const localCount = s.message_count ?? 0;
+                    const pushedCount = data.message_count ?? localCount;
+                    const localSeen = s.last_seen_msg_count ?? 0;
+                    const pushedSeen = data.last_seen_msg_count ?? 0;
+                    if (pushedCount < localCount) return pushedSeen;
+                    return Math.max(localSeen, pushedSeen);
+                  })(),
                   source_tag: data.source_tag ?? s.source_tag,
                   // Recalculate derived flag — mirror the new-session branch
                   // below. webui-spawned subagents have source_tag='webui'
@@ -255,6 +271,13 @@ function _processNotify(event: string, data: any): void {
       // Bump version if delegate children status changed to trigger sidebar cache refresh
       if (delegateChanged) {
         useSessionStore.getState().bumpDelegateChildrenVersion();
+      }
+
+      // The session the user is currently reading is always instantly
+      // cleared: advance its read position to the new message count and
+      // persist it, so a page refresh does not resurrect the badge.
+      if (isChatPanelActive() && useSessionStore.getState().currentSessionId === data.session_id) {
+        markSessionSeen(data.session_id);
       }
 
       // Notify listeners

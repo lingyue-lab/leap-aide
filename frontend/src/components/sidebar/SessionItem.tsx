@@ -6,6 +6,8 @@ import { useSessionStore } from '@/stores/useSessionStore';
 import { useChatStore } from '@/stores/useChatStore';
 import { useSessionStreaming } from '@/hooks/useSessionStreaming';
 import { markSessionSeen } from '@/utils/sessionSeen';
+import { unreadCount as sharedUnreadCount, isSessionUnread } from '@/utils/unread';
+import { isChatPanelActive } from '@/utils/panelTabs';
 import { sessionService } from '@/services/api';
 import { TrashMultiIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
@@ -24,11 +26,9 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
   const { t } = useTranslation('common');
   const { renameSession, deleteSession, pinSession, loadSession, loadSessions, selectSession, currentSessionId } = useSessionStore();
 
-  // Unread count: how many messages were added since the user last viewed this session.
-  // When last_seen_msg_count is null (never tracked), treat as fully seen.
-  const sessionMsgCount = session.message_count ?? 0;
-  const lastSeenMsgCount = session.last_seen_msg_count ?? sessionMsgCount;
-  const unreadCount = Math.max(0, sessionMsgCount - lastSeenMsgCount);
+  // Unread state comes from the shared predicate so the item badge, the
+  // workspace group dot and the chat panel dot can never disagree.
+  const unreadCount = sharedUnreadCount(session);
 
   const [isEditing, setIsEditing] = useState(false);
   const [archivedExpanded, setArchivedExpanded] = useState(false);
@@ -323,7 +323,10 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
               </span>
             )}
             {/* Unread badge — shown after stream completes and user hasn't visited this session */}
-            {unreadCount > 0 && !isActive && !isStreaming && (
+            {unreadCount > 0 && isSessionUnread(session, {
+              currentSessionId,
+              chatPanelActive: isChatPanelActive(),
+            }) && (
               <span className="sidebar-item-unread" data-tooltip={`${unreadCount} new response(s)`}>
                 {unreadCount > 99 ? '99+' : `+${unreadCount}`}
               </span>

@@ -7,10 +7,10 @@ import { useTerminalStore } from '@/stores/useTerminalStore';
 import { getBrowserDesktopStatus, useBrowserDesktopStore } from '@/stores/useBrowserDesktopStore';
 import { useSettingsTabStore } from '@/stores/useSettingsTabStore';
 import { useSessionStore } from '@/stores/useSessionStore';
-import { setChatPanelActive } from '@/hooks/useStreamNotify';
 import { markSessionSeen } from '@/utils/sessionSeen';
 import { gateProviders } from '@/utils/providersGate';
-import { clearPanelTabStates } from '@/utils/panelTabs';
+import { isSessionUnread } from '@/utils/unread';
+import { setChatPanelActive, isChatPanelActive, clearPanelTabStates } from '@/utils/panelTabs';
 import type { NavPanel } from '@/types';
 import { Icon } from '@/components/common/Icons';
 import { useAuth } from '@/contexts/AuthContext';
@@ -47,14 +47,17 @@ export default function NavTabs({ activePanel, onPanelChange }: NavTabsProps) {
   const desktopAlert = desktopStatus === 'degraded' || desktopStatus === 'stopped';
 
   // Derive whether any session has unread messages (for chat tab badge).
-  // When last_seen_msg_count is null (never tracked, e.g. unopened CLI sessions),
-  // default to message_count so the dot doesn't light permanently.
+  // Uses the shared predicate so the panel dot can never disagree with the
+  // session item badge or the workspace group dot. The panel dot is based on
+  // the FULL store list — NavTabs does not own SessionList's source filter.
+  const currentSessionId = useSessionStore((s) => s.currentSessionId);
   const hasSessionUnread = useSessionStore((s) =>
-    s.sessions.some((ses) => {
-      const mc = ses.message_count ?? 0;
-      const lsc = ses.last_seen_msg_count;
-      return lsc != null ? mc > lsc : false;
-    })
+    s.sessions.some((ses) =>
+      isSessionUnread(ses, {
+        currentSessionId,
+        chatPanelActive: isChatPanelActive(),
+      })
+    )
   );
 
   const tabs: TabConfig[] = [

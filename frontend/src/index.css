@@ -4743,6 +4743,37 @@
   padding: 0 4px;
 }
 
+/* Unread pill on workspace group headers — reuses the shared session badge
+   pill (.sidebar-item-unread, defined inside @layer components) but renders
+   an ellipsis instead of a count, so it cannot be mistaken for the round
+   "session active" dot. This rule is deliberately UNLAYERED: unlayered
+   declarations win over layered ones in the cascade, so the pill keeps its
+   badge look here instead of being reshaped by the group-header rules. */
+.sidebar-items-group-unread {
+  /* The shared pill is sized for a "+N" label: min-width 16px, height 16px,
+     padding 0 2px, border-radius 8px. A 16x16 box with an 8px radius would
+     render as a perfect circle — i.e. exactly the round dot the reviewer
+     wanted to get away from — so the group pill is widened to a stadium
+     shape (wider than tall) that stays visibly a pill. */
+  min-width: 20px;
+  height: 16px;
+  /* Bottom padding is larger than top: the flex centring below centres the
+     LINE BOX, but a "." glyph sits ON the baseline, so its ink renders below
+     the box's vertical centre. 6px of bottom padding centres the ink for the
+     app's body font stack; the exact optimum is font-dependent (measured
+     across four fonts here: 2px for Nimbus Sans / URW Gothic, 6px for
+     Liberation Sans / WenQuanYi), so tune it against the target font rather
+     than assuming a universal value. The pill's own box is unaffected
+     (border-box, fixed 16px height), so only the text moves. */
+  padding: 0 3px 6px;
+  flex: 0 0 auto;
+  align-self: center;
+  /* The shared rule adds letter-spacing, which makes "..." look ragged. */
+  letter-spacing: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+
 .sidebar-item-date-caret {
   font-size: 9.143px;
   transition: transform 0.15s;
