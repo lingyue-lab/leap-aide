@@ -360,7 +360,11 @@ export const approvalService = {
   },
 
   respond: async (sessionId: string, choice: 'once' | 'session' | 'always' | 'deny', approvalId?: string | null) => {
-    return api('/api/approval/respond', {
+    // `applied` is false when the backend had no entry left to resolve —
+    // the respond was a no-op on an approval that had already died.
+    // The field is optional so older backends (no `applied` key) still
+    // type-check; callers treat a missing value as "applied".
+    return api<{ ok: boolean; applied?: boolean }>('/api/approval/respond', {
       method: 'POST',
       body: JSON.stringify({
         session_id: sessionId,

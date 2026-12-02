@@ -32,7 +32,8 @@
     "once": "允许一次",
     "session": "本次会话允许",
     "always": "始终允许",
-    "deny": "拒绝"
+    "deny": "拒绝",
+    "timeout": "该审批已超时，命令未获放行。"
   },
   "clarify": {
     "title": "问题",

@@ -4,6 +4,8 @@ import { useModeStore } from '@/stores/useModeStore';
 import { useApprovalStore } from '@/stores/useApprovalStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { approvalService } from '@/services/api';
+import { showInfoCard } from '@/components/dialogs/InfoCard';
+import i18n from '@/i18n/config';
 import type { ApprovalRequest } from '@/types';
 
 // Per-session Map for approval state storage.
@@ -16,6 +18,28 @@ interface StoredApproval {
   receivedAt: number;
 }
 const _approvals = new Map<string, StoredApproval>();
+
+// Bounded per-session memory of approval ids that can no longer answer
+// (dismissed, responded, or resolved) so replay cannot resurrect them.
+const _dismissed = new Map<string, string[]>();
+const DISMISSED_CAP = 50;
+
+/** Remember an approval id as no longer answerable for this session. */
+function _recordDismissed(sid: string, id: string): void {
+  let list = _dismissed.get(sid);
+  if (!list) {
+    list = [];
+    _dismissed.set(sid, list);
+  }
+  if (list.includes(id)) return;
+  list.push(id);
+  while (list.length > DISMISSED_CAP) list.shift();
+}
+
+/** True when this approval id can no longer answer for this session. */
+function _isDismissed(sid: string, id: string): boolean {
+  return (_dismissed.get(sid) ?? []).includes(id);
+}
 
 // Current session ID
 let _currentSessionId: string | null = null;
@@ -63,13 +87,30 @@ function _handleApproval(e: CustomEvent) {
   const detail = e.detail as ApprovalRequest;
   const sid = detail._session_id || '';
 
+  // A dismissed/responded/resolved id can never answer again — never
+  // re-store or re-show it on replay.
+  if (detail.approval_id && _isDismissed(sid, detail.approval_id)) return;
+
+  // Same id already stored → duplicate delivery. Leave receivedAt and
+  // rendering untouched so the countdown stays anchored to first delivery.
+  const existing = _approvals.get(sid);
+  if (existing && detail.approval_id && existing.detail.approval_id === detail.approval_id) {
+    return;
+  }
+
   // Always store — even if we can't display it right now
   _approvals.set(sid, { detail, receivedAt: Date.now() });
 
   // YOLO mode: auto-approve without showing the card
   if (currentMode === 'yolo') {
     if (sid) {
-      approvalService.respond(sid, 'session', detail.approval_id).catch(() => {});
+      approvalService.respond(sid, 'session', detail.approval_id)
+        .then(() => {
+          // The approval is answered — remember it so a replay cannot
+          // resurrect it.
+          if (detail.approval_id) _recordDismissed(sid, detail.approval_id);
+        })
+        .catch(() => {});
     }
     return;
   }
@@ -84,6 +125,36 @@ function _handleApproval(e: CustomEvent) {
 }
 
 window.addEventListener('approval-required', _handleApproval as EventListener);
+
+// Dismiss an approval card as soon as the backend resolves it (responded,
+// cancelled, or timed out) so the UI never lingers past its lifecycle.
+function _handleApprovalResolved(e: CustomEvent) {
+  const detail = e.detail as { _session_id?: string; approval_id?: string; reason?: string };
+  const sid = detail._session_id || '';
+  const stored = _approvals.get(sid);
+  const matches = stored && (!detail.approval_id || !stored.detail.approval_id
+    || stored.detail.approval_id === detail.approval_id);
+  if (detail.approval_id) _recordDismissed(sid, detail.approval_id);
+  if (!matches) return;
+  // A session-scoped resolution (reason 'stream-ended') carries no
+  // approval_id, and the backend stamps NO resolution marker for a
+  // cancelled turn — so the replayed `approval` event is not filtered out
+  // by the server. Remember the stored id as dismissed, otherwise the
+  // replay resurrects the card with a fresh countdown.
+  if (!detail.approval_id && stored.detail.approval_id) {
+    _recordDismissed(sid, stored.detail.approval_id);
+  }
+  _approvals.delete(sid);
+  if (sid === _currentSessionId) {
+    _renderApproval?.(null);
+    _renderVisible?.(false);
+    _onVisibleChange?.(false);
+    if (detail.reason === 'timeout') {
+      showInfoCard(sid, i18n.t('chat:approval.timeout'));
+    }
+  }
+}
+window.addEventListener('approval-resolved', _handleApprovalResolved as EventListener);
 // ────────────────────────────────────────────────────────────────────────
 
 export default function ApprovalCard() {
@@ -123,14 +194,23 @@ export default function ApprovalCard() {
 
     setLoading(choice);
     try {
-      await approvalService.respond(approval._session_id || '', choice, approval.approval_id);
-      if (choice === 'session') {
+      const res = await approvalService.respond(approval._session_id || '', choice, approval.approval_id);
+      // `applied` is false when the backend had nothing left to resolve:
+      // the click was a no-op on an approval that had already died.
+      // Absent `applied` (older backend) counts as applied.
+      const applied = res.applied !== false;
+      const sid = approval._session_id || '';
+      if (approval.approval_id) _recordDismissed(sid, approval.approval_id);
+      if (applied && choice === 'session') {
         const patterns = approval.pattern_keys || (approval.pattern_key ? [approval.pattern_key] : []);
         if (patterns.length > 0) {
           useApprovalStore.getState().addApproved(patterns);
         }
       }
-      _approvals.delete(approval._session_id || '');
+      if (!applied) {
+        showInfoCard(sid, t('approval.timeout'));
+      }
+      _approvals.delete(sid);
       setVisible(false);
       setApproval(null);
       _onVisibleChange?.(false);
