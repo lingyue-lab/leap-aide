@@ -1576,6 +1576,83 @@ def handle_get(handler, parsed) -> bool:
 # ── POST routes ───────────────────────────────────────────────────────────────
 
 
+def _collect_pending_approval_ids(sid):
+    """Collect the approval ids the YOLO switch is about to resolve.
+
+    The YOLO switch auto-APPROVES every pending approval for the
+    session.  The ids are collected BEFORE the queues are cleared so the
+    resolution marker can name them: the SDK's ``resolve_gateway_approval``
+    removes the gateway entries, so after the switch there is nothing
+    left to ask for their ids.
+
+    Both queue shapes are covered: the repo-owned list-shaped
+    ``_pending`` queue (and the SDK's legacy single-dict value) and the
+    SDK's live ``_gateway_queues`` -- in production the approval the
+    user sees lives in the gateway queue, so the marker must carry the
+    id THAT approval carried.
+    """
+    ids = []
+    try:
+        with _lock:
+            stored = _pending.get(sid)
+            entries = []
+            if isinstance(stored, list):
+                entries = [e for e in stored if isinstance(e, dict)]
+            elif isinstance(stored, dict):
+                entries = [stored]
+            for entry in entries:
+                aid = entry.get("approval_id")
+                if aid and aid not in ids:
+                    ids.append(aid)
+    except Exception:
+        pass  # best-effort: the marker is a courtesy, never a blocker
+    # The live gateway entries (the SDK's own queue) carry the ids the
+    # streamed approval events carry in production.
+    try:
+        import tools.approval as _approval
+        with _approval._lock:
+            queue = (_approval._gateway_queues.get(sid) or [])
+            for entry in queue:
+                data = getattr(entry, "data", None)
+                if not isinstance(data, dict):
+                    continue
+                aid = data.get("approval_id")
+                if aid and aid not in ids:
+                    ids.append(aid)
+    except Exception:
+        pass  # best-effort: the SDK may be absent or shaped differently
+    return ids
+
+
+def _stamp_yolo_resolution(sid, approval_ids):
+    """Stamp ``approval_resolved{reason: 'yolo'}`` for the YOLO switch.
+
+    The give-up monitor treats "the gateway entry vanished without a
+    respond marker" as a TIMEOUT, and the frontend shows a "this
+    approval timed out; the command was not allowed" notice for that
+    reason.  But the YOLO switch AUTO-APPROVED the command, so that
+    notice would be a false statement about a command that ran.
+
+    Stamping the resolution with a non-timeout reason fixes both ends:
+    the frontend's notice only fires for reason 'timeout', and the
+    monitor's marker re-check (keyed by approval_id) sees the marker and
+    suppresses its own duplicate timeout stamp.
+    """
+    if not approval_ids:
+        return
+    try:
+        stream_id = stream_manager.get_stream_id(sid)
+        if not stream_id:
+            return
+        stream = stream_manager.get_stream_by_id(stream_id)
+        if stream is None:
+            return
+        for aid in approval_ids:
+            stream.put("approval_resolved", {"approval_id": aid, "reason": "yolo"})
+    except Exception:
+        pass  # best-effort; never fail the mode switch for a marker
+
+
 def handle_post(handler, parsed) -> bool:
     """Handle all POST routes. Returns True if handled, False for 404."""
     # CSRF: reject cross-origin browser requests
@@ -2091,6 +2168,10 @@ def handle_post(handler, parsed) -> bool:
             # If switching to yolo, resolve pending approvals
             if mode == "yolo":
                 enable_session_yolo(sid)
+                # Collect the ids BEFORE the queues are cleared: the YOLO
+                # switch auto-approves them, so the card must be closed
+                # with a NON-timeout reason (see _stamp_yolo_resolution).
+                _yolo_ids = _collect_pending_approval_ids(sid)
                 try:
                     from tools.approval import _pending as _p, _lock as _l
                     with _l:
@@ -2098,6 +2179,7 @@ def handle_post(handler, parsed) -> bool:
                 except Exception:
                     pass
                 resolve_gateway_approval(sid, "once", resolve_all=True)
+                _stamp_yolo_resolution(sid, _yolo_ids)
             else:
                 disable_session_yolo(sid)
             result = {"ok": True, "mode": mode, "smart_supported": _is_smart_supported()}
@@ -2128,6 +2210,10 @@ def handle_post(handler, parsed) -> bool:
                 s.sync_webui_metadata()
             except Exception:
                 pass
+            # Collect the ids BEFORE the queues are cleared: the YOLO
+            # switch auto-approves them, so the card must be closed with
+            # a NON-timeout reason (see _stamp_yolo_resolution).
+            _yolo_ids = _collect_pending_approval_ids(sid)
             try:
                 from tools.approval import _pending as _p, _lock as _l
                 with _l:
@@ -2135,6 +2221,7 @@ def handle_post(handler, parsed) -> bool:
             except Exception:
                 pass
             resolve_gateway_approval(sid, "once", resolve_all=True)
+            _stamp_yolo_resolution(sid, _yolo_ids)
         else:
             disable_session_yolo(sid)
             try:
@@ -4986,6 +5073,30 @@ def _handle_workspace_move(handler, body):
         return bad(handler, _sanitize_error(exc), 500)
 
 
+def _approval_entry_matches(pending, approval_id) -> bool:
+    """True when the popped pending entry is the one the click named.
+
+    Old clients send no ``approval_id`` at all; for them the oldest-entry
+    fallback IS the contract, so the entry matches.
+
+    A client that DOES send an id clicked a specific card.  If the entry
+    that was actually popped carries a different id (or none at all),
+    the click did not land on that entry -- it was a stale or unrelated
+    approval that happened to be at the head of the queue.  Reporting
+    that as applied would tell the user their decision landed when it
+    did not, and would write an allowlist for a command the agent never
+    received (issue #92, scenario 4).
+    """
+    if not approval_id:
+        return True
+    if not isinstance(pending, dict):
+        return False
+    entry_id = pending.get("approval_id")
+    if not entry_id:
+        return False
+    return entry_id == approval_id
+
+
 def _handle_approval_respond(handler, body):
     sid = body.get("session_id", "")
     if not sid:
@@ -5018,7 +5129,10 @@ def _handle_approval_respond(handler, body):
             # Legacy single-dict value.
             pending = _pending.pop(sid, None)
 
-    if pending:
+    # The popped entry only counts when the click actually named it.
+    landed = _approval_entry_matches(pending, approval_id)
+
+    if pending and landed:
         keys = pending.get("pattern_keys") or [pending.get("pattern_key", "")]
         if choice == "session":
             for k in keys:
@@ -5069,9 +5183,12 @@ def _handle_approval_respond(handler, body):
     # Report honestly whether the choice was actually applied.  `applied` is
     # false only when the UI queue held no entry AND the gateway had nothing
     # to resolve -- i.e. the click landed on a dead approval (issue #92).
-    # Fail-closed semantics are unchanged: an unresolved approval still
-    # resolves to deny on the agent side.
-    applied = bool(pending) or gw_resolved > 0
+    # A popped entry the click did NOT name (the oldest-entry fallback hit a
+    # stale or unrelated approval) does not count: reporting it as applied
+    # would make the frontend write an allowlist for a command the agent
+    # never received.  Fail-closed semantics are unchanged: an unresolved
+    # approval still resolves to deny on the agent side.
+    applied = (bool(pending) and landed) or gw_resolved > 0
     return j(handler, {"ok": True, "applied": applied, "choice": choice})
 
 

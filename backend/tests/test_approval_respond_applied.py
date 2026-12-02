@@ -8,7 +8,20 @@ import sys
 sys.path.insert(0, str(REPO_ROOT))
 
 import pytest
-import tools.approval
+
+# Import approval internals — shared module-level state within this process.
+# The SDK is optional: without it the file must SKIP, not fail collection.
+try:
+    import tools.approval
+    APPROVAL_AVAILABLE = True
+except ImportError:
+    APPROVAL_AVAILABLE = False
+
+pytestmark = pytest.mark.skipif(
+    not APPROVAL_AVAILABLE,
+    reason="tools.approval not available in this environment"
+)
+
 from app.api import routes
 from app.api.config import ReplayableStream
 

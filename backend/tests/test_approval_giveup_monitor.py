@@ -1,5 +1,4 @@
 """Give-up monitor tests (issue #92, scenario 1)."""
-import contextlib
 import pathlib
 import threading
 import time

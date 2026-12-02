@@ -204,6 +204,37 @@ describe('ApprovalCard replay immunity (issue #92)', () => {
     expect(showInfoCard).toHaveBeenCalledTimes(1);
   });
 
+  it('a yolo resolution closes the card WITHOUT the timeout notice', () => {
+    // The YOLO switch AUTO-APPROVED the command.  Telling the user it
+    // "timed out; the command was not allowed" would be a false
+    // statement about a command that ran, so the notice must stay
+    // silent for every reason other than 'timeout'.
+    const sid = 'sess-res-yolo';
+    mountCard(sid);
+    dispatchApproval(sid, 'a1');
+
+    expect(cardVisible()).toBe(true);
+
+    dispatchResolved({ _session_id: sid, approval_id: 'a1', reason: 'yolo' });
+
+    expect(cardVisible()).toBe(false);
+    expect(showInfoCard).not.toHaveBeenCalled();
+  });
+
+  it('a yolo resolution also blocks the replay of that approval id', () => {
+    const sid = 'sess-res-yolo-replay';
+    mountCard(sid);
+    dispatchApproval(sid, 'a1');
+
+    dispatchResolved({ _session_id: sid, approval_id: 'a1', reason: 'yolo' });
+    expect(cardVisible()).toBe(false);
+
+    // The backend's replay filter drops the paired `approval` event, but
+    // the frontend's dismissed memory is the second line of defence.
+    dispatchApproval(sid, 'a1');
+    expect(cardVisible()).toBe(false);
+  });
+
   it('dismissed id memory is bounded to 50 per session', () => {
     const sid = 'sess-dismissed-cap';
     mountCard(sid);

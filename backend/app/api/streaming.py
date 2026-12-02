@@ -1287,6 +1287,95 @@ def _stamp_pending_approval_id(entry):
     return entry["approval_id"]
 
 
+def _gateway_approval_entry(queue, request_id=None):
+    """Select the live gateway entry an approval event belongs to.
+
+    ``queue`` is the SDK's ``_gateway_queues[session_id]`` list of
+    ``_ApprovalEntry`` objects.  The entry whose ``request_id`` matches
+    the event wins; with no match the first entry still lacking an
+    ``approval_id`` is chosen (the common case: the live approval was
+    just enqueued and carries no id yet).  Returns ``None`` when there is
+    no candidate.  Callers must hold the approval module's ``_lock``.
+    """
+    if not queue:
+        return None
+    if request_id:
+        for entry in queue:
+            data = getattr(entry, "data", None)
+            if isinstance(data, dict) and data.get("request_id") == request_id:
+                return entry
+    for entry in queue:
+        data = getattr(entry, "data", None)
+        if isinstance(data, dict) and not data.get("approval_id"):
+            return entry
+    return None
+
+
+def _stamp_gateway_approval_id(session_id, data, preferred=None):
+    """Return the ``approval_id`` a live gateway approval must carry.
+
+    In production the approval that reaches the UI is the SDK's
+    ``_ApprovalEntry`` in ``tools.approval._gateway_queues``; the
+    ``_pending`` queue the repo owns is empty.  The notify callback
+    receives ``dict(entry.data)`` -- a COPY -- so an id minted for the
+    streamed event never reaches the entry the SDK later resolves.
+    Without the backfill the by-id pop in routes.py has nothing to pop.
+
+    This writes the minted (or reused) id into the gateway entry's own
+    ``data`` dict, under the approval module's lock, for the
+    ``approval_id`` field only.  That dict is the one the SDK's
+    ``resolve_gateway_approval`` matches against, so from now on the
+    gateway entry, the streamed event, the respond by-id pop, the
+    resolution marker and the replay filter all share ONE id.
+
+    An id already present on the entry is never replaced, and calling
+    this twice for the same entry returns the same id.  With no gateway
+    entry (no SDK, unknown session) a fresh id is still returned so the
+    streamed event always carries one.
+
+    *preferred* is an id the caller already resolved elsewhere (the
+    repo-owned ``_pending`` entry, or the event payload itself).  It is
+    written onto a gateway entry that has no id yet, so both queues
+    carry ONE id; an entry that already has an id keeps it.
+    """
+    request_id = (data or {}).get("request_id")
+    try:
+        import tools.approval as _approval
+    except ImportError:
+        aid = uuid.uuid4().hex
+        if isinstance(data, dict):
+            data.setdefault("approval_id", aid)
+        return aid  # no SDK: stamp only, nothing to backfill
+    try:
+        # NOTE: tools.approval._lock is a plain (non-reentrant) Lock, so it
+        # must never be acquired while this thread already holds it.
+        with _approval._lock:
+            queues = getattr(_approval, "_gateway_queues", None) or {}
+            queue = queues.get(session_id) or []
+            entry = _gateway_approval_entry(queue, request_id)
+            if entry is None:
+                aid = uuid.uuid4().hex
+            else:
+                entry_data = getattr(entry, "data", None)
+                if not isinstance(entry_data, dict):
+                    aid = uuid.uuid4().hex
+                else:
+                    existing = entry_data.get("approval_id")
+                    if existing:
+                        aid = existing  # never replace an id that is already set
+                    else:
+                        aid = preferred or uuid.uuid4().hex
+                        entry_data["approval_id"] = aid
+    except Exception:
+        logger.debug("[approval-id] gateway stamp failed for session=%s",
+                     str(session_id)[:12], exc_info=True)
+        aid = uuid.uuid4().hex
+    # The streamed event carries the SAME id as the gateway entry.
+    if isinstance(data, dict):
+        data["approval_id"] = aid
+    return aid
+
+
 # ── Approval give-up monitor (issue #92, scenario 1) ─────────────────────────
 # The backend give-up paths (natural deadline, interrupt deny, YOLO switch)
 # only drop the gateway queue entry and never write to the stream, so a
@@ -1647,7 +1736,9 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 unregister_gateway_notify as _unreg_notify,
             )
             def _approval_notify_cb(approval_data):
-                # Copy first: never mutate the dict the approval module owns.
+                # The callback gets a COPY of the entry's data; the entry's
+                # own dict is stamped below, under the module lock, for the
+                # approval_id field only.
                 data = dict(approval_data)
                 try:
                     from tools.approval import _lock as _ap_lock, _pending as _ap_pending
@@ -1657,7 +1748,8 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                                 _ap_pending.get(session_id),
                                 data.get('request_id')))
                 except ImportError:
-                    _aid = uuid.uuid4().hex  # import failed: stamp only, no backfill
+                    _aid = uuid.uuid4().hex
+                _aid = _stamp_gateway_approval_id(session_id, data, _aid)
                 data.setdefault('approval_id', _aid)
                 put('approval', data)
                 _start_approval_giveup_monitor(
