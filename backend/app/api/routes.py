@@ -5038,7 +5038,7 @@ def _handle_approval_respond(handler, body):
     # thread is parked in entry.event.wait() and needs to be woken up.
     # The gateway thread will call approve_session() with the correct
     # keys after being unblocked.
-    resolve_gateway_approval(sid, choice, resolve_all=False)
+    gw_resolved = resolve_gateway_approval(sid, choice, resolve_all=False)
     # Persist session-approved patterns to the session JSON so they survive
     # restarts.  Must run AFTER resolve_gateway_approval() so the gateway
     # thread has a chance to call approve_session() before we read the set.
@@ -5066,7 +5066,13 @@ def _handle_approval_respond(handler, body):
                 stream.put("approval_resolved", {"approval_id": approval_id})
     except Exception:
         pass  # best-effort; don't fail the response if stream lookup fails
-    return j(handler, {"ok": True, "choice": choice})
+    # Report honestly whether the choice was actually applied.  `applied` is
+    # false only when the UI queue held no entry AND the gateway had nothing
+    # to resolve -- i.e. the click landed on a dead approval (issue #92).
+    # Fail-closed semantics are unchanged: an unresolved approval still
+    # resolves to deny on the agent side.
+    applied = bool(pending) or gw_resolved > 0
+    return j(handler, {"ok": True, "applied": applied, "choice": choice})
 
 
 def _handle_approval_session_list(handler, parsed):
