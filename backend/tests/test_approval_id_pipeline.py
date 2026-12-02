@@ -27,7 +27,7 @@ def test_notify_cb_stamps_approval_id_before_put():
 
 
 def test_polling_fallback_stamps_approval_id_before_put():
-    idx = STREAMING_SRC.find("p = dict(_pending.get(session_id, {}))")
+    idx = STREAMING_SRC.find("p = dict(_pending.get(_sdk_key, {}))")
     assert idx != -1, "polling fallback must still copy _pending"
     block = STREAMING_SRC[idx:idx + 700]
     stamp = block.find("approval_id")

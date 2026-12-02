@@ -30,6 +30,7 @@ from app.api.config import (
 from app.api.helpers import redact_session_data
 from app.api.stream_manager import stream_manager
 from app.api.metering import meter
+from app.api.session_keys import PREFIX, note_session_key, sdk_session_key
 from app.api.subagent_status import (
     delegate_result_is_error,
     effective_subagent_status,
@@ -878,14 +879,14 @@ def _drain_process_notifications_for_session(session, session_id):
         from tools.process_registry import process_registry
         from tools.async_delegation import claim_event_delivery, complete_event_delivery
 
-        session_key = f"agent:main:webui:dm:{session_id}"
+        session_key = sdk_session_key(session_id)
 
         def _owns_current_session_event(evt):
             """Exact-match events for the current session."""
             sk = str(evt.get("session_key") or "")
             origin_ui = str(evt.get("origin_ui_session_id") or "")
             target_sid = origin_ui
-            if not target_sid and sk.startswith("agent:main:webui:dm:"):
+            if not target_sid and sk.startswith(PREFIX):
                 target_sid = sk.split(":")[-1]
             return target_sid == session_id
 
@@ -1351,7 +1352,7 @@ def _stamp_gateway_approval_id(session_id, data, preferred=None):
         # must never be acquired while this thread already holds it.
         with _approval._lock:
             queues = getattr(_approval, "_gateway_queues", None) or {}
-            queue = queues.get(session_id) or []
+            queue = queues.get(sdk_session_key(session_id)) or []
             entry = _gateway_approval_entry(queue, request_id)
             if entry is None:
                 aid = uuid.uuid4().hex
@@ -1433,19 +1434,20 @@ def _clear_giveup_pending_entry(approval_mod, session_id: str, aid: str) -> None
     untouched so cleanup can never kill a live prompt.
     """
     try:
+        key = sdk_session_key(session_id)
         with approval_mod._lock:
-            stored = approval_mod._pending.get(session_id)
+            stored = approval_mod._pending.get(key)
             if isinstance(stored, dict):
                 if stored.get('approval_id') == aid:
-                    approval_mod._pending.pop(session_id, None)
+                    approval_mod._pending.pop(key, None)
             elif isinstance(stored, list):
                 kept = [e for e in stored
                         if not (isinstance(e, dict) and e.get('approval_id') == aid)]
                 if len(kept) != len(stored):
                     if kept:
-                        approval_mod._pending[session_id] = kept
+                        approval_mod._pending[key] = kept
                     else:
-                        approval_mod._pending.pop(session_id, None)
+                        approval_mod._pending.pop(key, None)
     except Exception:
         pass  # best-effort cleanup; never fail the monitor's exit
 
@@ -1495,7 +1497,8 @@ def _approval_giveup_monitor_loop(q, put_fn, session_id: str, aid: str,
             if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
                 break
             try:
-                entries = _approval.list_gateway_approvals(session_id)
+                entries = _approval.list_gateway_approvals(
+                    sdk_session_key(session_id))
             except ImportError:
                 return  # module shape changed mid-flight: exit unmarked
             except Exception:
@@ -1514,7 +1517,8 @@ def _approval_giveup_monitor_loop(q, put_fn, session_id: str, aid: str,
             if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
                 break
             try:
-                entries = _approval.list_gateway_approvals(session_id)
+                entries = _approval.list_gateway_approvals(
+                    sdk_session_key(session_id))
             except ImportError:
                 return
             except Exception:
@@ -1673,7 +1677,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         # inheriting a wrong session_key when multiple agents run concurrently.
         from gateway.session_context import set_session_vars, clear_session_vars
         _session_ctx_tokens = set_session_vars(
-            session_key=f"agent:main:webui:dm:{session_id}",
+            session_key=f"{PREFIX}{session_id}",
             session_id=session_id,
             ui_session_id=session_id,
             source="webui",
@@ -1701,7 +1705,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         _set_thread_env(
             TERMINAL_CWD=str(s.workspace),
             HERMES_EXEC_ASK='1',
-            HERMES_SESSION_KEY=f"agent:main:webui:dm:{session_id}",
+            HERMES_SESSION_KEY=f"{PREFIX}{session_id}",
             HERMES_UI_SESSION_ID=session_id,
             HERMES_HOME=_profile_home,
             HERMES_GATEWAY_SESSION='1',
@@ -1735,6 +1739,14 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 register_gateway_notify as _reg_notify,
                 unregister_gateway_notify as _unreg_notify,
             )
+            # The SDK keys its approval state by get_current_session_key(),
+            # i.e. the PREFIXED key this agent thread binds above.  Register
+            # (and later resolve) under that same key so registration and
+            # lookup cannot disagree (issue #92: the card never appeared
+            # because the bare session id was registered here).
+            _sdk_key = sdk_session_key(session_id)
+            note_session_key(session_id, _sdk_key)
+
             def _approval_notify_cb(approval_data):
                 # The callback gets a COPY of the entry's data; the entry's
                 # own dict is stamped below, under the module lock, for the
@@ -1745,7 +1757,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     with _ap_lock:
                         _aid = _stamp_pending_approval_id(
                             _pending_approval_entry(
-                                _ap_pending.get(session_id),
+                                _ap_pending.get(_sdk_key),
                                 data.get('request_id')))
                 except ImportError:
                     _aid = uuid.uuid4().hex
@@ -1754,7 +1766,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 put('approval', data)
                 _start_approval_giveup_monitor(
                     q, put, session_id, data, cancel_event)
-            _reg_notify(session_id, _approval_notify_cb)
+            _reg_notify(_sdk_key, _approval_notify_cb)
             _approval_registered = True
         except ImportError:
             logger.debug("Approval module not available, falling back to polling")
@@ -2335,9 +2347,10 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     # registered (e.g. older approval module without gateway support).
                     try:
                         from tools.approval import has_pending as _has_pending, _pending, _lock
-                        if _has_pending(session_id):
+                        _sdk_key = sdk_session_key(session_id)
+                        if _has_pending(_sdk_key):
                             with _lock:
-                                _stored = _pending.get(session_id, {})
+                                _stored = _pending.get(_sdk_key, {})
                                 if isinstance(_stored, list):
                                     # Queue shape (routes.submit_pending): surface the
                                     # first entry, like the pending endpoint does.
@@ -2346,7 +2359,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                                               else None)
                                     p = dict(_entry) if _entry else {}
                                 else:
-                                    p = dict(_pending.get(session_id, {}))
+                                    p = dict(_pending.get(_sdk_key, {}))
                                     _entry = _stored if isinstance(_stored, dict) else None
                                 if p:
                                     # Same id on the stored entry and the copy.
@@ -2560,7 +2573,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             # Use the proper session_key format for gateway routing so async
             # delegation completion events can be delivered back to the session.
             if 'gateway_session_key' in _agent_params:
-                _agent_kwargs['gateway_session_key'] = f"agent:main:webui:dm:{session_id}"
+                _agent_kwargs['gateway_session_key'] = f"{PREFIX}{session_id}"
 
             # ── Filesystem checkpoint support ──
             # Read checkpoints config from hermes config.yaml; defaults to disabled.
@@ -3362,7 +3375,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             # still waiting on approval (e.g. stream cancelled mid-approval).
             if _approval_registered and _unreg_notify is not None:
                 try:
-                    _unreg_notify(session_id)
+                    _unreg_notify(sdk_session_key(session_id))
                 except Exception:
                     logger.debug("Failed to unregister approval callback")
             if _clarify_registered and _unreg_clarify_notify is not None:

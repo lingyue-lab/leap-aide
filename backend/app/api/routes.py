@@ -500,6 +500,7 @@ from app.api.workspace import (
 from app.api.upload import handle_upload, handle_transcribe
 from app.api.streaming import _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
+from app.api.session_keys import sdk_session_key
 
 # Approval system (optional -- graceful fallback if agent not available)
 # Split into two try blocks so a missing optional name (e.g. get_session_approved,
@@ -574,15 +575,20 @@ def submit_pending(session_key: str, approval: dict) -> None:
       a specific entry even when multiple approvals are queued simultaneously.
     - Change the storage from a single overwriting dict value to a list, so
       parallel tool calls each get their own approval slot (fixes #527).
+
+    ``session_key`` is a WebUI session id; the queue is keyed by the SDK's
+    session key so the writer and every reader (respond, pending, YOLO)
+    agree on one key.
     """
+    key = sdk_session_key(session_key)
     entry = dict(approval)
     entry.setdefault("approval_id", uuid.uuid4().hex)
     with _lock:
-        queue = _pending.setdefault(session_key, [])
+        queue = _pending.setdefault(key, [])
         # Replace a legacy non-list value if the agent version uses the old pattern.
         if not isinstance(queue, list):
-            _pending[session_key] = [queue]
-            queue = _pending[session_key]
+            _pending[key] = [queue]
+            queue = _pending[key]
         queue.append(entry)
     # NOTE: We do NOT call _submit_pending_raw here — that function overwrites
     # _pending[session_key] with a single dict, which would undo the list we just
@@ -1030,7 +1036,7 @@ def handle_get(handler, parsed) -> bool:
         sid = parse_qs(parsed.query).get("session_id", [""])[0]
         if not sid:
             return bad(handler, "Missing session_id")
-        return j(handler, {"yolo_enabled": is_session_yolo_enabled(sid)})
+        return j(handler, {"yolo_enabled": is_session_yolo_enabled(sdk_session_key(sid))})
 
     if parsed.path == "/api/session/usage":
         sid = parse_qs(parsed.query).get("session_id", [""])[0]
@@ -1594,7 +1600,7 @@ def _collect_pending_approval_ids(sid):
     ids = []
     try:
         with _lock:
-            stored = _pending.get(sid)
+            stored = _pending.get(sdk_session_key(sid))
             entries = []
             if isinstance(stored, list):
                 entries = [e for e in stored if isinstance(e, dict)]
@@ -1611,7 +1617,7 @@ def _collect_pending_approval_ids(sid):
     try:
         import tools.approval as _approval
         with _approval._lock:
-            queue = (_approval._gateway_queues.get(sid) or [])
+            queue = (_approval._gateway_queues.get(sdk_session_key(sid)) or [])
             for entry in queue:
                 data = getattr(entry, "data", None)
                 if not isinstance(data, dict):
@@ -2167,7 +2173,7 @@ def handle_post(handler, parsed) -> bool:
             s.sync_webui_metadata()
             # If switching to yolo, resolve pending approvals
             if mode == "yolo":
-                enable_session_yolo(sid)
+                enable_session_yolo(sdk_session_key(sid))
                 # Collect the ids BEFORE the queues are cleared: the YOLO
                 # switch auto-approves them, so the card must be closed
                 # with a NON-timeout reason (see _stamp_yolo_resolution).
@@ -2175,13 +2181,13 @@ def handle_post(handler, parsed) -> bool:
                 try:
                     from tools.approval import _pending as _p, _lock as _l
                     with _l:
-                        _p.pop(sid, None)
+                        _p.pop(sdk_session_key(sid), None)
                 except Exception:
                     pass
-                resolve_gateway_approval(sid, "once", resolve_all=True)
+                resolve_gateway_approval(sdk_session_key(sid), "once", resolve_all=True)
                 _stamp_yolo_resolution(sid, _yolo_ids)
             else:
-                disable_session_yolo(sid)
+                disable_session_yolo(sdk_session_key(sid))
             result = {"ok": True, "mode": mode, "smart_supported": _is_smart_supported()}
             # Broadcast mode_changed to all active SSE streams so frontend
             # tabs can sync mode state in real time.  Each stream's
@@ -2203,7 +2209,7 @@ def handle_post(handler, parsed) -> bool:
         sid = body["session_id"]
         enabled = bool(body.get("enabled", True))
         if enabled:
-            enable_session_yolo(sid)
+            enable_session_yolo(sdk_session_key(sid))
             try:
                 s = get_session(sid)
                 s.mode = "yolo"
@@ -2217,13 +2223,13 @@ def handle_post(handler, parsed) -> bool:
             try:
                 from tools.approval import _pending as _p, _lock as _l
                 with _l:
-                    _p.pop(sid, None)
+                    _p.pop(sdk_session_key(sid), None)
             except Exception:
                 pass
-            resolve_gateway_approval(sid, "once", resolve_all=True)
+            resolve_gateway_approval(sdk_session_key(sid), "once", resolve_all=True)
             _stamp_yolo_resolution(sid, _yolo_ids)
         else:
-            disable_session_yolo(sid)
+            disable_session_yolo(sdk_session_key(sid))
             try:
                 s = get_session(sid)
                 s.mode = "manual"
@@ -3618,7 +3624,7 @@ def _handle_file_read(handler, parsed):
 def _handle_approval_pending(handler, parsed):
     sid = parse_qs(parsed.query).get("session_id", [""])[0]
     with _lock:
-        queue = _pending.get(sid)
+        queue = _pending.get(sdk_session_key(sid))
         # Support both the new list format and a legacy single-dict value.
         if isinstance(queue, list):
             p = queue[0] if queue else None
@@ -5105,12 +5111,16 @@ def _handle_approval_respond(handler, body):
     if choice not in ("once", "session", "always", "deny"):
         return bad(handler, f"Invalid choice: {choice}")
     approval_id = body.get("approval_id", "")
+    # The SDK keys every approval structure by its own session key (the
+    # prefixed WebUI key), so the pop, the allowlist write and the gateway
+    # resolve must all use that one key.
+    sdk_key = sdk_session_key(sid)
 
     # Pop the targeted entry from the pending queue by approval_id.
     # Falls back to popping the first entry for backward-compat with old clients.
     pending = None
     with _lock:
-        queue = _pending.get(sid)
+        queue = _pending.get(sdk_key)
         if isinstance(queue, list):
             if approval_id:
                 # Find and remove the specific entry by approval_id.
@@ -5124,10 +5134,10 @@ def _handle_approval_respond(handler, body):
             else:
                 pending = queue.pop(0) if queue else None
             if not queue:
-                _pending.pop(sid, None)
+                _pending.pop(sdk_key, None)
         elif queue:
             # Legacy single-dict value.
-            pending = _pending.pop(sid, None)
+            pending = _pending.pop(sdk_key, None)
 
     # The popped entry only counts when the click actually named it.
     landed = _approval_entry_matches(pending, approval_id)
@@ -5136,10 +5146,10 @@ def _handle_approval_respond(handler, body):
         keys = pending.get("pattern_keys") or [pending.get("pattern_key", "")]
         if choice == "session":
             for k in keys:
-                approve_session(sid, k)
+                approve_session(sdk_key, k)
         elif choice == "always":
             for k in keys:
-                approve_session(sid, k)
+                approve_session(sdk_key, k)
                 approve_permanent(k)
             save_permanent_allowlist(_permanent_approved)
         elif choice == "once":
@@ -5152,7 +5162,7 @@ def _handle_approval_respond(handler, body):
     # thread is parked in entry.event.wait() and needs to be woken up.
     # The gateway thread will call approve_session() with the correct
     # keys after being unblocked.
-    gw_resolved = resolve_gateway_approval(sid, choice, resolve_all=False)
+    gw_resolved = resolve_gateway_approval(sdk_key, choice, resolve_all=False)
     # Persist session-approved patterns to the session JSON so they survive
     # restarts.  Must run AFTER resolve_gateway_approval() so the gateway
     # thread has a chance to call approve_session() before we read the set.
@@ -5219,7 +5229,7 @@ def _handle_approval_revoke(handler, body):
     pattern_key = body.get("pattern_key", "")
     if not pattern_key:
         return bad(handler, "pattern_key is required")
-    removed = revoke_session_approval(sid, pattern_key)
+    removed = revoke_session_approval(sdk_session_key(sid), pattern_key)
     if removed:
         # Persist the updated list to the session JSON
         try:

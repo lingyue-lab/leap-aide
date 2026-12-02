@@ -16,6 +16,7 @@ from app.api.config import (
     get_default_model_for_new_session,
 )
 from app.api.agent_sessions import read_importable_agent_session_rows
+from app.api.session_keys import sdk_session_key
 from app.api.stream_manager import stream_manager
 
 logger = logging.getLogger(__name__)
@@ -1084,7 +1085,10 @@ def get_session(sid, metadata_only=False):
         if _saved and isinstance(_saved, list) and len(_saved) > 0:
             try:
                 from tools.approval import restore_session_approvals
-                restore_session_approvals(sid, _saved)
+                # The SDK session set is keyed by the prefixed WebUI key --
+                # the same key approve_session() writes and is_approved()
+                # reads -- so restored approvals must land there too.
+                restore_session_approvals(sdk_session_key(sid), _saved)
             except ImportError:
                 pass
         with LOCK:

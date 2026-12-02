@@ -42,6 +42,7 @@ pytestmark = pytest.mark.skipif(
 from app.api import routes  # noqa: E402
 from app.api import streaming  # noqa: E402
 from app.api.config import ReplayableStream  # noqa: E402
+from app.api.session_keys import sdk_session_key  # noqa: E402
 
 
 class _FakeHandler:
@@ -117,7 +118,7 @@ def test_gateway_entry_carries_the_minted_approval_id(clean_pending):
     })
     request_id = entry.data["request_id"]
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
 
     # The notify callback's payload is a copy of the entry's data.
     data = dict(entry.data)
@@ -134,7 +135,7 @@ def test_gateway_stamp_is_idempotent(clean_pending):
     session_id = "s-i1-idem"
     entry = tools.approval._ApprovalEntry({"command": "ls", "description": "list"})
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
 
     data = dict(entry.data)
     first = streaming._stamp_gateway_approval_id(session_id, data)
@@ -151,7 +152,7 @@ def test_gateway_stamp_preserves_a_preexisting_id(clean_pending):
         "command": "ls", "description": "list", "approval_id": "keep-me",
     })
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
 
     data = dict(entry.data)
     assert streaming._stamp_gateway_approval_id(session_id, data) == "keep-me"
@@ -174,8 +175,8 @@ def test_gateway_stamp_matches_by_request_id(clean_pending):
         "command": "pwd", "description": "pwd", "request_id": "rid-other",
     })
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(other)
-        tools.approval._gateway_queues[session_id].append(wanted)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(other)
+        tools.approval._gateway_queues[sdk_session_key(session_id)].append(wanted)
 
     data = {"request_id": "rid-wanted", "command": "ls"}
     aid = streaming._stamp_gateway_approval_id(session_id, data)
@@ -196,7 +197,7 @@ def test_event_payload_and_gateway_entry_share_one_id(clean_pending):
         "command": "curl evil", "description": "network",
     })
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
 
     event_data = dict(entry.data)
     aid = streaming._stamp_gateway_approval_id(session_id, event_data)
@@ -215,8 +216,8 @@ def test_gateway_stamp_shares_the_pending_queue_id(clean_pending):
     session_id = "s-i1-both"
     entry = tools.approval._ApprovalEntry({"command": "ls", "description": "l"})
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
-        tools.approval._pending[session_id] = [
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
+        tools.approval._pending[sdk_session_key(session_id)] = [
             {"request_id": entry.data["request_id"], "command": "ls"},
         ]
 
@@ -224,12 +225,12 @@ def test_gateway_stamp_shares_the_pending_queue_id(clean_pending):
     with tools.approval._lock:
         pending_id = streaming._stamp_pending_approval_id(
             streaming._pending_approval_entry(
-                tools.approval._pending.get(session_id),
+                tools.approval._pending.get(sdk_session_key(session_id)),
                 data.get("request_id")))
     aid = streaming._stamp_gateway_approval_id(session_id, data, pending_id)
     assert aid == pending_id
     assert entry.data["approval_id"] == pending_id
-    assert tools.approval._pending[session_id][0]["approval_id"] == pending_id
+    assert tools.approval._pending[sdk_session_key(session_id)][0]["approval_id"] == pending_id
 
 
 def test_gateway_stamp_never_touches_an_unrelated_entry(clean_pending):
@@ -240,8 +241,8 @@ def test_gateway_stamp_never_touches_an_unrelated_entry(clean_pending):
     })
     fresh = tools.approval._ApprovalEntry({"command": "pwd", "description": "p"})
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(stamped)
-        tools.approval._gateway_queues[session_id].append(fresh)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(stamped)
+        tools.approval._gateway_queues[sdk_session_key(session_id)].append(fresh)
 
     data = {"request_id": fresh.data["request_id"], "command": "pwd"}
     aid = streaming._stamp_gateway_approval_id(session_id, data)
@@ -261,8 +262,8 @@ def test_gateway_stamp_does_not_deadlock_on_the_module_lock(clean_pending):
     session_id = "s-i1-lock"
     entry = tools.approval._ApprovalEntry({"command": "ls", "description": "l"})
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(session_id, []).append(entry)
-        tools.approval._pending[session_id] = [
+        tools.approval._gateway_queues.setdefault(sdk_session_key(session_id), []).append(entry)
+        tools.approval._pending[sdk_session_key(session_id)] = [
             {"request_id": entry.data["request_id"], "command": "ls"},
         ]
 
@@ -273,7 +274,7 @@ def test_gateway_stamp_does_not_deadlock_on_the_module_lock(clean_pending):
         with tools.approval._lock:
             pending_id = streaming._stamp_pending_approval_id(
                 streaming._pending_approval_entry(
-                    tools.approval._pending.get(session_id),
+                    tools.approval._pending.get(sdk_session_key(session_id)),
                     data.get("request_id")))
         result["aid"] = streaming._stamp_gateway_approval_id(
             session_id, data, pending_id)
@@ -298,7 +299,7 @@ def test_applied_false_when_clicked_id_is_not_the_popped_entry(
     """
     monkeypatch.setattr(routes, "resolve_gateway_approval", lambda *a, **k: 0)
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
         ]
     h = _FakeHandler()
@@ -320,7 +321,7 @@ def test_stale_entry_does_not_write_a_session_allowlist(
     monkeypatch.setattr(routes, "approve_session",
                         lambda sid, key: approved.append((sid, key)))
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
         ]
     h = _FakeHandler()
@@ -341,7 +342,7 @@ def test_stale_entry_does_not_write_a_permanent_allowlist(
                         lambda key: permanent.append(key))
     monkeypatch.setattr(routes, "save_permanent_allowlist", lambda *a: None)
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
         ]
     h = _FakeHandler()
@@ -355,7 +356,7 @@ def test_matching_entry_still_reports_applied(clean_pending, monkeypatch):
     """I-2 (no regression): a click that DID land on its entry applies."""
     monkeypatch.setattr(routes, "resolve_gateway_approval", lambda *a, **k: 0)
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
             {"approval_id": "a1", "command": "pwd", "pattern_keys": ["pwd"]},
         ]
@@ -374,7 +375,7 @@ def test_legacy_client_without_approval_id_still_applies(
     """
     monkeypatch.setattr(routes, "resolve_gateway_approval", lambda *a, **k: 0)
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
         ]
     h = _FakeHandler()
@@ -393,14 +394,16 @@ def test_stale_entry_still_resolves_the_gateway(clean_pending, monkeypatch):
     monkeypatch.setattr(routes, "resolve_gateway_approval",
                         lambda *a, **k: calls.append((a, k)) or 0)
     with tools.approval._lock:
-        tools.approval._pending["s2"] = [
+        tools.approval._pending[sdk_session_key("s2")] = [
             {"approval_id": "a2", "command": "ls", "pattern_keys": ["ls"]},
         ]
     h = _FakeHandler()
     routes._handle_approval_respond(
         h, {"session_id": "s2", "choice": "session", "approval_id": "a1"})
     assert calls, "resolve_gateway_approval must still be called"
-    assert calls[0][0][0] == "s2"
+    # The SDK key, not the bare WebUI session id, is what the agent thread
+    # registered and is waiting on.
+    assert calls[0][0][0] == sdk_session_key("s2")
     assert calls[0][0][1] == "session"
     assert calls[0][1].get("resolve_all") is False
 
@@ -429,7 +432,7 @@ def test_yolo_switch_stamps_a_non_timeout_marker(clean_pending, monkeypatch):
     monkeypatch.setattr(routes, "resolve_gateway_approval",
                         lambda *a, **k: 1)
     with tools.approval._lock:
-        tools.approval._pending[sid] = [
+        tools.approval._pending[sdk_session_key(sid)] = [
             {"approval_id": "a-yolo", "command": "ls", "pattern_keys": ["ls"]},
         ]
 
@@ -450,7 +453,7 @@ def test_yolo_endpoint_stamps_a_non_timeout_marker(clean_pending, monkeypatch):
     monkeypatch.setattr(routes, "resolve_gateway_approval",
                         lambda *a, **k: 1)
     with tools.approval._lock:
-        tools.approval._pending[sid] = [
+        tools.approval._pending[sdk_session_key(sid)] = [
             {"approval_id": "a-yolo-legacy", "command": "ls",
              "pattern_keys": ["ls"]},
         ]
@@ -476,7 +479,7 @@ def test_yolo_marker_carries_the_yolo_reason(clean_pending, monkeypatch):
     monkeypatch.setattr(routes, "resolve_gateway_approval",
                         lambda *a, **k: 1)
     with tools.approval._lock:
-        tools.approval._pending[sid] = [
+        tools.approval._pending[sdk_session_key(sid)] = [
             {"approval_id": "a-yolo-reason", "command": "ls",
              "pattern_keys": ["ls"]},
         ]
@@ -506,7 +509,7 @@ def test_yolo_marker_names_the_gateway_entry_id(clean_pending, monkeypatch):
         "command": "ls", "description": "list", "approval_id": "a-gw",
     })
     with tools.approval._lock:
-        tools.approval._gateway_queues.setdefault(sid, []).append(entry)
+        tools.approval._gateway_queues.setdefault(sdk_session_key(sid), []).append(entry)
 
     handler = _FakeHandler({"session_id": sid, "mode": "yolo"})
     routes.handle_post(handler, _Parsed("/api/session/mode"))

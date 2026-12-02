@@ -24,6 +24,7 @@ pytestmark = pytest.mark.skipif(
 
 from app.api import routes
 from app.api.config import ReplayableStream
+from app.api.session_keys import sdk_session_key
 
 
 class _FakeHandler:
@@ -68,7 +69,7 @@ def test_applied_false_when_nothing_to_resolve(clean_pending, monkeypatch):
 def test_applied_true_when_pending_present(clean_pending, monkeypatch):
     monkeypatch.setattr(routes, "resolve_gateway_approval", lambda *a, **k: 0)
     with tools.approval._lock:
-        tools.approval._pending["s1"] = {"approval_id": "a1", "command": "ls"}
+        tools.approval._pending[sdk_session_key("s1")] = {"approval_id": "a1", "command": "ls"}
     h = _FakeHandler()
     routes._handle_approval_respond(
         h, {"session_id": "s1", "choice": "deny", "approval_id": "a1"})
@@ -91,7 +92,7 @@ def test_respond_with_approval_id_writes_marker(clean_pending, monkeypatch):
     monkeypatch.setattr(routes.stream_manager, "get_stream_id", lambda sid: "st1")
     monkeypatch.setattr(routes.stream_manager, "get_stream_by_id", lambda sid: stream)
     with tools.approval._lock:
-        tools.approval._pending["s1"] = {"approval_id": "a1", "command": "ls"}
+        tools.approval._pending[sdk_session_key("s1")] = {"approval_id": "a1", "command": "ls"}
     h = _FakeHandler()
     routes._handle_approval_respond(
         h, {"session_id": "s1", "choice": "deny", "approval_id": "a1"})
