@@ -31,6 +31,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Workspaces Panel git history now works on directories owned by another user: each backend git read injects the workspace path as a per-invocation `safe.directory`, so the branch and commit history show up without first running `git config --global --add safe.directory` by hand.
 - Background delegation (subagent) completion summaries are no longer silently dropped when they arrive while the session is still replying: the event now waits in the queue and is delivered as its own summary turn once the current turn finishes.
 - A background delegation that runs longer than the idle timeout now still reports back: the session's completion poller no longer retires while the session owns a running delegation, and it drains the shared queue before deciding to stop, so a summary that arrives late is delivered instead of waiting for a service restart.
+- Approval cards no longer come back to life after they are answered: a streamed approval now carries an id that the live approval, the response and the replay filter all share, so an answered card is dropped from the replay instead of reappearing on refresh or reconnect. A click on a card whose approval had already died is now reported as not applied, and no session allowlist is written for a command the agent never received.
+- Switching a session to YOLO mode no longer claims that the command was denied: the switch auto-approves the pending approvals, so the card is now closed with an "approved by YOLO" resolution instead of a "this approval timed out; the command was not allowed" notice, and an approval that runs out of time still says so.
 
 ## [0.1.0] - 2026-11-09
 
