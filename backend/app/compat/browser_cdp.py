@@ -65,8 +65,8 @@ def _receptionist_cdp_url():
     session_key = (overrides.get("HERMES_SESSION_KEY") or "").strip()
     if not session_key:
         return None
-    # webui format is agent:main:webui:dm:<session_id>; a bare session id
-    # (routes.py sync path) also works with rsplit.
+    # webui format is agent:main:webui:dm:<session_id>; rsplit also accepts
+    # a bare session id, so both shapes keep resolving to the LeapAide id.
     session_id = session_key.rsplit(":", 1)[-1]
     if not session_id:
         return None

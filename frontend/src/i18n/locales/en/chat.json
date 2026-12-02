@@ -32,7 +32,8 @@
     "once": "Approve once",
     "session": "Approve for session",
     "always": "Always allow",
-    "deny": "Deny"
+    "deny": "Deny",
+    "timeout": "This approval timed out; the command was not allowed."
   },
   "clarify": {
     "title": "Question",

@@ -30,6 +30,7 @@ from app.api.config import (
 from app.api.helpers import redact_session_data
 from app.api.stream_manager import stream_manager
 from app.api.metering import meter
+from app.api.session_keys import PREFIX, note_session_key, sdk_session_key
 from app.api.subagent_status import (
     delegate_result_is_error,
     effective_subagent_status,
@@ -878,14 +879,14 @@ def _drain_process_notifications_for_session(session, session_id):
         from tools.process_registry import process_registry
         from tools.async_delegation import claim_event_delivery, complete_event_delivery
 
-        session_key = f"agent:main:webui:dm:{session_id}"
+        session_key = sdk_session_key(session_id)
 
         def _owns_current_session_event(evt):
             """Exact-match events for the current session."""
             sk = str(evt.get("session_key") or "")
             origin_ui = str(evt.get("origin_ui_session_id") or "")
             target_sid = origin_ui
-            if not target_sid and sk.startswith("agent:main:webui:dm:"):
+            if not target_sid and sk.startswith(PREFIX):
                 target_sid = sk.split(":")[-1]
             return target_sid == session_id
 
@@ -1247,6 +1248,309 @@ def _ensure_failed_user_message(s, msg_text) -> None:
         )
 
 
+def _pending_approval_entry(stored, request_id=None):
+    """Select the ``_pending[session_id]`` entry an approval event belongs to.
+
+    ``stored`` is the raw per-session value: a single dict (legacy agent
+    shape) or a list of entry dicts (routes.submit_pending queue shape).
+    For a list, the entry whose ``request_id`` matches wins; with no match
+    the first entry still lacking an ``approval_id`` is chosen. Returns
+    ``None`` when there is no candidate. Callers must hold the approval
+    module's ``_lock`` when *stored* came from ``_pending``.
+    """
+    if isinstance(stored, dict):
+        return stored
+    if isinstance(stored, list):
+        if request_id:
+            for cand in stored:
+                if isinstance(cand, dict) and cand.get("request_id") == request_id:
+                    return cand
+        for cand in stored:
+            if isinstance(cand, dict) and not cand.get("approval_id"):
+                return cand
+    return None
+
+
+def _stamp_pending_approval_id(entry):
+    """Return the ``approval_id`` for a streamed approval event.
+
+    Reuses the id already on *entry*; otherwise generates a uuid4 hex and
+    backfills it onto the entry so respond's by-id pop, the give-up
+    monitor, and the replay marker can all pair against the same id.
+    A missing or non-dict *entry* yields a fresh id with nothing to
+    backfill. Caller must hold the approval module's ``_lock`` when
+    *entry* lives in ``_pending``.
+    """
+    if not isinstance(entry, dict):
+        return uuid.uuid4().hex
+    if not entry.get("approval_id"):
+        entry["approval_id"] = uuid.uuid4().hex
+    return entry["approval_id"]
+
+
+def _gateway_approval_entry(queue, request_id=None):
+    """Select the live gateway entry an approval event belongs to.
+
+    ``queue`` is the SDK's ``_gateway_queues[session_id]`` list of
+    ``_ApprovalEntry`` objects.  The entry whose ``request_id`` matches
+    the event wins; with no match the first entry still lacking an
+    ``approval_id`` is chosen (the common case: the live approval was
+    just enqueued and carries no id yet).  Returns ``None`` when there is
+    no candidate.  Callers must hold the approval module's ``_lock``.
+    """
+    if not queue:
+        return None
+    if request_id:
+        for entry in queue:
+            data = getattr(entry, "data", None)
+            if isinstance(data, dict) and data.get("request_id") == request_id:
+                return entry
+    for entry in queue:
+        data = getattr(entry, "data", None)
+        if isinstance(data, dict) and not data.get("approval_id"):
+            return entry
+    return None
+
+
+def _stamp_gateway_approval_id(session_id, data, preferred=None):
+    """Return the ``approval_id`` a live gateway approval must carry.
+
+    In production the approval that reaches the UI is the SDK's
+    ``_ApprovalEntry`` in ``tools.approval._gateway_queues``; the
+    ``_pending`` queue the repo owns is empty.  The notify callback
+    receives ``dict(entry.data)`` -- a COPY -- so an id minted for the
+    streamed event never reaches the entry the SDK later resolves.
+    Without the backfill the by-id pop in routes.py has nothing to pop.
+
+    This writes the minted (or reused) id into the gateway entry's own
+    ``data`` dict, under the approval module's lock, for the
+    ``approval_id`` field only.  That dict is the one the SDK's
+    ``resolve_gateway_approval`` matches against, so from now on the
+    gateway entry, the streamed event, the respond by-id pop, the
+    resolution marker and the replay filter all share ONE id.
+
+    An id already present on the entry is never replaced, and calling
+    this twice for the same entry returns the same id.  With no gateway
+    entry (no SDK, unknown session) a fresh id is still returned so the
+    streamed event always carries one.
+
+    *preferred* is an id the caller already resolved elsewhere (the
+    repo-owned ``_pending`` entry, or the event payload itself).  It is
+    written onto a gateway entry that has no id yet, so both queues
+    carry ONE id; an entry that already has an id keeps it.
+    """
+    request_id = (data or {}).get("request_id")
+    try:
+        import tools.approval as _approval
+    except ImportError:
+        aid = uuid.uuid4().hex
+        if isinstance(data, dict):
+            data.setdefault("approval_id", aid)
+        return aid  # no SDK: stamp only, nothing to backfill
+    try:
+        # NOTE: tools.approval._lock is a plain (non-reentrant) Lock, so it
+        # must never be acquired while this thread already holds it.
+        with _approval._lock:
+            queues = getattr(_approval, "_gateway_queues", None) or {}
+            queue = queues.get(sdk_session_key(session_id)) or []
+            entry = _gateway_approval_entry(queue, request_id)
+            if entry is None:
+                aid = uuid.uuid4().hex
+            else:
+                entry_data = getattr(entry, "data", None)
+                if not isinstance(entry_data, dict):
+                    aid = uuid.uuid4().hex
+                else:
+                    existing = entry_data.get("approval_id")
+                    if existing:
+                        aid = existing  # never replace an id that is already set
+                    else:
+                        aid = preferred or uuid.uuid4().hex
+                        entry_data["approval_id"] = aid
+    except Exception:
+        logger.debug("[approval-id] gateway stamp failed for session=%s",
+                     str(session_id)[:12], exc_info=True)
+        aid = uuid.uuid4().hex
+    # The streamed event carries the SAME id as the gateway entry.
+    if isinstance(data, dict):
+        data["approval_id"] = aid
+    return aid
+
+
+# ── Approval give-up monitor (issue #92, scenario 1) ─────────────────────────
+# The backend give-up paths (natural deadline, interrupt deny, YOLO switch)
+# only drop the gateway queue entry and never write to the stream, so a
+# timed-out approval leaves a live-looking card on screen and in replay
+# history.  Started at both `approval` put points, this bounded daemon
+# thread watches the gateway queue and stamps
+# approval_resolved{reason: timeout} once the entry disappears unresponded.
+_APPROVAL_GIVEUP_POLL_S = 1.0
+_APPROVAL_GIVEUP_MARGIN_S = 30.0
+_active_giveup_monitors: set[tuple[str, str]] = set()
+_active_giveup_monitors_lock = threading.Lock()
+
+
+def _start_approval_giveup_monitor(q, put_fn, session_id: str,
+                                   approval_data: dict, cancel_event) -> None:
+    """Stamp approval_resolved(timeout) when a gateway approval dies unresponded."""
+    aid = approval_data.get('approval_id')
+    if not aid:
+        return  # Task 1 guarantees production events carry one
+    rid = approval_data.get('request_id') or ''
+    key = (session_id, rid or aid)
+    with _active_giveup_monitors_lock:
+        if key in _active_giveup_monitors:
+            return  # duplicate delivery must not spawn a second monitor
+        _active_giveup_monitors.add(key)
+    threading.Thread(
+        target=_approval_giveup_monitor_loop,
+        args=(q, put_fn, session_id, aid, rid, key, cancel_event),
+        name='approval-giveup',
+        daemon=True,
+    ).start()
+
+
+def _gateway_entries_alive(entries, rid: str) -> bool:
+    """Liveness rule for one poll of ``list_gateway_approvals``.
+
+    With a ``request_id`` the entry must pair by that id; without one,
+    only an empty queue counts as gone.  External queue entries never
+    carry ``approval_id``, so liveness must never be judged by it — a
+    foreign entry would otherwise be mistaken for ours and killed.
+    """
+    entries = [e for e in entries or [] if isinstance(e, dict)]
+    if rid:
+        return any(e.get('request_id') == rid for e in entries)
+    return bool(entries)
+
+
+def _clear_giveup_pending_entry(approval_mod, session_id: str, aid: str) -> None:
+    """Best-effort removal of the residual ``_pending`` entry after a stamp.
+
+    Handles both stored shapes: the legacy single dict (one approval per
+    session) and the routes.submit_pending list-of-dicts queue.  Only
+    entries carrying this approval's id are removed; a newer unrelated
+    approval (different id) or an entry that never got an id is left
+    untouched so cleanup can never kill a live prompt.
+    """
+    try:
+        key = sdk_session_key(session_id)
+        with approval_mod._lock:
+            stored = approval_mod._pending.get(key)
+            if isinstance(stored, dict):
+                if stored.get('approval_id') == aid:
+                    approval_mod._pending.pop(key, None)
+            elif isinstance(stored, list):
+                kept = [e for e in stored
+                        if not (isinstance(e, dict) and e.get('approval_id') == aid)]
+                if len(kept) != len(stored):
+                    if kept:
+                        approval_mod._pending[key] = kept
+                    else:
+                        approval_mod._pending.pop(key, None)
+    except Exception:
+        pass  # best-effort cleanup; never fail the monitor's exit
+
+
+def _current_session_stream(session_id: str):
+    """Resolve the session's CURRENT stream, or None when it has none.
+
+    The give-up monitor outlives the turn that started it: a reconnect
+    opens a new stream for the session, and the turn's own stream is
+    closed and unregistered when the turn ends.  The respond marker
+    (Task 3) and the timeout stamp therefore have to be read from and
+    written to the stream that is current *at that moment*, not the one
+    captured at turn start.
+    """
+    try:
+        stream_id = stream_manager.get_stream_id(session_id)
+        if not stream_id:
+            return None
+        return stream_manager.get_stream_by_id(stream_id)
+    except Exception:
+        logger.debug("[approval-giveup] stream lookup failed for session=%s",
+                     str(session_id)[:12], exc_info=True)
+        return None
+
+
+def _approval_giveup_monitor_loop(q, put_fn, session_id: str, aid: str,
+                                  rid: str, key, cancel_event) -> None:
+    """Bounded poll loop: alive -> wait, dead -> grace re-check -> stamp.
+
+    Thread lifetime is capped at timeout + margin plus at most one grace
+    poll tick; waiting on cancel_event each round wakes it promptly so a
+    finished stream never leaks the thread.  The registry entry is
+    discarded on every exit path.
+    """
+    try:
+        try:
+            import tools.approval as _approval
+        except ImportError:
+            return  # approval module unavailable: nothing to monitor
+        try:
+            timeout = int(_approval._get_approval_timeout())
+        except Exception:
+            timeout = 300  # mirrors the config default
+        deadline = time.monotonic() + timeout + _APPROVAL_GIVEUP_MARGIN_S
+        while not cancel_event.is_set() and time.monotonic() < deadline:
+            # Wait first each round so cancel_event wakes us promptly.
+            if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
+                break
+            try:
+                entries = _approval.list_gateway_approvals(
+                    sdk_session_key(session_id))
+            except ImportError:
+                return  # module shape changed mid-flight: exit unmarked
+            except Exception:
+                # A backend hiccup (unknown session key, type error, ...)
+                # must never kill the monitor: that is the failure this
+                # whole feature exists to prevent.  Skip this round and
+                # retry on the next tick; liveness stays unconfirmed, so
+                # nothing is stamped.
+                logger.debug(
+                    "[approval-giveup] list_gateway_approvals failed for "
+                    "session=%s", str(session_id)[:12], exc_info=True)
+                continue
+            if _gateway_entries_alive(entries, rid):
+                continue  # still pending: stay alive until the deadline
+            # Entry disappeared: one grace tick narrows the respond race.
+            if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
+                break
+            try:
+                entries = _approval.list_gateway_approvals(
+                    sdk_session_key(session_id))
+            except ImportError:
+                return
+            except Exception:
+                logger.debug(
+                    "[approval-giveup] grace re-check failed for session=%s",
+                    str(session_id)[:12], exc_info=True)
+                continue  # retry the whole check; never stamp on doubt
+            if _gateway_entries_alive(entries, rid):
+                return  # revived during grace: never kill a live approval
+            # One resolution point for both the marker re-check and the
+            # stamp: the session's CURRENT stream (a reconnect may have
+            # replaced the turn-start stream, and the turn-start stream is
+            # closed once the turn ends, which would silently drop the
+            # stamp).  The captured stream stays the fallback.
+            current = _current_session_stream(session_id)
+            target = current if current is not None else q
+            if any(ev == 'approval_resolved'
+                   and (data or {}).get('approval_id') == aid
+                   for ev, data in target.replay()):
+                return  # respond marker landed first
+            stamp = {'approval_id': aid, 'reason': 'timeout'}
+            if current is not None:
+                current.put('approval_resolved', stamp)
+            else:
+                put_fn('approval_resolved', stamp)
+            _clear_giveup_pending_entry(_approval, session_id, aid)
+            return
+    finally:
+        with _active_giveup_monitors_lock:
+            _active_giveup_monitors.discard(key)
+
+
 def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, attachments=None, drain_message=False, *, ephemeral=False, runs_configured_default=False):
     """Run agent in background thread, writing SSE events to stream_manager.
 
@@ -1261,6 +1565,13 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     q = stream_manager.get_stream_by_id(stream_id)
     if q is None:
         return
+    # One key for the whole turn (issue #92): the SDK keys every approval
+    # structure by get_current_session_key(), so the ContextVar/thread-env
+    # bindings, the notify registration, the gateway_session_key kwarg and
+    # the unregister must all use the SAME string.  Deriving it once here
+    # makes that invariant hold by construction instead of depending on
+    # separate expressions agreeing.
+    _sdk_key = sdk_session_key(session_id)
     _stream_t0 = time.monotonic()  # issue #8: time-to-first-token reference
     s = None
     _rt = {}
@@ -1371,9 +1682,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         # set_session_vars uses ContextVar so each _run_agent_streaming thread
         # has its own HERMES_SESSION_KEY. This prevents child processes from
         # inheriting a wrong session_key when multiple agents run concurrently.
+        # The key is the turn's single _sdk_key (see the top of this
+        # function), so the session key the agent thread binds is the same
+        # value the approval registry is keyed by.
         from gateway.session_context import set_session_vars, clear_session_vars
         _session_ctx_tokens = set_session_vars(
-            session_key=f"agent:main:webui:dm:{session_id}",
+            session_key=_sdk_key,
             session_id=session_id,
             ui_session_id=session_id,
             source="webui",
@@ -1401,7 +1715,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         _set_thread_env(
             TERMINAL_CWD=str(s.workspace),
             HERMES_EXEC_ASK='1',
-            HERMES_SESSION_KEY=f"agent:main:webui:dm:{session_id}",
+            HERMES_SESSION_KEY=_sdk_key,
             HERMES_UI_SESSION_ID=session_id,
             HERMES_HOME=_profile_home,
             HERMES_GATEWAY_SESSION='1',
@@ -1435,9 +1749,33 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 register_gateway_notify as _reg_notify,
                 unregister_gateway_notify as _unreg_notify,
             )
+            # The SDK keys its approval state by get_current_session_key(),
+            # i.e. the key this agent thread bound above.  Register (and
+            # later resolve) under that same _sdk_key so registration and
+            # lookup cannot disagree (issue #92: the card never appeared
+            # because the bare session id was registered here).
+            note_session_key(session_id, _sdk_key)
+
             def _approval_notify_cb(approval_data):
-                put('approval', approval_data)
-            _reg_notify(session_id, _approval_notify_cb)
+                # The callback gets a COPY of the entry's data; the entry's
+                # own dict is stamped below, under the module lock, for the
+                # approval_id field only.
+                data = dict(approval_data)
+                try:
+                    from tools.approval import _lock as _ap_lock, _pending as _ap_pending
+                    with _ap_lock:
+                        _aid = _stamp_pending_approval_id(
+                            _pending_approval_entry(
+                                _ap_pending.get(_sdk_key),
+                                data.get('request_id')))
+                except ImportError:
+                    _aid = uuid.uuid4().hex
+                _aid = _stamp_gateway_approval_id(session_id, data, _aid)
+                data.setdefault('approval_id', _aid)
+                put('approval', data)
+                _start_approval_giveup_monitor(
+                    q, put, session_id, data, cancel_event)
+            _reg_notify(_sdk_key, _approval_notify_cb)
             _approval_registered = True
         except ImportError:
             logger.debug("Approval module not available, falling back to polling")
@@ -2016,13 +2354,31 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                         pass
                     # Fallback: poll for pending approval in case notify_cb wasn't
                     # registered (e.g. older approval module without gateway support).
+                    # Reads the turn's single _sdk_key (bound at the top of
+                    # _run_agent_streaming), so it is the same key space the
+                    # registration and the HTTP readers use.
                     try:
                         from tools.approval import has_pending as _has_pending, _pending, _lock
-                        if _has_pending(session_id):
+                        if _has_pending(_sdk_key):
                             with _lock:
-                                p = dict(_pending.get(session_id, {}))
+                                _stored = _pending.get(_sdk_key, {})
+                                if isinstance(_stored, list):
+                                    # Queue shape (routes.submit_pending): surface the
+                                    # first entry, like the pending endpoint does.
+                                    _entry = (_stored[0]
+                                              if _stored and isinstance(_stored[0], dict)
+                                              else None)
+                                    p = dict(_entry) if _entry else {}
+                                else:
+                                    p = dict(_pending.get(_sdk_key, {}))
+                                    _entry = _stored if isinstance(_stored, dict) else None
+                                if p:
+                                    # Same id on the stored entry and the copy.
+                                    p['approval_id'] = _stamp_pending_approval_id(_entry)
                             if p:
                                 put('approval', p)
+                                _start_approval_giveup_monitor(
+                                    q, put, session_id, p, cancel_event)
                     except ImportError:
                         pass
                     return
@@ -2228,7 +2584,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             # Use the proper session_key format for gateway routing so async
             # delegation completion events can be delivered back to the session.
             if 'gateway_session_key' in _agent_params:
-                _agent_kwargs['gateway_session_key'] = f"agent:main:webui:dm:{session_id}"
+                _agent_kwargs['gateway_session_key'] = _sdk_key
 
             # ── Filesystem checkpoint support ──
             # Read checkpoints config from hermes config.yaml; defaults to disabled.
@@ -3028,9 +3384,14 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             _metering_stop.set()
             # Unregister the gateway approval callback and unblock any threads
             # still waiting on approval (e.g. stream cancelled mid-approval).
+            # Use the SAME key that was registered (this turn's _sdk_key),
+            # never a fresh derivation: if the recorded map ever moved, a
+            # re-derived key would miss and the callback would stay in
+            # _gateway_notify_cbs for the life of the process.  The
+            # derivation stays only as a defensive fallback.
             if _approval_registered and _unreg_notify is not None:
                 try:
-                    _unreg_notify(session_id)
+                    _unreg_notify(_sdk_key or sdk_session_key(session_id))
                 except Exception:
                     logger.debug("Failed to unregister approval callback")
             if _clarify_registered and _unreg_clarify_notify is not None:

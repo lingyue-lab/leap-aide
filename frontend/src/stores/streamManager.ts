@@ -718,8 +718,11 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     }
 
     case 'done': {
-      // Stream is over — dismiss any open ClarifyCard silently.
+      // Stream is over — dismiss any open ClarifyCard/ApprovalCard silently.
       window.dispatchEvent(new CustomEvent('clarify-resolved', {
+        detail: { reason: 'stream-ended', _session_id: sessionId },
+      }));
+      window.dispatchEvent(new CustomEvent('approval-resolved', {
         detail: { reason: 'stream-ended', _session_id: sessionId },
       }));
       // Always clear useChatStore.busy — even if StreamManager state was
@@ -832,8 +835,11 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     }
 
     case 'cancel': {
-      // Stream is over — dismiss any open ClarifyCard silently.
+      // Stream is over — dismiss any open ClarifyCard/ApprovalCard silently.
       window.dispatchEvent(new CustomEvent('clarify-resolved', {
+        detail: { reason: 'stream-ended', _session_id: sessionId },
+      }));
+      window.dispatchEvent(new CustomEvent('approval-resolved', {
         detail: { reason: 'stream-ended', _session_id: sessionId },
       }));
       _dismissCompressing(sessionId);
@@ -863,6 +869,13 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       // Backend resolved this prompt (timeout or answer): forward so
       // ClarifyCard can dismiss now instead of waiting for its timer.
       window.dispatchEvent(new CustomEvent('clarify-resolved', { detail: { ...data, _session_id: sessionId } }));
+      break;
+    }
+
+    case 'approval_resolved': {
+      // Backend resolved this approval (timeout or answer): forward so
+      // ApprovalCard can dismiss now instead of waiting for its timer.
+      window.dispatchEvent(new CustomEvent('approval-resolved', { detail: { ...data, _session_id: sessionId } }));
       break;
     }
 
