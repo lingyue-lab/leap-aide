@@ -4509,7 +4509,10 @@ def _handle_chat_sync(handler, body):
                 "write_file, read_file, search_files, terminal workdir, and patch. "
                 "Never fall back to a hardcoded path when this tag is present."
             )
-            from app.api.streaming import _sanitize_messages_for_api, _restore_reasoning_metadata
+            from app.api.streaming import (
+                _postprocess_messages,
+                _sanitize_messages_for_api,
+            )
 
             _previous_messages = list(s.messages or [])
 
@@ -4536,9 +4539,16 @@ def _handle_chat_sync(handler, body):
                 os.environ["HERMES_SESSION_KEY"] = old_session_key
         _clear_thread_env()
     with _get_session_agent_lock(s.session_id):
-        s.messages = _restore_reasoning_metadata(
-            _previous_messages,
-            result.get("messages") or s.messages,
+        # Same hand-off as the streaming path: the agent's returned list
+        # replaces the session messages, then the shared post-processor
+        # (XML stripping, timestamp/reasoning hygiene) runs over the new
+        # slice.  There is no separate reasoning-metadata restore helper.
+        _agent_msgs = result.get("messages") or s.messages
+        s.messages = _agent_msgs
+        _postprocess_messages(
+            s.messages,
+            start_idx=len(_previous_messages),
+            msg_text=msg,
         )
         # Title column is owned by the hermes-agent SDK — webui must not
         # write it (CLAUDE.md). The SDK auto-titles via maybe_auto_title()

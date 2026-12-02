@@ -374,10 +374,16 @@ def test_sync_chat_start_binds_the_prefixed_session_key(monkeypatch, tmp_path):
     ``get_current_session_key()`` from ``HERMES_SESSION_KEY`` there.  A
     bare id would file every approval of that turn under a key no reader
     looks at -- the same mismatch the streaming path already avoids.
+
+    The same handler used to import ``_restore_reasoning_metadata`` from
+    ``app.api.streaming``, where the symbol no longer exists, so every
+    request raised ImportError before the agent ran.  The test therefore
+    also pins the post-run hand-off: the agent's returned messages become
+    ``s.messages`` and the shared post-processor runs over the new slice,
+    exactly as the streaming path does.
     """
     from app.api import config as api_config
     from app.api import routes
-    from app.api import streaming as api_streaming
     from app.compat.env_overrides import env_override_ctx
 
     sid = _sid("sync")
@@ -393,15 +399,26 @@ def test_sync_chat_start_binds_the_prefixed_session_key(monkeypatch, tmp_path):
             overrides = env_override_ctx.get() or {}
             seen["thread_key"] = overrides.get("HERMES_SESSION_KEY")
             seen["env_key"] = os.environ.get("HERMES_SESSION_KEY")
-            return {"final_response": "ok", "completed": True, "messages": []}
+            # Raw model output: the <function_calls> block must be stripped
+            # by the shared post-processor, not by the handler itself.
+            return {
+                "final_response": "ok",
+                "completed": True,
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {
+                        "role": "assistant",
+                        "content": "ok<function_calls>x</function_calls>",
+                    },
+                ],
+            }
 
     fake_mod = types.ModuleType("run_agent")
     fake_mod.AIAgent = _FakeAgent
 
+    session = _FakeSyncSession(sid, workspace)
     monkeypatch.setitem(sys.modules, "run_agent", fake_mod)
-    monkeypatch.setattr(
-        routes, "get_session",
-        lambda session_id, **kw: _FakeSyncSession(session_id, workspace))
+    monkeypatch.setattr(routes, "get_session", lambda session_id, **kw: session)
     monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda p: workspace)
     monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
     monkeypatch.setattr(
@@ -411,13 +428,6 @@ def test_sync_chat_start_binds_the_prefixed_session_key(monkeypatch, tmp_path):
     monkeypatch.setattr(
         api_config, "resolve_runtime_for_provider",
         lambda provider, base_url: ({}, provider, base_url))
-    # ``_handle_chat_sync`` imports a reasoning-metadata helper that no
-    # longer exists in app.api.streaming (a pre-existing, unrelated defect
-    # of this fallback path); stub it so the test can reach the session-key
-    # binding it pins.
-    monkeypatch.setattr(
-        api_streaming, "_restore_reasoning_metadata",
-        lambda previous, updated: updated, raising=False)
     monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
 
     handler = _FakeHandler()
@@ -439,4 +449,11 @@ def test_sync_chat_start_binds_the_prefixed_session_key(monkeypatch, tmp_path):
     assert seen["env_key"].rsplit(":", 1)[-1] == sid
     # The process-env override is restored, never leaked to later work.
     assert "HERMES_SESSION_KEY" not in os.environ
+    # The handler used to raise ImportError before the run: it imported a
+    # reasoning-metadata helper that no longer exists in app.api.streaming.
+    # It now mirrors the streaming path -- the agent's returned list
+    # replaces the session messages, then the shared post-processor runs
+    # over the new slice (here: stripping the <function_calls> block).
+    assert [m["role"] for m in session.messages] == ["user", "assistant"]
+    assert session.messages[-1]["content"] == "ok"
 
