@@ -37,8 +37,8 @@ export interface SessionStreamState {
   completedAt: number | null;
   /** Error message if stream ended with an error */
   error: string | null;
-  /** Estimated output tokens generated so far in the current turn (live). */
-  liveTokens: number;
+  /** Estimated reasoning tokens generated so far (live). */
+  reasoningTokens: number;
   /** Number of messages before the current stream started (used to identify new messages for timestamp POST) */
   initialMessageCount: number;
 }
@@ -178,14 +178,13 @@ function _estimateTokenDelta(text: string): number {
   return cjk + (text.length - cjk) / 4;
 }
 
-function _appendToLastAssistant(messages: Message[], token: string, liveTokens?: number): Message[] {
+function _appendToLastAssistant(messages: Message[], token: string): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'assistant') {
-      const live = liveTokens != null ? { _live_tokens: liveTokens } : {};
       const cur = msgs[i].content;
       if (typeof cur === 'string') {
-        msgs[i] = { ...msgs[i], content: cur + token, _live: true, ...live };
+        msgs[i] = { ...msgs[i], content: cur + token, _live: true };
       } else if (Array.isArray(cur)) {
         const blocks = [...(cur as ContentBlock[])];
         let lastText = -1;
@@ -197,9 +196,9 @@ function _appendToLastAssistant(messages: Message[], token: string, liveTokens?:
         } else {
           blocks.push({ type: 'text', text: token });
         }
-        msgs[i] = { ...msgs[i], content: blocks, _live: true, ...live };
+        msgs[i] = { ...msgs[i], content: blocks, _live: true };
       } else {
-        msgs[i] = { ...msgs[i], content: token, _live: true, ...live };
+        msgs[i] = { ...msgs[i], content: token, _live: true };
       }
       break;
     }
@@ -207,7 +206,7 @@ function _appendToLastAssistant(messages: Message[], token: string, liveTokens?:
   return msgs;
 }
 
-function _appendReasoningToLast(messages: Message[], text: string, liveTokens?: number): Message[] {
+function _appendReasoningToLast(messages: Message[], text: string, reasoningTokens?: number): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'assistant') {
@@ -215,7 +214,7 @@ function _appendReasoningToLast(messages: Message[], text: string, liveTokens?: 
         ...msgs[i],
         reasoning: (msgs[i].reasoning || '') + text,
         _live: true,
-        ...(liveTokens != null ? { _live_tokens: liveTokens } : {}),
+        ...(reasoningTokens != null ? { _live_tokens: reasoningTokens } : {}),
       };
       break;
     }
@@ -357,7 +356,7 @@ export async function reconnectStream(
     completedAt: null,
     error: null,
     // Reconnect: all existing messages are already in the backend.
-    liveTokens: 0,
+    reasoningTokens: 0,
     initialMessageCount: existingMessages.length,
   });
 
@@ -442,7 +441,7 @@ export async function startSessionStream(sessionId: string, streamId?: string): 
     streaming: true,
     completedAt: null,
     error: null,
-    liveTokens: 0,
+    reasoningTokens: 0,
     initialMessageCount: seedMessages.length,
   });
 
@@ -604,7 +603,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
           busy: false,
           streaming: false,
           completedAt: Date.now(),
-          liveTokens: 0,
+          reasoningTokens: 0,
           messages: _clearLiveTokens(s.messages),
         });
         _notifyImmediate(sessionId);
@@ -627,7 +626,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       _sessionStates.set(sessionId, {
         ...s,
         messages: _clearOtherAssistantCounts([...s.messages, newMsg]),
-        liveTokens: 0,
+        reasoningTokens: 0,
       });
       _notifyImmediate(sessionId);
       break;
@@ -635,16 +634,16 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
     case 'token': {
       const { text } = data;
-      // Counted here, from the text this browser is actually rendering, so the
-      // number moves in step with what the user sees. The count belongs to the
-      // assistant's own row — a tool row that happens to come later must not
-      // inherit the model's text.
-      const liveTokens = s.liveTokens + _estimateTokenDelta(text);
-      const updated = _appendToLastAssistant(s.messages, text, liveTokens);
+      // Body text does not carry a count: the card that shows one is the
+      // reasoning card. Starting the answer IS the end of the reasoning phase,
+      // so the reasoning count goes away right here — no need to wait for the
+      // next message.
+      const settled = _clearLiveTokens(s.messages);
+      const updated = _appendToLastAssistant(settled, text);
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _clearOtherAssistantCounts(updated),
-        liveTokens,
+        messages: updated,
+        reasoningTokens: 0,
       });
       _notifyThrottled(sessionId);
       break;
@@ -652,13 +651,17 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
     case 'reasoning': {
       const { text } = data;
-      const liveTokens = s.liveTokens + _estimateTokenDelta(text);
+      // Reasoning has its own count: it is what the reasoning card shows, and
+      // it stops the moment the model moves on to the answer or a tool. Body
+      // text does not add to it — the card is about the reasoning, not the
+      // whole turn.
+      const reasoningTokens = s.reasoningTokens + _estimateTokenDelta(text);
       _sessionStates.set(sessionId, {
         ...s,
         messages: _clearOtherAssistantCounts(
-          _appendReasoningToLast(s.messages, text, liveTokens),
+          _appendReasoningToLast(s.messages, text, reasoningTokens),
         ),
-        liveTokens,
+        reasoningTokens,
       });
       _notifyThrottled(sessionId);
       break;
@@ -683,10 +686,12 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       };
       // Tool cards never show a number, so there is nothing to attribute when
       // a tool starts: the model's text stays on the assistant row that owns
-      // it, and the new tool row carries none.
+      // it, and the new tool row carries none. Calling a tool also ends the
+      // reasoning phase, so the count is dropped from every row here.
       _sessionStates.set(sessionId, {
         ...s,
-        messages: msgs,
+        messages: _clearLiveTokens(msgs),
+        reasoningTokens: 0,
         toolCalls: [...s.toolCalls, newToolCall],
       });
       _notifyImmediate(sessionId);
@@ -742,7 +747,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
         streaming: false,
         completedAt: Date.now(),
         lastUsage: data.usage || null,
-        liveTokens: 0,
+        reasoningTokens: 0,
         messages: _clearLiveTokens(s.messages),
         ...(doneFailed ? { error: String(data.summary || 'Subagent task failed') } : {}),
       });
@@ -804,7 +809,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errorMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errorMsg,
-        liveTokens: 0, messages: _clearLiveTokens(s.messages),
+        reasoningTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -818,7 +823,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,
-        liveTokens: 0, messages: _clearLiveTokens(s.messages),
+        reasoningTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -834,7 +839,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       _dismissCompressing(sessionId);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(),
-        liveTokens: 0,
+        reasoningTokens: 0,
         messages: _clearLiveTokens([...s.messages, { role: 'assistant', content: '*Task cancelled.*', timestamp: Date.now() / 1000 }]),
       });
       _notifyImmediate(sessionId);

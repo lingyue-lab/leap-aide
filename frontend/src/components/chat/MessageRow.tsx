@@ -996,10 +996,12 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
     });
   }, [contentHash, isStreaming]); // Re-run when streaming finishes to inject copy buttons
 
-  // The live token estimate is shown on the reasoning card only: it counts
-  // this message's own text, and tool cards never show a number (tool output
-  // arrives in one shot, so there is nothing to watch grow, and a number that
-  // appears and vanishes is more confusing than none). The stream must still
+  // The reasoning count is shown on the reasoning card only. It counts the
+  // model's reasoning text, and it is cleared the moment the reasoning phase
+  // ends — when the answer starts or a tool is called — so it never lingers
+  // past the thing it was describing. Tool cards never show a number: tool
+  // output arrives in one shot, so there is nothing to watch grow, and a
+  // number that appears and vanishes reads as a glitch. The stream must still
   // be active, so nothing is left behind when the turn ends.
   const liveTokens =
     streaming && message._live_tokens != null && message._live_tokens > 0
