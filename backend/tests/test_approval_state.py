@@ -159,6 +159,82 @@ class _StubSession:
         pass
 
 
+# ── Revoke covers the whole approval, not one spelling of its key ─────────
+
+def _hit_keys(command):
+    """Return the pattern keys the SDK's gateway stores for *command*.
+
+    ``detect_dangerous_command`` returns on the FIRST matching pattern
+    (approval.py:2335-2337), so one dangerous-command approval persists a
+    single key.  A gateway prompt can carry one more key when tirith also
+    fired, but that is a separate approval family (``tirith:<rule_id>``).
+    The keys are taken from the SDK's own detector so the test cannot drift
+    from the real behaviour.
+    """
+    is_dangerous, primary, _description = (
+        tools.approval.detect_dangerous_command(command))
+    assert is_dangerous, command
+    return primary, [primary]
+
+
+def test_revoking_one_footer_entry_revokes_that_approval(
+        clean_approval_state, no_session_lookup):
+    """Revoking a listed entry removes that approval completely.
+
+    This is the user's manual test: an approval was granted, the user
+    removed it from the footer, and the command must prompt again.
+
+    The SDK stores a canonical description and treats the historical
+    regex-derived key as the SAME approval (``is_approved`` matches any
+    alias), so a revoke that dropped only the canonical spelling would
+    leave the approval in place.
+    """
+    sid = "sess-whole-approval"
+    key = sdk_session_key(sid)
+    primary, keys = _hit_keys("rm -fr /tmp/xxx")
+
+    approval_state.approve_keys(sid, keys)
+    assert sorted(_get_session_approved(sid)["session_approved"]) == sorted(keys)
+    assert tools.approval.is_approved(key, primary) is True
+
+    revoked = approval_state.revoke_pattern(sid, primary)
+
+    assert revoked is True
+    assert tools.approval.is_approved(key, primary) is False
+    assert _get_session_approved(sid)["session_approved"] == []
+
+
+def test_revoking_an_unrelated_approval_keeps_this_approval(
+        clean_approval_state, no_session_lookup):
+    """The revoke must not leak across approvals."""
+    sid = "sess-whole-approval-scoped"
+    key = sdk_session_key(sid)
+    primary, keys = _hit_keys("rm -fr /tmp/xxx")
+    other_primary, other_keys = _hit_keys("git reset --hard")
+    approval_state.approve_keys(sid, keys)
+    approval_state.approve_keys(sid, other_keys)
+
+    assert approval_state.revoke_pattern(sid, other_primary) is True
+
+    assert tools.approval.is_approved(key, other_primary) is False
+    assert tools.approval.is_approved(key, primary) is True
+
+
+def test_revoke_still_clears_the_alias_group_of_a_bare_key(
+        clean_approval_state, no_session_lookup):
+    """Keys approved outside the bridge keep the historical alias behaviour."""
+    sid = "sess-bare-key"
+    key = sdk_session_key(sid)
+    _primary, hits = _hit_keys("rm -fr /tmp/xxx")
+    for hit in hits:  # e.g. the SDK's own gateway thread stored them
+        tools.approval.approve_session(key, hit)
+
+    assert approval_state.revoke_pattern(sid, hits[0]) is True
+
+    legacy = "rm\\s+(-[^\\s]*\\s+)*/"
+    assert tools.approval.is_approved(key, legacy) is False
+
+
 # ── Restart path ──────────────────────────────────────────────────────────
 
 def test_restore_patterns_rehydrates_the_sdk_state(clean_approval_state):

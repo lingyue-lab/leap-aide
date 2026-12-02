@@ -52,8 +52,58 @@ def permanent_patterns() -> set:
         return set(_sdk_permanent_approved)
 
 
+def _alias_group(pattern_key: str) -> set:
+    """Return every spelling that counts as the same approval as *pattern_key*.
+
+    The SDK's ``is_approved`` matches by alias group: a canonical
+    description and the historical regex-derived key are the same approval,
+    so approving one approves both.  A revoke that removed only the key it
+    was handed would therefore leave the approval in place.
+
+    The SDK exposes the table through a private helper; use it when it is
+    available and fall back to the key itself otherwise (a lone key still
+    revokes cleanly, it just cannot reach a sibling spelling).
+    """
+    try:
+        from tools.approval import _approval_key_aliases
+    except ImportError:
+        return {pattern_key}
+    try:
+        aliases = _approval_key_aliases(pattern_key)
+    except Exception:
+        return {pattern_key}
+    return set(aliases) if aliases else {pattern_key}
+
+
+def approve_keys(session_id: str, patterns) -> None:
+    """Approve every key in *patterns* for *session_id* (idempotent).
+
+    One approval persists a single key -- the SDK's ``detect_dangerous_command``
+    returns on the first matching pattern, so ``pattern_key`` is one
+    description.  A gateway prompt can additionally carry a ``tirith:<rule>``
+    key, which is a separate approval family.  Approving them together
+    mirrors what the gateway thread does, so the WebUI and the SDK agree on
+    what was approved.
+    """
+    if not session_id or not patterns:
+        return
+    key = sdk_session_key(session_id)
+    with _sdk_lock:
+        target = _sdk_session_approved.setdefault(key, set())
+        for pattern in patterns:
+            if pattern:
+                target.add(pattern)
+
+
 def revoke_pattern(session_id: str, pattern_key: str) -> bool:
-    """Drop *pattern_key* from the session allowlist.
+    """Revoke the approval *pattern_key* belongs to.
+
+    The SDK treats a canonical description and its historical regex key as
+    ONE approval: ``is_approved`` matches any alias of the key.  Revoking
+    therefore clears the requested key together with every alias spelling
+    of it, so the approval it stood for is gone.  Other approvals (other
+    keys, including a tirith rule) are untouched -- each footer entry is
+    its own approval.
 
     Returns True only when the pattern was actually present, matching the
     "revoked" answer the frontend shows.
@@ -61,11 +111,16 @@ def revoke_pattern(session_id: str, pattern_key: str) -> bool:
     if not session_id or not pattern_key:
         return False
     key = sdk_session_key(session_id)
+    group = _alias_group(pattern_key)
     with _sdk_lock:
         patterns = _sdk_session_approved.get(key)
         if not patterns or pattern_key not in patterns:
             return False
-        patterns.discard(pattern_key)
+        # Every spelling of this one approval goes with it.
+        to_remove = {p for p in patterns if p == pattern_key
+                     or (p in group) or (group & _alias_group(p))}
+        for stale in to_remove:
+            patterns.discard(stale)
         return True
 
 
