@@ -1565,6 +1565,13 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     q = stream_manager.get_stream_by_id(stream_id)
     if q is None:
         return
+    # One key for the whole turn (issue #92): the SDK keys every approval
+    # structure by get_current_session_key(), so the ContextVar/thread-env
+    # bindings, the notify registration, the gateway_session_key kwarg and
+    # the unregister must all use the SAME string.  Deriving it once here
+    # makes that invariant hold by construction instead of depending on
+    # separate expressions agreeing.
+    _sdk_key = sdk_session_key(session_id)
     _stream_t0 = time.monotonic()  # issue #8: time-to-first-token reference
     s = None
     _rt = {}
@@ -1675,9 +1682,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         # set_session_vars uses ContextVar so each _run_agent_streaming thread
         # has its own HERMES_SESSION_KEY. This prevents child processes from
         # inheriting a wrong session_key when multiple agents run concurrently.
+        # The key is the turn's single _sdk_key (see the top of this
+        # function), so the session key the agent thread binds is the same
+        # value the approval registry is keyed by.
         from gateway.session_context import set_session_vars, clear_session_vars
         _session_ctx_tokens = set_session_vars(
-            session_key=f"{PREFIX}{session_id}",
+            session_key=_sdk_key,
             session_id=session_id,
             ui_session_id=session_id,
             source="webui",
@@ -1705,7 +1715,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
         _set_thread_env(
             TERMINAL_CWD=str(s.workspace),
             HERMES_EXEC_ASK='1',
-            HERMES_SESSION_KEY=f"{PREFIX}{session_id}",
+            HERMES_SESSION_KEY=_sdk_key,
             HERMES_UI_SESSION_ID=session_id,
             HERMES_HOME=_profile_home,
             HERMES_GATEWAY_SESSION='1',
@@ -1740,11 +1750,10 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 unregister_gateway_notify as _unreg_notify,
             )
             # The SDK keys its approval state by get_current_session_key(),
-            # i.e. the PREFIXED key this agent thread binds above.  Register
-            # (and later resolve) under that same key so registration and
+            # i.e. the key this agent thread bound above.  Register (and
+            # later resolve) under that same _sdk_key so registration and
             # lookup cannot disagree (issue #92: the card never appeared
             # because the bare session id was registered here).
-            _sdk_key = sdk_session_key(session_id)
             note_session_key(session_id, _sdk_key)
 
             def _approval_notify_cb(approval_data):
@@ -2345,9 +2354,11 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                         pass
                     # Fallback: poll for pending approval in case notify_cb wasn't
                     # registered (e.g. older approval module without gateway support).
+                    # Reads the turn's single _sdk_key (bound at the top of
+                    # _run_agent_streaming), so it is the same key space the
+                    # registration and the HTTP readers use.
                     try:
                         from tools.approval import has_pending as _has_pending, _pending, _lock
-                        _sdk_key = sdk_session_key(session_id)
                         if _has_pending(_sdk_key):
                             with _lock:
                                 _stored = _pending.get(_sdk_key, {})
@@ -2573,7 +2584,7 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             # Use the proper session_key format for gateway routing so async
             # delegation completion events can be delivered back to the session.
             if 'gateway_session_key' in _agent_params:
-                _agent_kwargs['gateway_session_key'] = f"{PREFIX}{session_id}"
+                _agent_kwargs['gateway_session_key'] = _sdk_key
 
             # ── Filesystem checkpoint support ──
             # Read checkpoints config from hermes config.yaml; defaults to disabled.
@@ -3373,9 +3384,14 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
             _metering_stop.set()
             # Unregister the gateway approval callback and unblock any threads
             # still waiting on approval (e.g. stream cancelled mid-approval).
+            # Use the SAME key that was registered (this turn's _sdk_key),
+            # never a fresh derivation: if the recorded map ever moved, a
+            # re-derived key would miss and the callback would stay in
+            # _gateway_notify_cbs for the life of the process.  The
+            # derivation stays only as a defensive fallback.
             if _approval_registered and _unreg_notify is not None:
                 try:
-                    _unreg_notify(sdk_session_key(session_id))
+                    _unreg_notify(_sdk_key or sdk_session_key(session_id))
                 except Exception:
                     logger.debug("Failed to unregister approval callback")
             if _clarify_registered and _unreg_clarify_notify is not None:

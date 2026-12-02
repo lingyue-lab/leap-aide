@@ -21,6 +21,12 @@ import threading
 # and routes.py import this instead of re-typing the literal.
 PREFIX = "agent:main:webui:dm:"
 
+# Lock ordering: this is a LEAF lock.  ``sdk_session_key`` and
+# ``note_session_key`` are called from inside ``tools.approval._lock``
+# regions (streaming.py, routes.py), and that lock is a plain non-reentrant
+# ``threading.Lock``.  These functions must therefore never acquire another
+# project lock while ``_lock`` is held: a future call made from inside an
+# approval-lock region would invert the order and deadlock.
 _lock = threading.Lock()
 _recorded: dict[str, str] = {}
 
@@ -47,9 +53,18 @@ def sdk_session_key(session_id: str) -> str:
     The key recorded by ``note_session_key`` wins; otherwise the
     canonical prefixed form is derived.  A blank/absent session id is
     returned unchanged (there is no session to key on).
+
+    Idempotent: an id that already carries ``PREFIX`` is returned
+    unchanged.  Callers normalise defensively (``routes.submit_pending``
+    is handed whatever the caller has), and a second prefix would file
+    the entry under a key no reader ever looks at.
     """
     if not session_id or not str(session_id).strip():
         return session_id
     with _lock:
         recorded = _recorded.get(session_id)
-    return recorded or f"{PREFIX}{session_id}"
+    if recorded:
+        return recorded
+    if str(session_id).startswith(PREFIX):
+        return session_id
+    return f"{PREFIX}{session_id}"

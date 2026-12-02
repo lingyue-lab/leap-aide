@@ -2,6 +2,7 @@
 import pathlib
 import threading
 import time
+import uuid
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent.resolve()
 import sys
@@ -11,6 +12,7 @@ import pytest
 import tools.approval
 from app.api.config import ReplayableStream
 from app.api import streaming
+from app.api.session_keys import sdk_session_key
 from app.api.stream_manager import filter_replay_history
 
 
@@ -269,3 +271,92 @@ def test_falls_back_to_captured_stream_when_no_current_stream(
         q, q.put, "s-no-current", {"approval_id": "a1", "request_id": "r1"}, cancel)
     hits = _wait_for_marker(q, "a1")
     assert hits and hits[0]["reason"] == "timeout"
+
+
+# ── Fix round 1 (review finding I3): the monitor against a REAL queue ────────
+# Every test above stubs list_gateway_approvals with a key-ignoring lambda,
+# which is exactly how the pre-fix key mismatch hid: the monitor tests passed
+# while the production lookup could never match.  These two tests enqueue a
+# real tools.approval._ApprovalEntry under sdk_session_key(sid) and let the
+# monitor poll the module's own queue.
+
+def _enqueue_real_entry(sid):
+    """Enqueue a real SDK approval entry under the session's SDK key."""
+    key = sdk_session_key(sid)
+    entry = tools.approval._ApprovalEntry({
+        "command": "rm -rf /tmp/x",
+        "description": "recursive delete",
+        "pattern_key": "recursive delete",
+        "pattern_keys": ["recursive delete"],
+    })
+    with tools.approval._lock:
+        tools.approval._gateway_queues.setdefault(key, []).append(entry)
+    return key, entry
+
+
+def _drop_real_entry(key, entry):
+    """Remove *entry* from the real gateway queue (idempotent)."""
+    with tools.approval._lock:
+        remaining = [e for e in tools.approval._gateway_queues.get(key, [])
+                     if e is not entry]
+        if remaining:
+            tools.approval._gateway_queues[key] = remaining
+        else:
+            tools.approval._gateway_queues.pop(key, None)
+
+
+def test_live_real_queue_entry_never_gets_a_false_timeout(
+        fast_monitor, monkeypatch):
+    """I3(a): a live entry in the REAL queue must never be stamped dead.
+
+    With the poll interval at 0.01s, 0.2s is ~20 real polls.  If the
+    monitor looked the queue up under any other key it would see an empty
+    queue, pass the grace tick and stamp a false timeout within
+    milliseconds.
+    """
+    monkeypatch.setattr(streaming, "_APPROVAL_GIVEUP_MARGIN_S", 1.0)
+    sid = f"giveup-real-alive-{uuid.uuid4().hex[:8]}"
+    key, entry = _enqueue_real_entry(sid)
+    q, cancel = ReplayableStream(), threading.Event()
+    try:
+        streaming._start_approval_giveup_monitor(
+            q, q.put, sid,
+            {"approval_id": "a-alive", "request_id": entry.data["request_id"]},
+            cancel)
+        time.sleep(0.2)
+        assert not any(e == "approval_resolved" for e, _ in q.replay()), \
+            "monitor stamped a timeout for an approval that is still live"
+        assert any(k[0] == sid for k in streaming._active_giveup_monitors), \
+            "monitor exited while its entry was still live"
+    finally:
+        cancel.set()
+        _drop_real_entry(key, entry)
+        assert _wait_registry_drained()
+
+
+def test_real_queue_entry_removal_stamps_exactly_once(
+        fast_monitor, monkeypatch):
+    """I3(b): once the REAL entry leaves the queue, one timeout stamp lands."""
+    monkeypatch.setattr(streaming, "_APPROVAL_GIVEUP_MARGIN_S", 1.0)
+    sid = f"giveup-real-gone-{uuid.uuid4().hex[:8]}"
+    key, entry = _enqueue_real_entry(sid)
+    q, cancel = ReplayableStream(), threading.Event()
+    try:
+        streaming._start_approval_giveup_monitor(
+            q, q.put, sid,
+            {"approval_id": "a-gone", "request_id": entry.data["request_id"]},
+            cancel)
+        time.sleep(0.05)  # alive: the monitor must have polled and stayed quiet
+        assert not any(e == "approval_resolved" for e, _ in q.replay())
+        _drop_real_entry(key, entry)
+        hits = _wait_for_marker(q, "a-gone")
+        assert hits and hits[0]["reason"] == "timeout"
+        time.sleep(0.1)  # exactly one stamp: no duplicate from the grace path
+        stamps = [d for e, d in q.replay()
+                  if e == "approval_resolved"
+                  and (d or {}).get("approval_id") == "a-gone"]
+        assert len(stamps) == 1, f"expected one timeout stamp, got {stamps}"
+        assert _wait_registry_drained()
+    finally:
+        cancel.set()
+        _drop_real_entry(key, entry)

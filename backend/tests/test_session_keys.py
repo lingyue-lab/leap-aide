@@ -64,6 +64,23 @@ def test_blank_session_id_passes_through():
     assert sdk_session_key("   ") == "   "
 
 
+def test_already_prefixed_key_is_returned_unchanged():
+    """``sdk_session_key`` is idempotent (fix round 1, finding 4).
+
+    ``routes.submit_pending`` normalises whatever id it is handed, so a
+    caller that already passes the SDK key must not get a second prefix:
+    the entry would land in a queue no reader ever looks at.
+    """
+    sid = _sid("idem")
+    key = PREFIX + sid
+    assert sdk_session_key(key) == key
+    # Deriving twice yields the same single-prefixed key.
+    assert sdk_session_key(sdk_session_key(sid)) == key
+    # A recorded key wins, and re-deriving from it is still a no-op.
+    note_session_key(sid, key)
+    assert sdk_session_key(key) == key
+
+
 def test_note_session_key_ignores_blank_values():
     """A blank key must never shadow the prefix fallback."""
     sid = _sid("blankkey")
@@ -104,6 +121,29 @@ def test_concurrent_notes_do_not_corrupt_the_mapping():
 
 
 # ── Both sides of the approval chain agree ─────────────────────────────────
+
+def test_agent_turn_binds_and_unbinds_one_sdk_key():
+    """Findings 1+2: the turn derives ONE key and reuses it end to end.
+
+    Source-level guard: the thread bindings must take ``_sdk_key`` (not a
+    second literal that merely happens to match), and the teardown must
+    unregister with that same key instead of re-deriving it.
+    """
+    src = (REPO_ROOT / "app" / "api" / "streaming.py").read_text(
+        encoding="utf-8")
+    start = src.find("def _run_agent_streaming(")
+    assert start != -1, "the agent turn function must exist"
+    turn = src[start:]
+    # No independent literal survives in the turn's binding sites.
+    assert 'session_key=f"{PREFIX}' not in turn
+    assert 'HERMES_SESSION_KEY=f"{PREFIX}' not in turn
+    assert "gateway_session_key'] = f\"{PREFIX}" not in turn
+    # Every site reads the one derived key, including the unregister.
+    assert "session_key=_sdk_key," in turn
+    assert "HERMES_SESSION_KEY=_sdk_key," in turn
+    assert "_agent_kwargs['gateway_session_key'] = _sdk_key" in turn
+    assert "_unreg_notify(_sdk_key" in turn
+
 
 @pytest.fixture
 def agent_thread_key():
