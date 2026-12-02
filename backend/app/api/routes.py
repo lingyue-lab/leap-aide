@@ -4435,12 +4435,19 @@ def _handle_chat_sync(handler, body):
         s.model = requested_model
     from app.api.streaming import _ENV_LOCK
 
+    # ONE key for this turn: the SDK's prefixed WebUI key, exactly as the
+    # streaming path binds it.  The SDK keys every approval structure by
+    # get_current_session_key(), which resolves HERMES_SESSION_KEY here, so
+    # a bare session id would file this turn's approvals where no reader
+    # looks.  LeapAide's own session identity stays the bare id.
+    _sdk_key = sdk_session_key(s.session_id)
+
     # Register thread-local env overrides so subprocesses spawned by the agent
     # inherit the correct session key / cwd (see _IsolatedPopen in api/config.py).
     _set_thread_env(
         TERMINAL_CWD=str(workspace),
         HERMES_EXEC_ASK='1',
-        HERMES_SESSION_KEY=s.session_id,
+        HERMES_SESSION_KEY=_sdk_key,
     )
 
     with _ENV_LOCK:
@@ -4449,7 +4456,7 @@ def _handle_chat_sync(handler, body):
         old_exec_ask = os.environ.get("HERMES_EXEC_ASK")
         old_session_key = os.environ.get("HERMES_SESSION_KEY")
         os.environ["HERMES_EXEC_ASK"] = "1"
-        os.environ["HERMES_SESSION_KEY"] = s.session_id
+        os.environ["HERMES_SESSION_KEY"] = _sdk_key
     try:
         from run_agent import AIAgent
 

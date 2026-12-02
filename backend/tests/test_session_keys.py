@@ -12,9 +12,11 @@ so ``_gateway_notify_cbs.get(...)`` never matched, the SDK returned
 card never appeared in the UI.  These tests pin the shared key contract
 and the exact probe that failed.
 """
+import os
 import pathlib
 import sys
 import threading
+import types
 import uuid
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent.resolve()
@@ -343,4 +345,98 @@ def test_submit_pending_and_respond_agree_on_one_key():
             assert key not in tools.approval._pending
     finally:
         _cleanup_sdk_session(key)
+
+
+# ── The legacy sync chat path binds the same prefixed key ──────────────────
+
+class _FakeSyncSession:
+    """Stand-in for the routes session object (no disk state involved)."""
+
+    def __init__(self, session_id, workspace):
+        self.session_id = session_id
+        self.model = "@openrouter:deepseek/deepseek-v4-flash"
+        self.model_invalid = False
+        self.workspace = str(workspace)
+        self.messages = []
+
+    def compact(self):
+        return {"session_id": self.session_id, "model": self.model}
+
+    def sync_webui_metadata(self):
+        pass
+
+
+def test_sync_chat_start_binds_the_prefixed_session_key(monkeypatch, tmp_path):
+    """``routes._handle_chat_sync`` must bind the SDK key, not the bare id.
+
+    The fallback ``POST /api/chat`` path builds a real AIAgent and
+    registers thread-local/process env overrides, so the SDK resolves
+    ``get_current_session_key()`` from ``HERMES_SESSION_KEY`` there.  A
+    bare id would file every approval of that turn under a key no reader
+    looks at -- the same mismatch the streaming path already avoids.
+    """
+    from app.api import config as api_config
+    from app.api import routes
+    from app.api import streaming as api_streaming
+    from app.compat.env_overrides import env_override_ctx
+
+    sid = _sid("sync")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    seen = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def run_conversation(self, **kwargs):
+            overrides = env_override_ctx.get() or {}
+            seen["thread_key"] = overrides.get("HERMES_SESSION_KEY")
+            seen["env_key"] = os.environ.get("HERMES_SESSION_KEY")
+            return {"final_response": "ok", "completed": True, "messages": []}
+
+    fake_mod = types.ModuleType("run_agent")
+    fake_mod.AIAgent = _FakeAgent
+
+    monkeypatch.setitem(sys.modules, "run_agent", fake_mod)
+    monkeypatch.setattr(
+        routes, "get_session",
+        lambda session_id, **kw: _FakeSyncSession(session_id, workspace))
+    monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda p: workspace)
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+    monkeypatch.setattr(
+        api_config, "resolve_model_provider",
+        lambda model_id: ("stub-test-model", "custom",
+                          "http://127.0.0.1:11434/v1"))
+    monkeypatch.setattr(
+        api_config, "resolve_runtime_for_provider",
+        lambda provider, base_url: ({}, provider, base_url))
+    # ``_handle_chat_sync`` imports a reasoning-metadata helper that no
+    # longer exists in app.api.streaming (a pre-existing, unrelated defect
+    # of this fallback path); stub it so the test can reach the session-key
+    # binding it pins.
+    monkeypatch.setattr(
+        api_streaming, "_restore_reasoning_metadata",
+        lambda previous, updated: updated, raising=False)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+
+    handler = _FakeHandler()
+    routes._handle_chat_sync(handler, {
+        "session_id": sid,
+        "message": "hello",
+        "workspace": str(workspace),
+    })
+
+    assert handler.status == 200, handler.payload()
+    expected = f"{PREFIX}{sid}"
+    # Both the thread override and the process env carry the SDK key.
+    assert seen["thread_key"] == expected
+    assert seen["env_key"] == expected
+    assert seen["thread_key"].startswith("agent:main:webui:dm:")
+    assert seen["env_key"].startswith("agent:main:webui:dm:")
+    # The browser/CDP helpers still extract the bare id from this shape.
+    assert seen["thread_key"].rsplit(":", 1)[-1] == sid
+    assert seen["env_key"].rsplit(":", 1)[-1] == sid
+    # The process-env override is restored, never leaked to later work.
+    assert "HERMES_SESSION_KEY" not in os.environ
 
