@@ -221,6 +221,7 @@ Two extra reapers cover what a clean close does not reach:
 - The agent thread runs `AIAgent.run_conversation()`, putting token/tool/approval/done events into the queue
 - `/api/ws/events` reads events from the queue and forwards them to the browser
 - On `done`: update session messages, save to on-disk JSON
+- During streaming, the chat UI shows a live token count on the collapsed reasoning card, next to the chevron. It is counted in the browser from the reasoning text as it arrives, so the number moves in step with what the user can see. The count is dropped the moment the reasoning phase ends — when the answer starts, or when the model calls a tool — rather than lingering until the next message, so a reasoning card never shows a number past the thing it was describing, and it never appears on another message. Body text carries no count of its own: it is already visible as it grows. Tool cards deliberately show no number — tool output arrives in one shot, so there is nothing to watch grow, and a number that appears and vanishes reads as a glitch. The count is an approximation (roughly four characters per token, or one per CJK character), never the provider's exact usage: the provider reports exact counts only on the final chunk of a stream. It is removed when the turn ends.
 
 ---
 

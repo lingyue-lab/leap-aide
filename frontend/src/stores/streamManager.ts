@@ -37,6 +37,8 @@ export interface SessionStreamState {
   completedAt: number | null;
   /** Error message if stream ended with an error */
   error: string | null;
+  /** Estimated reasoning tokens generated so far (live). */
+  reasoningTokens: number;
   /** Number of messages before the current stream started (used to identify new messages for timestamp POST) */
   initialMessageCount: number;
 }
@@ -155,6 +157,27 @@ export async function submitStreamRequest(
   return chatService.startChat(sessionId, message, model, workspace, attachments, mode, abortSignal, originalMsg);
 }
 
+/**
+ * Token estimate for one streamed delta, mirroring the Hermes Agent SDK's
+ * `estimate_tokens_rough` heuristic: CJK/Hangul/Kana count as roughly one
+ * token per character, everything else as roughly four characters per token.
+ *
+ * Returns a fractional value on purpose. Each delta contributes its true
+ * share, so a long ASCII stream that arrives one character at a time still
+ * reaches the right total instead of being rounded up to 1 token per delta.
+ */
+const _CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff00-\uffef]/g;
+
+function _estimateTokenDelta(text: string): number {
+  // Guard the shape, not just emptiness: a non-string would fall through the
+  // ASCII test and yield NaN, which would poison the running total for the
+  // rest of the turn.
+  if (typeof text !== 'string' || !text) return 0;
+  if (/^[\x00-\x7F]*$/.test(text)) return text.length / 4;
+  const cjk = text.match(_CJK_RE)?.length ?? 0;
+  return cjk + (text.length - cjk) / 4;
+}
+
 function _appendToLastAssistant(messages: Message[], token: string): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -183,11 +206,16 @@ function _appendToLastAssistant(messages: Message[], token: string): Message[] {
   return msgs;
 }
 
-function _appendReasoningToLast(messages: Message[], text: string): Message[] {
+function _appendReasoningToLast(messages: Message[], text: string, reasoningTokens?: number): Message[] {
   const msgs = [...messages];
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'assistant') {
-      msgs[i] = { ...msgs[i], reasoning: (msgs[i].reasoning || '') + text, _live: true };
+      msgs[i] = {
+        ...msgs[i],
+        reasoning: (msgs[i].reasoning || '') + text,
+        _live: true,
+        ...(reasoningTokens != null ? { _live_tokens: reasoningTokens } : {}),
+      };
       break;
     }
   }
@@ -225,6 +253,48 @@ function _updateToolMessage(messages: Message[], toolCallId: string, updates: Pa
   return messages.map((m) =>
     m.role === 'tool' && m.tool_call_id === toolCallId ? { ...m, ...updates } : m
   );
+}
+
+/** Clear the live token estimate from every message. */
+function _clearLiveTokens(messages: Message[]): Message[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m._live_tokens === undefined) return m;
+    changed = true;
+    const copy = { ...m };
+    delete copy._live_tokens;
+    return copy;
+  });
+  return changed ? next : messages;
+}
+
+/**
+ * Clear the live token count from every assistant row except the last one.
+ *
+ * The running count always belongs to the newest assistant message: when a
+ * new one starts, the previous one must give up its number so two reasoning
+ * cards never show one at the same time. Tool rows are never touched — they
+ * do not carry a count at all.
+ */
+function _clearOtherAssistantCounts(messages: Message[]): Message[] {
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') {
+      lastAssistant = i;
+      break;
+    }
+  }
+  let changed = false;
+  const next = messages.map((m, i) => {
+    if (i === lastAssistant || m.role !== 'assistant' || m._live_tokens === undefined) {
+      return m;
+    }
+    changed = true;
+    const copy = { ...m };
+    delete copy._live_tokens;
+    return copy;
+  });
+  return changed ? next : messages;
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -286,6 +356,7 @@ export async function reconnectStream(
     completedAt: null,
     error: null,
     // Reconnect: all existing messages are already in the backend.
+    reasoningTokens: 0,
     initialMessageCount: existingMessages.length,
   });
 
@@ -370,6 +441,7 @@ export async function startSessionStream(sessionId: string, streamId?: string): 
     streaming: true,
     completedAt: null,
     error: null,
+    reasoningTokens: 0,
     initialMessageCount: seedMessages.length,
   });
 
@@ -531,6 +603,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
           busy: false,
           streaming: false,
           completedAt: Date.now(),
+          reasoningTokens: 0,
+          messages: _clearLiveTokens(s.messages),
         });
         _notifyImmediate(sessionId);
         // Also clear useChatStore.busy
@@ -546,22 +620,49 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     case 'message_start': {
       const ts = data.ts ?? (Date.now() / 1000);
       const newMsg: Message = { role: 'assistant', content: '', timestamp__webui: ts, _live: true };
-      _sessionStates.set(sessionId, { ...s, messages: [...s.messages, newMsg] });
+      // A new assistant message starts its own count. The previous assistant
+      // row must lose its number, but a finished tool keeps the count of its
+      // own output — that one belongs to the tool, not to this turn.
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _clearOtherAssistantCounts([...s.messages, newMsg]),
+        reasoningTokens: 0,
+      });
       _notifyImmediate(sessionId);
       break;
     }
 
     case 'token': {
       const { text } = data;
-      const updated = _appendToLastAssistant(s.messages, text);
-      _sessionStates.set(sessionId, { ...s, messages: updated });
+      // Body text does not carry a count: the card that shows one is the
+      // reasoning card. Starting the answer IS the end of the reasoning phase,
+      // so the reasoning count goes away right here — no need to wait for the
+      // next message.
+      const settled = _clearLiveTokens(s.messages);
+      const updated = _appendToLastAssistant(settled, text);
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: updated,
+        reasoningTokens: 0,
+      });
       _notifyThrottled(sessionId);
       break;
     }
 
     case 'reasoning': {
       const { text } = data;
-      _sessionStates.set(sessionId, { ...s, messages: _appendReasoningToLast(s.messages, text) });
+      // Reasoning has its own count: it is what the reasoning card shows, and
+      // it stops the moment the model moves on to the answer or a tool. Body
+      // text does not add to it — the card is about the reasoning, not the
+      // whole turn.
+      const reasoningTokens = s.reasoningTokens + _estimateTokenDelta(text);
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _clearOtherAssistantCounts(
+          _appendReasoningToLast(s.messages, text, reasoningTokens),
+        ),
+        reasoningTokens,
+      });
       _notifyThrottled(sessionId);
       break;
     }
@@ -583,7 +684,16 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const newToolCall: ToolCall = {
         name: data.name, tid, args: data.args || {}, snippet: '', done: false, preview: data.preview || '',
       };
-      _sessionStates.set(sessionId, { ...s, messages: msgs, toolCalls: [...s.toolCalls, newToolCall] });
+      // Tool cards never show a number, so there is nothing to attribute when
+      // a tool starts: the model's text stays on the assistant row that owns
+      // it, and the new tool row carries none. Calling a tool also ends the
+      // reasoning phase, so the count is dropped from every row here.
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _clearLiveTokens(msgs),
+        reasoningTokens: 0,
+        toolCalls: [...s.toolCalls, newToolCall],
+      });
       _notifyImmediate(sessionId);
       break;
     }
@@ -598,7 +708,11 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const toolCalls = s.toolCalls.map((tc) =>
         tc.tid === tid ? { ...tc, snippet: output.substring(0, 200), done: true, duration: data.duration, is_error: data.is_error } : tc
       );
-      _sessionStates.set(sessionId, { ...s, messages: msgs, toolCalls });
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: msgs,
+        toolCalls,
+      });
       _notifyImmediate(sessionId);
       break;
     }
@@ -633,6 +747,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
         streaming: false,
         completedAt: Date.now(),
         lastUsage: data.usage || null,
+        reasoningTokens: 0,
+        messages: _clearLiveTokens(s.messages),
         ...(doneFailed ? { error: String(data.summary || 'Subagent task failed') } : {}),
       });
       if (doneFailed) {
@@ -693,6 +809,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errorMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errorMsg,
+        reasoningTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -706,6 +823,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,
+        reasoningTokens: 0, messages: _clearLiveTokens(s.messages),
       });
       _notifyImmediate(sessionId);
       // Reset subscription tracking — stream ended with error
@@ -721,7 +839,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       _dismissCompressing(sessionId);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(),
-        messages: [...s.messages, { role: 'assistant', content: '*Task cancelled.*', timestamp: Date.now() / 1000 }],
+        reasoningTokens: 0,
+        messages: _clearLiveTokens([...s.messages, { role: 'assistant', content: '*Task cancelled.*', timestamp: Date.now() / 1000 }]),
       });
       _notifyImmediate(sessionId);
       window.dispatchEvent(new CustomEvent('bg-stream-done', { detail: { sessionId, streamId: s.streamId } }));
@@ -802,7 +921,9 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     }
 
     case 'metering':
-      // Metering events are for token usage tracking — silently ignore
+      // Throughput stats for the TPS label. The live token count is computed
+      // here in the browser from the streamed deltas, not taken from this
+      // event, so that it stays in step with the rendered text.
       break;
 
     case 'phase':

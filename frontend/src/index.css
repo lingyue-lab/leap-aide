@@ -3090,6 +3090,14 @@
     flex: 1;
   }
 
+  .live-token-count {
+    color: var(--muted);
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
   .collapse-card-chevron {
     flex-shrink: 0;
     color: var(--muted);

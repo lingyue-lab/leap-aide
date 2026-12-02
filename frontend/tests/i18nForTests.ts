@@ -51,6 +51,9 @@ void i18n
             high: 'High',
             xhigh: 'XHigh',
           },
+          liveTokens: {
+            tooltip: 'Approximate tokens generated so far in this turn, counted in your browser from the text as it arrives — not the provider\'s exact count',
+          },
         },
         common: {
           // Components under test call t('common.save') etc.; the real

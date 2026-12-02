@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useEffect, memo } from 'react';
 import type { Message, ContentBlock, ToolCall } from '@/types';
 import { renderMarkdown } from '@/utils/markdown';
 import CollapseCard from './CollapseCard';
+import LiveTokenCount from './LiveTokenCount';
 import { ReasoningIcon, Icon } from '@/components/common/Icons';
 import { formatTimestamp } from '@/utils/time';
 
@@ -203,13 +204,20 @@ export default MessageRow;
 
 // Inline reasoning block - rendered within a MessageRow's msg-body, collapsed by default
 // No separate msg-row or separator; reasoning is part of the same message.
-export const ReasoningBlock = memo(function ReasoningBlock({ thinkingText }: { thinkingText: string }) {
+export const ReasoningBlock = memo(function ReasoningBlock({
+  thinkingText,
+  liveTokens,
+}: {
+  thinkingText: string;
+  liveTokens?: number;
+}) {
   return (
     <CollapseCard
       tone="reasoning"
       title="reasoning"
       icon={<ReasoningIcon />}
       className="reasoning-inline"
+      trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
     >
       {thinkingText.split('<|reasoning_sep|>').map((block, idx) => (
         <div key={idx} className="reasoning-content" dangerouslySetInnerHTML={{ __html: renderMarkdown(block.trim()) }} />
@@ -528,7 +536,15 @@ function MessageTimestamp({ message }: { message: Message }) {
   return <div className="msg-timestamp">{text}</div>;
 }
 
-function ToolMessageRow({ message, messages, toolCallMap }: { message: Message; messages: Message[]; toolCallMap: Map<string, ToolCall> }) {
+function ToolMessageRow({
+  message,
+  messages,
+  toolCallMap,
+}: {
+  message: Message;
+  messages: Message[];
+  toolCallMap: Map<string, ToolCall>;
+}) {
   const content = typeof message.content === 'string'
     ? message.content
     : '';
@@ -980,6 +996,18 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
     });
   }, [contentHash, isStreaming]); // Re-run when streaming finishes to inject copy buttons
 
+  // The reasoning count is shown on the reasoning card only. It counts the
+  // model's reasoning text, and it is cleared the moment the reasoning phase
+  // ends — when the answer starts or a tool is called — so it never lingers
+  // past the thing it was describing. Tool cards never show a number: tool
+  // output arrives in one shot, so there is nothing to watch grow, and a
+  // number that appears and vanishes reads as a glitch. The stream must still
+  // be active, so nothing is left behind when the turn ends.
+  const liveTokens =
+    streaming && message._live_tokens != null && message._live_tokens > 0
+      ? message._live_tokens
+      : undefined;
+
   // Handle tool role messages separately - after all hooks are called
   if (message.role === 'tool') {
     return <ToolMessageRow message={message} messages={messages} toolCallMap={toolCallMap} />;
@@ -1010,7 +1038,7 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
       >
         <div className="msg-body" ref={msgBodyRef}>
           {thinkingText && (
-            <ReasoningBlock thinkingText={thinkingText} />
+            <ReasoningBlock thinkingText={thinkingText} liveTokens={liveTokens} />
           )}
           {content}
 
