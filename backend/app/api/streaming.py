@@ -1247,6 +1247,46 @@ def _ensure_failed_user_message(s, msg_text) -> None:
         )
 
 
+def _pending_approval_entry(stored, request_id=None):
+    """Select the ``_pending[session_id]`` entry an approval event belongs to.
+
+    ``stored`` is the raw per-session value: a single dict (legacy agent
+    shape) or a list of entry dicts (routes.submit_pending queue shape).
+    For a list, the entry whose ``request_id`` matches wins; with no match
+    the first entry still lacking an ``approval_id`` is chosen. Returns
+    ``None`` when there is no candidate. Callers must hold the approval
+    module's ``_lock`` when *stored* came from ``_pending``.
+    """
+    if isinstance(stored, dict):
+        return stored
+    if isinstance(stored, list):
+        if request_id:
+            for cand in stored:
+                if isinstance(cand, dict) and cand.get("request_id") == request_id:
+                    return cand
+        for cand in stored:
+            if isinstance(cand, dict) and not cand.get("approval_id"):
+                return cand
+    return None
+
+
+def _stamp_pending_approval_id(entry):
+    """Return the ``approval_id`` for a streamed approval event.
+
+    Reuses the id already on *entry*; otherwise generates a uuid4 hex and
+    backfills it onto the entry so respond's by-id pop, the give-up
+    monitor, and the replay marker can all pair against the same id.
+    A missing or non-dict *entry* yields a fresh id with nothing to
+    backfill. Caller must hold the approval module's ``_lock`` when
+    *entry* lives in ``_pending``.
+    """
+    if not isinstance(entry, dict):
+        return uuid.uuid4().hex
+    if not entry.get("approval_id"):
+        entry["approval_id"] = uuid.uuid4().hex
+    return entry["approval_id"]
+
+
 def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, attachments=None, drain_message=False, *, ephemeral=False, runs_configured_default=False):
     """Run agent in background thread, writing SSE events to stream_manager.
 
@@ -1436,7 +1476,19 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 unregister_gateway_notify as _unreg_notify,
             )
             def _approval_notify_cb(approval_data):
-                put('approval', approval_data)
+                # Copy first: never mutate the dict the approval module owns.
+                data = dict(approval_data)
+                try:
+                    from tools.approval import _lock as _ap_lock, _pending as _ap_pending
+                    with _ap_lock:
+                        _aid = _stamp_pending_approval_id(
+                            _pending_approval_entry(
+                                _ap_pending.get(session_id),
+                                data.get('request_id')))
+                except ImportError:
+                    _aid = uuid.uuid4().hex  # import failed: stamp only, no backfill
+                data.setdefault('approval_id', _aid)
+                put('approval', data)
             _reg_notify(session_id, _approval_notify_cb)
             _approval_registered = True
         except ImportError:
@@ -2020,7 +2072,20 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                         from tools.approval import has_pending as _has_pending, _pending, _lock
                         if _has_pending(session_id):
                             with _lock:
-                                p = dict(_pending.get(session_id, {}))
+                                _stored = _pending.get(session_id, {})
+                                if isinstance(_stored, list):
+                                    # Queue shape (routes.submit_pending): surface the
+                                    # first entry, like the pending endpoint does.
+                                    _entry = (_stored[0]
+                                              if _stored and isinstance(_stored[0], dict)
+                                              else None)
+                                    p = dict(_entry) if _entry else {}
+                                else:
+                                    p = dict(_pending.get(session_id, {}))
+                                    _entry = _stored if isinstance(_stored, dict) else None
+                                if p:
+                                    # Same id on the stored entry and the copy.
+                                    p['approval_id'] = _stamp_pending_approval_id(_entry)
                             if p:
                                 put('approval', p)
                     except ImportError:
