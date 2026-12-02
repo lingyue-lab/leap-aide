@@ -501,6 +501,7 @@ from app.api.upload import handle_upload, handle_transcribe
 from app.api.streaming import _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
 from app.api.session_keys import sdk_session_key
+from app.api import approval_state
 
 # Approval system (optional -- graceful fallback if agent not available)
 # Split into two try blocks so a missing optional name (e.g. get_session_approved,
@@ -533,11 +534,17 @@ except ImportError:
     disable_session_yolo = lambda *a, **k: None
     is_session_yolo_enabled = lambda *a, **k: False
     _pending = {}
+    # Defined here, exactly once, so block B can never shadow them: the SDK
+    # writers and readers share these two objects.
+    _lock = threading.Lock()
+    _permanent_approved = set()
 
-# Optional approval helpers — newer SDK exposes get_session_approved /
-# revoke_session_approval / restore_session_approvals. If they are absent
-# (older hermes-agent) the routes that reference them fall back to no-ops
-# rather than dragging the yolo helpers into the fallback path.
+# When the SDK does not export the list/revoke/restore helpers, route them
+# to approval_state, which reads and writes the SDK's real
+# ``_session_approved`` / ``_permanent_approved`` under the SDK's own
+# ``_lock``.  Do NOT rebind ``_lock`` or ``_permanent_approved`` here --
+# block A owns those names and they must stay the objects that
+# approve_session()/approve_permanent() use.
 try:
     from tools.approval import (
         get_session_approved,
@@ -545,11 +552,9 @@ try:
         restore_session_approvals,
     )
 except ImportError:
-    get_session_approved = lambda *a, **k: set()
-    revoke_session_approval = lambda *a, **k: False
-    restore_session_approvals = lambda *a, **k: None
-    _lock = threading.Lock()
-    _permanent_approved = set()
+    get_session_approved = approval_state.session_patterns
+    revoke_session_approval = approval_state.revoke_pattern
+    restore_session_approvals = approval_state.restore_patterns
 
 
 def _is_smart_supported() -> bool:
