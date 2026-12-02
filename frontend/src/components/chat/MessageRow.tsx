@@ -540,12 +540,10 @@ function ToolMessageRow({
   message,
   messages,
   toolCallMap,
-  liveTokens,
 }: {
   message: Message;
   messages: Message[];
   toolCallMap: Map<string, ToolCall>;
-  liveTokens?: number;
 }) {
   const content = typeof message.content === 'string'
     ? message.content
@@ -689,7 +687,6 @@ function ToolMessageRow({
             <span className="tool-duration">· {formatDuration(duration * 1000)}</span>
           ) : undefined}
           snippet={question ? truncate(question, 60) : undefined}
-          trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
         >
           <div className="tool-args-block">
             <span className="tool-args-label">IN</span>
@@ -729,7 +726,6 @@ function ToolMessageRow({
           </>
         }
         snippet={cmdSnippet ? truncate(cmdSnippet, 60) : undefined}
-        trailing={liveTokens != null && liveTokens > 0 ? <LiveTokenCount tokens={liveTokens} /> : undefined}
       >
         <ToolCommandBlock toolName={toolName} args={commandArgs} />
         <ToolOutputBlock toolName={toolName} content={content} />
@@ -1000,11 +996,10 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
     });
   }, [contentHash, isStreaming]); // Re-run when streaming finishes to inject copy buttons
 
-  // The live token estimate rides on the message it belongs to: the reasoning
-  // row counts its own reasoning text, and a tool row counts its own output
-  // (which arrives in one shot). So the row that carries the number shows it,
-  // rather than only the last row — otherwise a finished tool would hide its
-  // own count as soon as the assistant replies again. The stream must still
+  // The live token estimate is shown on the reasoning card only: it counts
+  // this message's own text, and tool cards never show a number (tool output
+  // arrives in one shot, so there is nothing to watch grow, and a number that
+  // appears and vanishes is more confusing than none). The stream must still
   // be active, so nothing is left behind when the turn ends.
   const liveTokens =
     streaming && message._live_tokens != null && message._live_tokens > 0
@@ -1013,7 +1008,7 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
 
   // Handle tool role messages separately - after all hooks are called
   if (message.role === 'tool') {
-    return <ToolMessageRow message={message} messages={messages} toolCallMap={toolCallMap} liveTokens={liveTokens} />;
+    return <ToolMessageRow message={message} messages={messages} toolCallMap={toolCallMap} />;
   }
 
   const isQueued = !!(message._queued);

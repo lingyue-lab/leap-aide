@@ -140,56 +140,52 @@ describe('streamManager — live token count', () => {
     expect(toolRow._live_tokens).toBeUndefined();
   });
 
-  it('gives the tool card its own count once the result arrives', async () => {
+  it('never gives a tool row a count, even when its result arrives', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
     StreamManager.handleReplayEvent(SESSION, 'reasoning', { text: TOK4 });
     StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
 
-    // The tool output arrives in one shot: the count lands in a single
-    // update, counting the tool's own output rather than the turn's total.
     StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'x'.repeat(40) });
 
+    // Tool cards show no number at all — not while running, and not once the
+    // output lands. A number that appears and vanishes reads as a glitch.
+    const toolRow = messagesOf().find((m) => m.role === 'tool')!;
+    expect(toolRow._live_tokens).toBeUndefined();
+    expect(toolRow.content).toBe('x'.repeat(40));
+  });
+
+  it('keeps the reasoning count on its own row while a tool runs and completes', async () => {
+    await beginStream();
+    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
+    StreamManager.handleReplayEvent(SESSION, 'reasoning', { text: TOK4 });
+    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
+    StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'x'.repeat(40) });
+
+    // The reasoning card's count belongs to the assistant row and must not
+    // leak onto the tool rows that follow it.
+    const toolRow = messagesOf().find((m) => m.role === 'tool')!;
+    expect(toolRow._live_tokens).toBeUndefined();
     const withCount = rowsWithCount();
     expect(withCount).toHaveLength(1);
-    expect(withCount[0].role).toBe('tool');
-    expect(withCount[0].tool_call_id).toBe('t1');
-    expect(withCount[0]._live_tokens).toBe(10);
+    expect(withCount[0].role).toBe('assistant');
+    expect(withCount[0]._live_tokens).toBe(1);
   });
 
-  it('keeps the tool card count visible after the assistant replies again', async () => {
-    await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
-    StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'x'.repeat(40) });
-
-    // A new assistant message starts: the tool row keeps its own final count
-    // and the new row carries the running one.
-    StreamManager.handleReplayEvent(SESSION, 'message_start', {});
-    StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
-
-    const toolRow = messagesOf().find((m) => m.role === 'tool')!;
-    expect(toolRow._live_tokens).toBe(10);
-    // Both rows show a number now: the tool's own output and the assistant's
-    // running count. Each is the count of its own content.
-    const withCount = rowsWithCount();
-    expect(withCount).toHaveLength(2);
-    expect(withCount.find((m) => m.role === 'tool')!._live_tokens).toBe(10);
-    expect(withCount.find((m) => m.role === 'assistant')!._live_tokens).toBe(1);
-  });
-
-  it('keeps the tool row final count after the tool completes', async () => {
+  it('never puts a count on a tool row across a whole turn', async () => {
     await beginStream();
     StreamManager.handleReplayEvent(SESSION, 'message_start', {});
     StreamManager.handleReplayEvent(SESSION, 'token', { text: TOK4 });
     StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't1', name: 'bash', args: {} });
-
     StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't1', output: 'x'.repeat(40) });
+    StreamManager.handleReplayEvent(SESSION, 'tool', { tid: 't2', name: 'grep', args: {} });
+    StreamManager.handleReplayEvent(SESSION, 'tool_complete', { tid: 't2', output: 'y'.repeat(40) });
 
-    const toolRow = messagesOf().find((m) => m.role === 'tool')!;
-    expect(toolRow._live).toBe(false);
-    // The finished tool keeps the count of its OWN output.
-    expect(toolRow._live_tokens).toBe(10);
+    const toolRows = messagesOf().filter((m) => m.role === 'tool');
+    expect(toolRows).toHaveLength(2);
+    for (const row of toolRows) {
+      expect(row._live_tokens).toBeUndefined();
+    }
   });
 
   it('starts a fresh count for a new message and clears the previous row', async () => {

@@ -108,29 +108,29 @@ describe('MessageRow — live token count on the reasoning card', () => {
 });
 
 describe('ChatMessages — live token count rendering', () => {
-  it('shows each row its own count', () => {
+  it('shows the reasoning count and never a tool card count', () => {
     const messages: Message[] = [
-      { role: 'assistant', content: '<think>older reasoning</think>', _live: true, _live_tokens: 10 },
-      { role: 'tool', content: '', tool_call_id: 't1', tool_name: 'bash', _live: true, _live_tokens: 42 },
-    ];
-    const { container } = render(<ChatMessages messages={messages} streaming />);
-    // Each row carries the count of its own content, so both may show one:
-    // the assistant row counts the model's text, the tool row its output.
-    const badges = container.querySelectorAll('.live-token-count');
-    expect(badges.length).toBe(2);
-    expect(container.querySelector('[data-msg-idx="0"] .live-token-count')?.textContent).toBe('10 toks');
-    expect(container.querySelector('[data-msg-idx="1"] .live-token-count')?.textContent).toBe('42 toks');
-  });
-
-  it('shows the count on the tool card while the tool is running', () => {
-    const messages: Message[] = [
-      { role: 'assistant', content: 'body text', _live: true },
+      // Top-level reasoning field, so ChatMessages derives thinkingText and
+      // renders the reasoning card — the only card that ever shows a count.
+      { role: 'assistant', content: 'older reasoning', reasoning: 'older reasoning', _live: true, _live_tokens: 10 },
+      // Even a stale value left on a tool row must not render: tool cards
+      // never show a number, whatever they happen to carry.
       { role: 'tool', content: '', tool_call_id: 't1', tool_name: 'bash', _live: true, _live_tokens: 42 },
     ];
     const { container } = render(<ChatMessages messages={messages} streaming />);
     const badges = container.querySelectorAll('.live-token-count');
     expect(badges.length).toBe(1);
-    expect(badges[0].textContent).toBe('42 toks');
+    expect(container.querySelector('[data-msg-idx="0"] .live-token-count')?.textContent).toBe('10 toks');
+    expect(container.querySelector('[data-msg-idx="1"] .live-token-count')).toBeNull();
+  });
+
+  it('shows no count on a tool-only turn', () => {
+    const messages: Message[] = [
+      { role: 'user', content: 'do something', timestamp: 1 },
+      { role: 'tool', content: 'result', tool_call_id: 't1', tool_name: 'bash', _live: false },
+    ];
+    const { container } = render(<ChatMessages messages={messages} streaming />);
+    expect(container.querySelectorAll('.live-token-count')).toHaveLength(0);
   });
 
   it('shows no count at all once the stream is over', () => {

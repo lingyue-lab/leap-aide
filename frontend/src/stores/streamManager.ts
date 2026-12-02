@@ -270,34 +270,12 @@ function _clearLiveTokens(messages: Message[]): Message[] {
 }
 
 /**
- * Clear the live token count from every row that is not the one being
- * updated, except rows of `keepRole`.
- *
- * The count rides on the message it belongs to: an assistant row counts the
- * model's own text, a tool row counts the tool's own output. A finished tool
- * keeps its number when the assistant keeps talking, and the assistant's
- * running count replaces the previous assistant row's — but the two never
- * overwrite each other.
- */
-function _clearLiveTokensExcept(messages: Message[], keepRole: Message['role']): Message[] {
-  let changed = false;
-  const next = messages.map((m) => {
-    if (m.role === keepRole || m._live_tokens === undefined) return m;
-    changed = true;
-    const copy = { ...m };
-    delete copy._live_tokens;
-    return copy;
-  });
-  return changed ? next : messages;
-}
-
-/**
  * Clear the live token count from every assistant row except the last one.
  *
  * The running count always belongs to the newest assistant message: when a
  * new one starts, the previous one must give up its number so two reasoning
- * cards never show one at the same time. Tool rows are untouched — their
- * number belongs to the tool's own output.
+ * cards never show one at the same time. Tool rows are never touched — they
+ * do not carry a count at all.
  */
 function _clearOtherAssistantCounts(messages: Message[]): Message[] {
   let lastAssistant = -1;
@@ -703,12 +681,12 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const newToolCall: ToolCall = {
         name: data.name, tid, args: data.args || {}, snippet: '', done: false, preview: data.preview || '',
       };
-      // The tool card counts its OWN output, which has not arrived yet, so it
-      // carries no number while it runs — the previous row's count must not
-      // leak onto it.
+      // Tool cards never show a number, so there is nothing to attribute when
+      // a tool starts: the model's text stays on the assistant row that owns
+      // it, and the new tool row carries none.
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _clearOtherAssistantCounts(msgs),
+        messages: msgs,
         toolCalls: [...s.toolCalls, newToolCall],
       });
       _notifyImmediate(sessionId);
@@ -721,23 +699,13 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const output = data.todos
         ? JSON.stringify({ todos: data.todos })
         : (data.output || data.preview || '');
-      // The tool's output arrives in one shot, so its count is final and
-      // lands in a single update — it never climbs while the tool runs.
-      const toolTokens = _estimateTokenDelta(output);
       const msgs = _updateToolMessage(s.messages, tid, { content: output, _live: false });
       const toolCalls = s.toolCalls.map((tc) =>
         tc.tid === tid ? { ...tc, snippet: output.substring(0, 200), done: true, duration: data.duration, is_error: data.is_error } : tc
       );
-      // The finished tool row keeps its own final count; every other row is
-      // cleared, so exactly one card carries a number at a time.
-      const withToolCount = _clearLiveTokensExcept(msgs, 'tool').map((m) =>
-        m.role === 'tool' && m.tool_call_id === tid && toolTokens > 0
-          ? { ...m, _live_tokens: toolTokens }
-          : m,
-      );
       _sessionStates.set(sessionId, {
         ...s,
-        messages: withToolCount,
+        messages: msgs,
         toolCalls,
       });
       _notifyImmediate(sessionId);

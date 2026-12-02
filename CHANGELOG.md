@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning and tool cards now show a live token count ("`42 toks`") next to the chevron, so you can tell the agent is still working without expanding the card. The number is counted in the browser from the text as it arrives, so it moves in step with what you see: the reasoning card counts the model's output as it streams, and the tool card stays blank until the tool returns and then shows the size of its result in one go. It is an approximation, not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream. The count disappears as soon as the reply is done.
+- **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning card now shows a live token count ("`42 toks`") next to the chevron, so you can tell the agent is still working without expanding the card. The number is counted in the browser from the text as it arrives, so it moves in step with what you see, and it belongs to the message it describes: a reasoning card never shows a number that belongs to another message. Tool cards deliberately show no number — tool output arrives in one shot, so there is nothing to watch grow. It is an approximation, not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream. The count disappears as soon as the reply is done.
 
 ### Changed
 
