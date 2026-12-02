@@ -1287,6 +1287,177 @@ def _stamp_pending_approval_id(entry):
     return entry["approval_id"]
 
 
+# ── Approval give-up monitor (issue #92, scenario 1) ─────────────────────────
+# The backend give-up paths (natural deadline, interrupt deny, YOLO switch)
+# only drop the gateway queue entry and never write to the stream, so a
+# timed-out approval leaves a live-looking card on screen and in replay
+# history.  Started at both `approval` put points, this bounded daemon
+# thread watches the gateway queue and stamps
+# approval_resolved{reason: timeout} once the entry disappears unresponded.
+_APPROVAL_GIVEUP_POLL_S = 1.0
+_APPROVAL_GIVEUP_MARGIN_S = 30.0
+_active_giveup_monitors: set[tuple[str, str]] = set()
+_active_giveup_monitors_lock = threading.Lock()
+
+
+def _start_approval_giveup_monitor(q, put_fn, session_id: str,
+                                   approval_data: dict, cancel_event) -> None:
+    """Stamp approval_resolved(timeout) when a gateway approval dies unresponded."""
+    aid = approval_data.get('approval_id')
+    if not aid:
+        return  # Task 1 guarantees production events carry one
+    rid = approval_data.get('request_id') or ''
+    key = (session_id, rid or aid)
+    with _active_giveup_monitors_lock:
+        if key in _active_giveup_monitors:
+            return  # duplicate delivery must not spawn a second monitor
+        _active_giveup_monitors.add(key)
+    threading.Thread(
+        target=_approval_giveup_monitor_loop,
+        args=(q, put_fn, session_id, aid, rid, key, cancel_event),
+        name='approval-giveup',
+        daemon=True,
+    ).start()
+
+
+def _gateway_entries_alive(entries, rid: str) -> bool:
+    """Liveness rule for one poll of ``list_gateway_approvals``.
+
+    With a ``request_id`` the entry must pair by that id; without one,
+    only an empty queue counts as gone.  External queue entries never
+    carry ``approval_id``, so liveness must never be judged by it — a
+    foreign entry would otherwise be mistaken for ours and killed.
+    """
+    entries = [e for e in entries or [] if isinstance(e, dict)]
+    if rid:
+        return any(e.get('request_id') == rid for e in entries)
+    return bool(entries)
+
+
+def _clear_giveup_pending_entry(approval_mod, session_id: str, aid: str) -> None:
+    """Best-effort removal of the residual ``_pending`` entry after a stamp.
+
+    Handles both stored shapes: the legacy single dict (one approval per
+    session) and the routes.submit_pending list-of-dicts queue.  Only
+    entries carrying this approval's id are removed; a newer unrelated
+    approval (different id) or an entry that never got an id is left
+    untouched so cleanup can never kill a live prompt.
+    """
+    try:
+        with approval_mod._lock:
+            stored = approval_mod._pending.get(session_id)
+            if isinstance(stored, dict):
+                if stored.get('approval_id') == aid:
+                    approval_mod._pending.pop(session_id, None)
+            elif isinstance(stored, list):
+                kept = [e for e in stored
+                        if not (isinstance(e, dict) and e.get('approval_id') == aid)]
+                if len(kept) != len(stored):
+                    if kept:
+                        approval_mod._pending[session_id] = kept
+                    else:
+                        approval_mod._pending.pop(session_id, None)
+    except Exception:
+        pass  # best-effort cleanup; never fail the monitor's exit
+
+
+def _current_session_stream(session_id: str):
+    """Resolve the session's CURRENT stream, or None when it has none.
+
+    The give-up monitor outlives the turn that started it: a reconnect
+    opens a new stream for the session, and the turn's own stream is
+    closed and unregistered when the turn ends.  The respond marker
+    (Task 3) and the timeout stamp therefore have to be read from and
+    written to the stream that is current *at that moment*, not the one
+    captured at turn start.
+    """
+    try:
+        stream_id = stream_manager.get_stream_id(session_id)
+        if not stream_id:
+            return None
+        return stream_manager.get_stream_by_id(stream_id)
+    except Exception:
+        logger.debug("[approval-giveup] stream lookup failed for session=%s",
+                     str(session_id)[:12], exc_info=True)
+        return None
+
+
+def _approval_giveup_monitor_loop(q, put_fn, session_id: str, aid: str,
+                                  rid: str, key, cancel_event) -> None:
+    """Bounded poll loop: alive -> wait, dead -> grace re-check -> stamp.
+
+    Thread lifetime is capped at timeout + margin plus at most one grace
+    poll tick; waiting on cancel_event each round wakes it promptly so a
+    finished stream never leaks the thread.  The registry entry is
+    discarded on every exit path.
+    """
+    try:
+        try:
+            import tools.approval as _approval
+        except ImportError:
+            return  # approval module unavailable: nothing to monitor
+        try:
+            timeout = int(_approval._get_approval_timeout())
+        except Exception:
+            timeout = 300  # mirrors the config default
+        deadline = time.monotonic() + timeout + _APPROVAL_GIVEUP_MARGIN_S
+        while not cancel_event.is_set() and time.monotonic() < deadline:
+            # Wait first each round so cancel_event wakes us promptly.
+            if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
+                break
+            try:
+                entries = _approval.list_gateway_approvals(session_id)
+            except ImportError:
+                return  # module shape changed mid-flight: exit unmarked
+            except Exception:
+                # A backend hiccup (unknown session key, type error, ...)
+                # must never kill the monitor: that is the failure this
+                # whole feature exists to prevent.  Skip this round and
+                # retry on the next tick; liveness stays unconfirmed, so
+                # nothing is stamped.
+                logger.debug(
+                    "[approval-giveup] list_gateway_approvals failed for "
+                    "session=%s", str(session_id)[:12], exc_info=True)
+                continue
+            if _gateway_entries_alive(entries, rid):
+                continue  # still pending: stay alive until the deadline
+            # Entry disappeared: one grace tick narrows the respond race.
+            if cancel_event.wait(_APPROVAL_GIVEUP_POLL_S):
+                break
+            try:
+                entries = _approval.list_gateway_approvals(session_id)
+            except ImportError:
+                return
+            except Exception:
+                logger.debug(
+                    "[approval-giveup] grace re-check failed for session=%s",
+                    str(session_id)[:12], exc_info=True)
+                continue  # retry the whole check; never stamp on doubt
+            if _gateway_entries_alive(entries, rid):
+                return  # revived during grace: never kill a live approval
+            # One resolution point for both the marker re-check and the
+            # stamp: the session's CURRENT stream (a reconnect may have
+            # replaced the turn-start stream, and the turn-start stream is
+            # closed once the turn ends, which would silently drop the
+            # stamp).  The captured stream stays the fallback.
+            current = _current_session_stream(session_id)
+            target = current if current is not None else q
+            if any(ev == 'approval_resolved'
+                   and (data or {}).get('approval_id') == aid
+                   for ev, data in target.replay()):
+                return  # respond marker landed first
+            stamp = {'approval_id': aid, 'reason': 'timeout'}
+            if current is not None:
+                current.put('approval_resolved', stamp)
+            else:
+                put_fn('approval_resolved', stamp)
+            _clear_giveup_pending_entry(_approval, session_id, aid)
+            return
+    finally:
+        with _active_giveup_monitors_lock:
+            _active_giveup_monitors.discard(key)
+
+
 def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, attachments=None, drain_message=False, *, ephemeral=False, runs_configured_default=False):
     """Run agent in background thread, writing SSE events to stream_manager.
 
@@ -1489,6 +1660,8 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     _aid = uuid.uuid4().hex  # import failed: stamp only, no backfill
                 data.setdefault('approval_id', _aid)
                 put('approval', data)
+                _start_approval_giveup_monitor(
+                    q, put, session_id, data, cancel_event)
             _reg_notify(session_id, _approval_notify_cb)
             _approval_registered = True
         except ImportError:
@@ -2088,6 +2261,8 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                                     p['approval_id'] = _stamp_pending_approval_id(_entry)
                             if p:
                                 put('approval', p)
+                                _start_approval_giveup_monitor(
+                                    q, put, session_id, p, cancel_event)
                     except ImportError:
                         pass
                     return
