@@ -256,54 +256,62 @@ function _updateToolMessage(messages: Message[], toolCallId: string, updates: Pa
   );
 }
 
-/**
- * Attach the live token estimate to the message that is currently being
- * generated, and clear it from every other message.
- *
- * Ownership rule: walk the message list BACKWARDS and stop at the first
- * message with `_live === true` (assistant or tool).  Backwards matters:
- * a finished assistant message keeps `_live === true` forever, so a
- * forward scan would attach the count to the oldest assistant row instead
- * of the one being generated right now.
- *
- * Reference stability: messages that need no change are returned as-is, and
- * when nothing changed at all the original array is returned — the store
- * compares `updated.messages !== state.messages` and would otherwise
- * re-render on every 100 ms metering event.
- */
-function _attachLiveTokens(messages: Message[], tokens: number): Message[] {
-  // Find the owner first, scanning backwards.
-  let ownerIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m._live === true && (m.role === 'assistant' || m.role === 'tool')) {
-      ownerIndex = i;
-      break;
-    }
-  }
-  let changed = false;
-  const next = messages.map((m, i) => {
-    if (i === ownerIndex) {
-      if (m._live_tokens === tokens) return m;
-      changed = true;
-      return { ...m, _live_tokens: tokens };
-    }
-    if (m._live_tokens !== undefined) {
-      changed = true;
-      const copy = { ...m };
-      delete copy._live_tokens;
-      return copy;
-    }
-    return m;
-  });
-  return changed ? next : messages;
-}
-
 /** Clear the live token estimate from every message. */
 function _clearLiveTokens(messages: Message[]): Message[] {
   let changed = false;
   const next = messages.map((m) => {
     if (m._live_tokens === undefined) return m;
+    changed = true;
+    const copy = { ...m };
+    delete copy._live_tokens;
+    return copy;
+  });
+  return changed ? next : messages;
+}
+
+/**
+ * Clear the live token count from every row that is not the one being
+ * updated, except rows of `keepRole`.
+ *
+ * The count rides on the message it belongs to: an assistant row counts the
+ * model's own text, a tool row counts the tool's own output. A finished tool
+ * keeps its number when the assistant keeps talking, and the assistant's
+ * running count replaces the previous assistant row's — but the two never
+ * overwrite each other.
+ */
+function _clearLiveTokensExcept(messages: Message[], keepRole: Message['role']): Message[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role === keepRole || m._live_tokens === undefined) return m;
+    changed = true;
+    const copy = { ...m };
+    delete copy._live_tokens;
+    return copy;
+  });
+  return changed ? next : messages;
+}
+
+/**
+ * Clear the live token count from every assistant row except the last one.
+ *
+ * The running count always belongs to the newest assistant message: when a
+ * new one starts, the previous one must give up its number so two reasoning
+ * cards never show one at the same time. Tool rows are untouched — their
+ * number belongs to the tool's own output.
+ */
+function _clearOtherAssistantCounts(messages: Message[]): Message[] {
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') {
+      lastAssistant = i;
+      break;
+    }
+  }
+  let changed = false;
+  const next = messages.map((m, i) => {
+    if (i === lastAssistant || m.role !== 'assistant' || m._live_tokens === undefined) {
+      return m;
+    }
     changed = true;
     const copy = { ...m };
     delete copy._live_tokens;
@@ -635,11 +643,12 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     case 'message_start': {
       const ts = data.ts ?? (Date.now() / 1000);
       const newMsg: Message = { role: 'assistant', content: '', timestamp__webui: ts, _live: true };
-      // A new message starts its own count; the previous row must lose its
-      // number, or two cards would show one at the same time.
+      // A new assistant message starts its own count. The previous assistant
+      // row must lose its number, but a finished tool keeps the count of its
+      // own output — that one belongs to the tool, not to this turn.
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _clearLiveTokens([...s.messages, newMsg]),
+        messages: _clearOtherAssistantCounts([...s.messages, newMsg]),
         liveTokens: 0,
       });
       _notifyImmediate(sessionId);
@@ -649,12 +658,16 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
     case 'token': {
       const { text } = data;
       // Counted here, from the text this browser is actually rendering, so the
-      // number moves in step with what the user sees. Re-attributing after the
-      // append matters when a delta arrives while a tool row is the live
-      // owner: the badge has to move with the number, not freeze on the tool.
+      // number moves in step with what the user sees. The count belongs to the
+      // assistant's own row — a tool row that happens to come later must not
+      // inherit the model's text.
       const liveTokens = s.liveTokens + _estimateTokenDelta(text);
-      const updated = _attachLiveTokens(_appendToLastAssistant(s.messages, text, liveTokens), liveTokens);
-      _sessionStates.set(sessionId, { ...s, messages: updated, liveTokens });
+      const updated = _appendToLastAssistant(s.messages, text, liveTokens);
+      _sessionStates.set(sessionId, {
+        ...s,
+        messages: _clearOtherAssistantCounts(updated),
+        liveTokens,
+      });
       _notifyThrottled(sessionId);
       break;
     }
@@ -664,9 +677,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const liveTokens = s.liveTokens + _estimateTokenDelta(text);
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _attachLiveTokens(
+        messages: _clearOtherAssistantCounts(
           _appendReasoningToLast(s.messages, text, liveTokens),
-          liveTokens,
         ),
         liveTokens,
       });
@@ -691,12 +703,12 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const newToolCall: ToolCall = {
         name: data.name, tid, args: data.args || {}, snippet: '', done: false, preview: data.preview || '',
       };
-      // Move the live count onto the new tool row now: while the tool runs the
-      // only metering events are the count-less 1 Hz tickers, so no later
-      // event would re-attribute it before the tool finishes.
+      // The tool card counts its OWN output, which has not arrived yet, so it
+      // carries no number while it runs — the previous row's count must not
+      // leak onto it.
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _attachLiveTokens(msgs, s.liveTokens),
+        messages: _clearOtherAssistantCounts(msgs),
         toolCalls: [...s.toolCalls, newToolCall],
       });
       _notifyImmediate(sessionId);
@@ -709,16 +721,23 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       const output = data.todos
         ? JSON.stringify({ todos: data.todos })
         : (data.output || data.preview || '');
+      // The tool's output arrives in one shot, so its count is final and
+      // lands in a single update — it never climbs while the tool runs.
+      const toolTokens = _estimateTokenDelta(output);
       const msgs = _updateToolMessage(s.messages, tid, { content: output, _live: false });
       const toolCalls = s.toolCalls.map((tc) =>
         tc.tid === tid ? { ...tc, snippet: output.substring(0, 200), done: true, duration: data.duration, is_error: data.is_error } : tc
       );
-      // `_live: false` stops the finished row from being the owner, but the
-      // count itself must leave it too — the render gate does not consult
-      // `_live`. Re-attributing hands it back to the live assistant row.
+      // The finished tool row keeps its own final count; every other row is
+      // cleared, so exactly one card carries a number at a time.
+      const withToolCount = _clearLiveTokensExcept(msgs, 'tool').map((m) =>
+        m.role === 'tool' && m.tool_call_id === tid && toolTokens > 0
+          ? { ...m, _live_tokens: toolTokens }
+          : m,
+      );
       _sessionStates.set(sessionId, {
         ...s,
-        messages: _attachLiveTokens(msgs, s.liveTokens),
+        messages: withToolCount,
         toolCalls,
       });
       _notifyImmediate(sessionId);

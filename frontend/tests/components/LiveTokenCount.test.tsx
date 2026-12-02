@@ -69,19 +69,17 @@ describe('MessageRow — live token count on the reasoning card', () => {
         messages={[msg]}
         toolCalls={[]}
         thinkingText="reasoning trace"
-        isCurrentMessage
         streaming
       />,
     );
     expect(container.querySelector('.live-token-count')?.textContent).toBe('42 toks');
   });
 
-  it('hides the count when the message is not the current one', () => {
+  it('hides the count when the row does not carry one', () => {
     const msg: Message = {
       role: 'assistant',
       content: '<think>reasoning trace</think>',
       _live: true,
-      _live_tokens: 42,
     };
     const { container } = render(
       <MessageRow message={msg} messages={[msg]} toolCalls={[]} thinkingText="reasoning trace" streaming />,
@@ -102,7 +100,6 @@ describe('MessageRow — live token count on the reasoning card', () => {
         messages={[msg]}
         toolCalls={[]}
         thinkingText="reasoning trace"
-        isCurrentMessage
         streaming={false}
       />,
     );
@@ -111,22 +108,18 @@ describe('MessageRow — live token count on the reasoning card', () => {
 });
 
 describe('ChatMessages — live token count rendering', () => {
-  it('shows the count on exactly one card even if several rows carry one', () => {
+  it('shows each row its own count', () => {
     const messages: Message[] = [
       { role: 'assistant', content: '<think>older reasoning</think>', _live: true, _live_tokens: 10 },
       { role: 'tool', content: '', tool_call_id: 't1', tool_name: 'bash', _live: true, _live_tokens: 42 },
     ];
     const { container } = render(<ChatMessages messages={messages} streaming />);
+    // Each row carries the count of its own content, so both may show one:
+    // the assistant row counts the model's text, the tool row its output.
     const badges = container.querySelectorAll('.live-token-count');
-    // Exactly one — `<= 1` would also pass on zero, which is precisely the
-    // state the C1/C2 defects produced (no badge at all).
-    expect(badges.length).toBe(1);
-    expect(badges[0].textContent).toBe('42 toks');
-    // The in-flight (last) row owns it, not the stale assistant row above.
-    expect(container.querySelectorAll('[data-msg-idx="0"] .live-token-count')).toHaveLength(0);
-    const owner = badges[0].closest('.msg-row');
-    expect(owner?.classList.contains('tool-message')).toBe(true);
-    expect(container.querySelector('[data-msg-idx="1"] .live-token-count')).toBe(badges[0]);
+    expect(badges.length).toBe(2);
+    expect(container.querySelector('[data-msg-idx="0"] .live-token-count')?.textContent).toBe('10 toks');
+    expect(container.querySelector('[data-msg-idx="1"] .live-token-count')?.textContent).toBe('42 toks');
   });
 
   it('shows the count on the tool card while the tool is running', () => {

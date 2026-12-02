@@ -12,8 +12,6 @@ interface MessageRowProps {
   toolCalls?: ToolCall[];
   isStreaming?: boolean;
   streaming?: boolean;         // true while any stream is active (for transient indicators)
-  /** True when this message is the last one in the list (the one being generated). */
-  isCurrentMessage?: boolean;
   onFileOpen?: (path: string) => void;
   thinkingText?: string;
 }
@@ -754,7 +752,7 @@ function fallbackCopy(text: string) {
   document.body.removeChild(ta);
 }
 
-function MessageRowComponent({ message, messages = [], toolCalls = [], isStreaming, streaming, thinkingText, isCurrentMessage }: MessageRowProps) {
+function MessageRowComponent({ message, messages = [], toolCalls = [], isStreaming, streaming, thinkingText }: MessageRowProps) {
   // Refs must be declared before any useEffect that references them,
   // otherwise esbuild's minifier may reorder const declarations and trigger TDZ.
   const msgBodyRef = useRef<HTMLDivElement>(null);
@@ -1002,11 +1000,14 @@ function MessageRowComponent({ message, messages = [], toolCalls = [], isStreami
     });
   }, [contentHash, isStreaming]); // Re-run when streaming finishes to inject copy buttons
 
-  // The live token estimate is shown only on the message that is currently
-  // being generated: it must be the last message in the list, the stream
-  // must still be active, and this message must actually carry the count.
+  // The live token estimate rides on the message it belongs to: the reasoning
+  // row counts its own reasoning text, and a tool row counts its own output
+  // (which arrives in one shot). So the row that carries the number shows it,
+  // rather than only the last row — otherwise a finished tool would hide its
+  // own count as soon as the assistant replies again. The stream must still
+  // be active, so nothing is left behind when the turn ends.
   const liveTokens =
-    isCurrentMessage && streaming && message._live_tokens != null && message._live_tokens > 0
+    streaming && message._live_tokens != null && message._live_tokens > 0
       ? message._live_tokens
       : undefined;
 
