@@ -64,20 +64,27 @@ class _FakeHandler:
 @pytest.fixture
 def clean_approval_state():
     """Snapshot and clear the SDK's live approval state around each test."""
+    yolo_state = getattr(tools.approval, "_session_yolo", None)
     with tools.approval._lock:
         saved_session = {
             key: set(value)
             for key, value in tools.approval._session_approved.items()
         }
         saved_permanent = set(tools.approval._permanent_approved)
+        saved_yolo = set(yolo_state) if yolo_state is not None else None
         tools.approval._session_approved.clear()
         tools.approval._permanent_approved.clear()
+        if yolo_state is not None:
+            yolo_state.clear()
     yield
     with tools.approval._lock:
         tools.approval._session_approved.clear()
         tools.approval._session_approved.update(saved_session)
         tools.approval._permanent_approved.clear()
         tools.approval._permanent_approved.update(saved_permanent)
+        if yolo_state is not None and saved_yolo is not None:
+            yolo_state.clear()
+            yolo_state.update(saved_yolo)
 
 
 @pytest.fixture
@@ -281,6 +288,71 @@ def test_session_load_restores_the_persisted_allowlist(
 
     assert tools.approval.is_approved(
         sdk_session_key(sid), "cmd:git status") is True
+
+
+def _load_stub_session(monkeypatch, sid, *, mode, session_approved=()):
+    """Load *sid* through models.get_session with a synthetic persisted row."""
+    from app.api import models
+
+    stub = type("Stub", (), {
+        "session_approved": list(session_approved),
+        "session_id": sid,
+        "mode": mode,
+    })()
+    monkeypatch.setattr(models.Session, "load",
+                        classmethod(lambda cls, s: stub))
+    monkeypatch.setattr(models, "_compute_delegate_info", lambda s: None)
+    monkeypatch.setattr(models, "_notify_session_event",
+                        lambda *a, **k: None)
+    try:
+        return models.get_session(sid)
+    finally:
+        models.SESSIONS.pop(sid, None)
+
+
+def test_session_load_restores_persisted_yolo_mode(
+        clean_approval_state, monkeypatch):
+    """The restart path for YOLO: loading a session re-applies its mode.
+
+    YOLO lives in the SDK's process memory only, so a server restart
+    empties it while ``mode__webui`` still says ``yolo``.  Without this
+    restore the session silently ran under the configured approval mode
+    and raised approval cards.
+    """
+    sid = "sess-load-yolo"
+    key = sdk_session_key(sid)
+
+    _load_stub_session(monkeypatch, sid, mode="yolo")
+
+    assert tools.approval.is_session_yolo_enabled(key) is True
+
+
+def test_session_load_clears_stale_yolo_for_non_yolo_mode(
+        clean_approval_state, monkeypatch):
+    """A persisted manual/smart mode must win over a leftover bypass."""
+    sid = "sess-load-manual"
+    key = sdk_session_key(sid)
+    tools.approval.enable_session_yolo(key)
+
+    _load_stub_session(monkeypatch, sid, mode="manual")
+
+    assert tools.approval.is_session_yolo_enabled(key) is False
+
+
+def test_yolo_status_endpoint_reapplies_persisted_mode(
+        clean_approval_state, monkeypatch):
+    """GET /api/session/yolo reports the mode restored from state.db."""
+    sid = "sess-yolo-status"
+    stub = type("Stub", (), {"mode": "yolo", "session_id": sid})()
+    monkeypatch.setattr(routes, "get_session",
+                        lambda s, metadata_only=False: stub)
+    parsed = urlparse(f"/api/session/yolo?session_id={sid}")
+    handler = _FakeHandler()
+
+    routes.handle_get(handler, parsed)
+
+    assert handler.status == 200, handler.payload()
+    assert handler.payload() == {"yolo_enabled": True}
 
 
 # ── Key handling ──────────────────────────────────────────────────────────

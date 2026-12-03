@@ -1041,6 +1041,13 @@ def handle_get(handler, parsed) -> bool:
         sid = parse_qs(parsed.query).get("session_id", [""])[0]
         if not sid:
             return bad(handler, "Missing session_id")
+        # The SDK bypass is in-memory only; re-apply the persisted mode
+        # before reporting so a restart cannot answer from an empty set.
+        try:
+            s = get_session(sid, metadata_only=True)
+            approval_state.apply_session_mode(sid, getattr(s, 'mode', 'manual'))
+        except KeyError:
+            pass  # Unknown session: no persisted mode to apply.
         return j(handler, {"yolo_enabled": is_session_yolo_enabled(sdk_session_key(sid))})
 
     if parsed.path == "/api/session/usage":

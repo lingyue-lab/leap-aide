@@ -38,6 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Approval cards no longer come back to life after they are answered: a streamed approval now carries an id that the live approval, the response and the replay filter all share, so an answered card is dropped from the replay instead of reappearing on refresh or reconnect. A click on a card whose approval had already died is now reported as not applied, and no session allowlist is written for a command the agent never received.
 - Switching a session to YOLO mode no longer claims that the command was denied: the switch auto-approves the pending approvals, so the card is now closed with an "approved by YOLO" resolution instead of a "this approval timed out; the command was not allowed" notice, and an approval that runs out of time still says so.
 - Approval prompts reach the chat again: every approval lookup used the bare WebUI session id while the agent SDK keys its approval state by the prefixed `agent:main:webui:dm:<session_id>`, so the SDK answered `pending_approval` without ever emitting a stream event and no card appeared. Registration and every reader now use that one key.
+- YOLO mode now survives a service restart: a session's persisted approval mode is re-applied to the agent runtime when the session loads, so a conversation that still shows YOLO in the UI no longer falls back to smart approvals and raises approval cards after the server restarts.
 
 ## [0.1.0] - 2026-11-09
 
