@@ -138,3 +138,36 @@ def restore_patterns(session_id: str, patterns) -> None:
         for pattern in patterns:
             if pattern:
                 target.add(pattern)
+
+
+def apply_session_mode(session_id: str, mode: str) -> None:
+    """Align the SDK's per-session YOLO bypass with the persisted *mode*.
+
+    YOLO lives only in the SDK process's ``_session_yolo`` set, while the
+    WebUI persists ``mode`` in state.db.  A server restart empties the
+    set, so a session whose UI still says ``yolo`` would otherwise fall
+    back to the configured approval mode (``approvals.mode``, smart by
+    default) and raise approval cards.  Loading a session re-applies the
+    persisted mode here, mirroring ``restore_patterns`` for the
+    allowlist.
+
+    Non-YOLO modes only clear a flag that is actually set: loading an
+    ordinary session must not trigger the SDK's permission-mode release
+    path (it revokes YOLO-derived computer-use resources) for a session
+    that never had the bypass.
+    """
+    if not session_id:
+        return
+    try:
+        from tools.approval import (
+            disable_session_yolo,
+            enable_session_yolo,
+            is_session_yolo_enabled,
+        )
+    except ImportError:  # SDK absent: nothing to align.
+        return
+    key = sdk_session_key(session_id)
+    if str(mode or "").strip().lower() == "yolo":
+        enable_session_yolo(key)
+    elif is_session_yolo_enabled(key):
+        disable_session_yolo(key)

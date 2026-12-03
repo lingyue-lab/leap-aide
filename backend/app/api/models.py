@@ -1097,6 +1097,11 @@ def get_session(sid, metadata_only=False):
             # not export a restore helper; approval_state writes its real
             # ``_session_approved`` under the SDK's own lock.
             approval_state.restore_patterns(sdk_session_key(sid), _saved)
+        # YOLO is process memory only (tools.approval._session_yolo) while
+        # the mode is persisted in state.db.  Re-apply it at load time so a
+        # restart cannot leave the UI showing YOLO while the SDK runs the
+        # configured approval mode and raises approval cards.
+        approval_state.apply_session_mode(sid, getattr(s, 'mode', 'manual'))
         with LOCK:
             SESSIONS[sid] = s
             SESSIONS.move_to_end(sid)
