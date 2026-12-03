@@ -90,8 +90,18 @@ def isolated_server_env(
     # Both vars matter: the server resolves state.db from HERMES_BASE_HOME
     # first and falls back to HERMES_HOME, so a stray override of either one
     # can point the spawned server back at the shared state dir.
-    parent_home = env.get("HERMES_HOME") or env.get("HERMES_BASE_HOME") or ""
+    #
+    # The config copy source follows the server's own precedence (see
+    # app/api/profiles.py::_resolve_base_hermes_home): HERMES_BASE_HOME wins
+    # over HERMES_HOME.  Copying from HERMES_HOME instead would give the
+    # spawned server a different model/provider configuration than the one
+    # it inherited.
+    parent_home = env.get("HERMES_BASE_HOME") or env.get("HERMES_HOME") or ""
     parent_homes = {v for v in (env.get("HERMES_HOME"), env.get("HERMES_BASE_HOME")) if v}
+    # The parent's webui state dir must not be reused either: sessions,
+    # workspaces and settings live there, so sharing it re-introduces the
+    # cross-process interference this helper exists to prevent.
+    parent_state = env.get("HERMES_WEBUI_STATE_DIR")
 
     home = Path(tempfile.mkdtemp(prefix="leap-aide-spawn-home-"))
     state = Path(tempfile.mkdtemp(prefix="leap-aide-spawn-state-"))
@@ -121,6 +131,11 @@ def isolated_server_env(
                 f"isolated_server_env must not reuse the parent {home_var} "
                 f"({env[home_var]!r})"
             )
+    if parent_state and env.get("HERMES_WEBUI_STATE_DIR") == parent_state:
+        raise RuntimeError(
+            "isolated_server_env must not reuse the parent "
+            f"HERMES_WEBUI_STATE_DIR ({parent_state!r})"
+        )
     return env
 
 

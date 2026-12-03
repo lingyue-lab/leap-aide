@@ -218,10 +218,81 @@ def test_spawned_server_env_drops_auth_tls_and_boot_stall_vars():
     A password turns every plain GET into 401, a cert turns the server into
     HTTPS that the plain-HTTP poller cannot reach, and the stall hook must
     stay opt-in per call.
+
+    The vars are seeded into an explicit base env on purpose: under the
+    sanctioned pytest invocation they are already absent from
+    os.environ, so asserting on the ambient environment would keep
+    passing even if the helper stopped dropping them.
     """
-    env = _spawned_env()
+    from tests._spawned_server import isolated_server_env
+
+    base = {
+        **os.environ,
+        "HERMES_WEBUI_PASSWORD": "x",
+        "HERMES_WEBUI_TLS_CERT": "x",
+        "HERMES_WEBUI_TLS_KEY": "x",
+        "LEAP_AIDE_TEST_BOOT_STALL": "1",
+    }
+
+    env = isolated_server_env(base)
 
     assert "HERMES_WEBUI_PASSWORD" not in env
     assert "HERMES_WEBUI_TLS_CERT" not in env
     assert "HERMES_WEBUI_TLS_KEY" not in env
     assert "LEAP_AIDE_TEST_BOOT_STALL" not in env
+
+
+def test_spawned_server_env_refuses_to_reuse_the_parent_state_dir():
+    """The guard must cover HERMES_WEBUI_STATE_DIR as well.
+
+    ``extra_env`` is applied after the fresh state dir is assigned, so an
+    override pointing back at the parent's state dir would silently share
+    sessions, workspaces and settings with the parent process — the very
+    interference this helper exists to prevent.
+    """
+    from tests._spawned_server import isolated_server_env
+
+    parent_state = tempfile.mkdtemp(prefix="leap-aide-parent-state-")
+    base = dict(os.environ)
+    base["HERMES_WEBUI_STATE_DIR"] = parent_state
+
+    with pytest.raises(RuntimeError):
+        isolated_server_env(base, extra_env={"HERMES_WEBUI_STATE_DIR": parent_state})
+
+    # A plain call still yields a fresh, different state dir.
+    env = isolated_server_env(base)
+    assert Path(env["HERMES_WEBUI_STATE_DIR"]).resolve() != Path(parent_state).resolve()
+
+
+def test_spawned_server_env_copies_the_config_from_the_base_home():
+    """The config copy source must follow the server's own precedence.
+
+    The server reads config.yaml from the base home: HERMES_BASE_HOME wins
+    over HERMES_HOME (see app/api/profiles.py::_resolve_base_hermes_home).
+    Copying from HERMES_HOME instead would hand the spawned server a
+    different model/provider configuration than the one it inherited.
+    """
+    from tests._spawned_server import isolated_server_env
+
+    base_home = tempfile.mkdtemp(prefix="leap-aide-base-home-")
+    profile_home = tempfile.mkdtemp(prefix="leap-aide-profile-home-")
+    (Path(base_home) / "config.yaml").write_text(
+        "model:\n"
+        "  provider: custom\n"
+        "  base_url: http://127.0.0.1:11434/v1\n"
+        "  api_key: no-key-required\n"
+        "  default: from-base-home\n",
+        encoding="utf-8",
+    )
+
+    base = dict(os.environ)
+    base["HERMES_HOME"] = profile_home
+    base["HERMES_BASE_HOME"] = base_home
+
+    env = isolated_server_env(base)
+    config_path = Path(env["HERMES_HOME"]) / "config.yaml"
+    content = config_path.read_text(encoding="utf-8")
+
+    assert "default: from-base-home" in content, (
+        f"config.yaml was not copied from HERMES_BASE_HOME: {config_path}"
+    )
