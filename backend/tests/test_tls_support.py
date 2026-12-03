@@ -79,6 +79,19 @@ def _start_server(port: int, cert: str = None, key: str = None) -> tuple[subproc
     stdout/stderr log file. Tests can read this file to debug startup failures
     without contending with the OS pipe buffer.
     """
+    # The spawned server runs WITHOUT a password. isolated_server_env()
+    # drops an ambient HERMES_WEBUI_PASSWORD (and the inherited TLS
+    # cert/key) from the parent environment, and points the child at a
+    # fresh state dir, so no password_hash is inherited from the parent's
+    # settings.json either. Only the TLS variables this test explicitly
+    # asks for are put back, via tls_env.
+    #
+    # Why it matters: with a password set, the child boots with auth
+    # enabled, and every non-public path (the HTML routes and /api/*)
+    # answers 401 instead of the status these tests expect — /health
+    # happens to be public and would still answer, but the child would
+    # then be running in an auth-enabled mode this file never intends to
+    # exercise. An ambient credential must never leak into the child.
     tls_env = {}
     if cert:
         tls_env["HERMES_WEBUI_TLS_CERT"] = cert

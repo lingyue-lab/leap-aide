@@ -34,6 +34,11 @@ from tests._spawned_server import isolated_server_env, spawn_server, stop_server
 
 ROOT = Path(__file__).parent.parent  # backend/
 
+# Seconds of the stall window kept in reserve by the stall-log poll below.
+# The poll must finish before the stall expires, otherwise it eats the very
+# window the /health 503 assertion needs. See the comment at the poll.
+_STALL_POLL_MARGIN = 0.5
+
 
 def _find_free_port() -> int:
     import socket
@@ -193,8 +198,19 @@ class TestRequestsAnsweredDuringInit(_ServerTestCase):
 
         # The stall hook must actually reach the child: without it the
         # 503 window below would only be a race against real init time.
+        #
+        # The poll is bounded by the stall window itself. The hook logs
+        # "TEST BOOT STALL" and then sleeps for `stall` seconds, still
+        # before the server reaches readiness, so a poll that outlasts
+        # the stall consumes the very window the /health 503 assertion
+        # below needs and can mask the failure it is meant to guard
+        # against. The hook runs immediately after the serve thread
+        # starts, i.e. no later than the moment /login was answered, so
+        # `stall` seconds from now is the latest instant at which the
+        # stall can still be in effect; _STALL_POLL_MARGIN keeps the poll
+        # strictly inside that window.
         stall_log = ""
-        stall_deadline = time.time() + 5
+        stall_deadline = time.time() + stall - _STALL_POLL_MARGIN
         while time.time() < stall_deadline:
             stall_log = Path(self._log_path).read_text(errors="replace")
             if "TEST BOOT STALL" in stall_log:
