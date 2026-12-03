@@ -57,6 +57,21 @@ _STUB_CONFIG_YAML = (
 )
 
 
+def _resolved(path_str: str | os.PathLike) -> Path:
+    """Resolve a path so two spellings of one directory compare equal.
+
+    A symlink alias or a trailing slash names the same directory as the
+    plain path, so the refusal guards must compare resolved paths: a raw
+    string comparison would let an alias of the parent's home through,
+    and the spawned server would then open the parent's ``state.db``
+    (issue #117).  Unresolvable input falls back to the literal path.
+    """
+    try:
+        return Path(path_str).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return Path(path_str)
+
+
 def _copy_config(src_home: str | os.PathLike | None, dst_home: Path) -> None:
     """Give the isolated home a usable ``config.yaml``.
 
@@ -97,11 +112,16 @@ def isolated_server_env(
     # spawned server a different model/provider configuration than the one
     # it inherited.
     parent_home = env.get("HERMES_BASE_HOME") or env.get("HERMES_HOME") or ""
-    parent_homes = {v for v in (env.get("HERMES_HOME"), env.get("HERMES_BASE_HOME")) if v}
+    parent_homes = {
+        _resolved(v)
+        for v in (env.get("HERMES_HOME"), env.get("HERMES_BASE_HOME"))
+        if v
+    }
     # The parent's webui state dir must not be reused either: sessions,
     # workspaces and settings live there, so sharing it re-introduces the
     # cross-process interference this helper exists to prevent.
     parent_state = env.get("HERMES_WEBUI_STATE_DIR")
+    parent_state_resolved = _resolved(parent_state) if parent_state else None
 
     home = Path(tempfile.mkdtemp(prefix="leap-aide-spawn-home-"))
     state = Path(tempfile.mkdtemp(prefix="leap-aide-spawn-state-"))
@@ -126,12 +146,17 @@ def isolated_server_env(
         env[key] = value
 
     for home_var in ("HERMES_HOME", "HERMES_BASE_HOME"):
-        if env.get(home_var) in parent_homes:
+        value = env.get(home_var)
+        if value and _resolved(value) in parent_homes:
             raise RuntimeError(
                 f"isolated_server_env must not reuse the parent {home_var} "
-                f"({env[home_var]!r})"
+                f"({value!r})"
             )
-    if parent_state and env.get("HERMES_WEBUI_STATE_DIR") == parent_state:
+    if (
+        parent_state_resolved is not None
+        and env.get("HERMES_WEBUI_STATE_DIR")
+        and _resolved(env["HERMES_WEBUI_STATE_DIR"]) == parent_state_resolved
+    ):
         raise RuntimeError(
             "isolated_server_env must not reuse the parent "
             f"HERMES_WEBUI_STATE_DIR ({parent_state!r})"
@@ -169,23 +194,53 @@ def stop_server(proc: subprocess.Popen | None, timeout: float = 5.0) -> None:
         pgid = os.getpgid(proc.pid)
     except (OSError, ProcessLookupError):
         pgid = None
+    try:
+        own_pgid = os.getpgid(0)
+    except (OSError, ProcessLookupError):
+        own_pgid = None
+
+    # The group is only signalled when it is provably a separate one.
+    # ``spawn_server`` merely *defaults* to start_new_session=True, so a
+    # caller can override it; a child that then shares the runner's process
+    # group would take the runner down with it when the group is signalled.
+    group_signallable = (
+        pgid is not None and own_pgid is not None and pgid != own_pgid
+    )
 
     def _signal_group(sig):
-        if pgid is None:
+        if not group_signallable:
             return
         try:
             os.killpg(pgid, sig)
         except (OSError, ProcessLookupError):
             pass
 
-    _signal_group(signal.SIGTERM)
+    def _signal_process(sig):
+        # Fallback for the cases where the group cannot be signalled: the
+        # process itself must still die, otherwise it keeps holding
+        # state.db and its WAL sidecars (issue #117).
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except (OSError, ProcessLookupError):
+            pass
+
+    def _signal(sig):
+        if group_signallable:
+            _signal_group(sig)
+        else:
+            _signal_process(sig)
+
+    _signal(signal.SIGTERM)
     try:
         proc.wait(timeout=timeout)
         return
     except subprocess.TimeoutExpired:
         pass
 
-    _signal_group(signal.SIGKILL)
+    _signal(signal.SIGKILL)
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:

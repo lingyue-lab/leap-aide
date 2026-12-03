@@ -12,8 +12,10 @@ being visible to the server (the server answers "Session not found").
 """
 
 import os
+import select
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -67,8 +69,24 @@ def test_spawned_server_env_does_not_point_at_the_shared_state_db():
 
 
 def test_spawned_server_env_drops_shared_state_env_vars():
-    """Test-only seed/state env vars must not reach the spawned server."""
-    env = _spawned_env()
+    """Test-only seed/state env vars must not reach the spawned server.
+
+    The vars are seeded into an explicit base env on purpose: under the
+    sanctioned pytest invocation ``HERMES_WEBUI_TEST_SEED`` is absent from
+    ``os.environ`` (conftest only puts it into the *subprocess* env dict of
+    the shared test server), so asserting on the ambient environment would
+    keep passing even if the helper stopped dropping the var.
+    """
+    from tests._spawned_server import isolated_server_env
+
+    base = {
+        **os.environ,
+        "HERMES_WEBUI_TEST_SEED": "1",
+        "HERMES_WEBUI_TEST_STATE_DIR": "/tmp/leap-aide-parent-state-dir",
+        "HERMES_WEBUI_TEST_PORT": "12345",
+    }
+
+    env = isolated_server_env(base)
 
     assert "HERMES_WEBUI_TEST_SEED" not in env
     assert "HERMES_WEBUI_TEST_STATE_DIR" not in env
@@ -133,29 +151,154 @@ def test_spawned_server_env_refuses_to_reuse_the_parent_home():
     assert Path(env["HERMES_BASE_HOME"]).resolve() != Path(parent).resolve()
 
 
-def test_stop_server_kills_a_stubborn_child():
-    """A server that ignores SIGTERM must still be dead after stop_server."""
-    from tests._spawned_server import spawn_server, stop_server
+def _wait_for_ready(proc, timeout: float = 10.0) -> bool:
+    """Wait until the child announces it installed its SIGTERM handler.
 
-    proc = spawn_server(
+    The child prints ``READY`` on stdout *after* installing
+    ``signal.signal(SIGTERM, signal.SIG_IGN)``.  Signalling the child before
+    that point would land the SIGTERM with the default disposition and kill
+    it outright, so the guard would never exercise the stubborn path it
+    claims to test.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([proc.stdout], [], [], 0.05)
+        if ready:
+            line = proc.stdout.readline()
+            if b"READY" in line:
+                return True
+            if not line:
+                return False
+        elif proc.poll() is not None:
+            return False
+    return False
+
+
+def _spawn_stubborn_child(start_new_session: bool = True):
+    """Spawn a child that ignores SIGTERM and announces READY.
+
+    The child installs ``signal.signal(SIGTERM, signal.SIG_IGN)`` and only
+    then prints ``READY`` on stdout.  A caller must wait for that marker
+    before signalling the child: until the handler is installed the
+    SIGTERM lands with the default disposition and kills the child, so the
+    child would never actually be stubborn.
+    """
+    from tests._spawned_server import spawn_server
+
+    return spawn_server(
         [
             subprocess.sys.executable,
             "-c",
-            "import signal, time\n"
+            "import signal, sys, time\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "sys.stdout.write('READY\\n')\n"
+            "sys.stdout.flush()\n"
             "time.sleep(300)\n",
         ],
         env=dict(os.environ),
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=start_new_session,
     )
+
+
+def _kill_leftover(proc) -> None:
+    """Make sure a child never outlives its test."""
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+def test_stop_server_kills_a_stubborn_child():
+    """A server that ignores SIGTERM must still be dead after stop_server."""
+    from tests._spawned_server import stop_server
+
+    proc = _spawn_stubborn_child()
     try:
+        # Only stop the server once the child is really stubborn: without
+        # this handshake the SIGTERM arrives before SIG_IGN is installed
+        # and the child dies by default disposition, so the guard would
+        # pass no matter how broken stop_server() is.
+        assert _wait_for_ready(proc), (
+            "the child never announced READY; the guard would be vacuous"
+        )
         stop_server(proc, timeout=2.0)
         assert proc.poll() is not None, "stop_server left the child running"
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+        _kill_leftover(proc)
+
+
+def test_stop_server_kills_the_child_when_getpgid_fails(monkeypatch):
+    """A failing os.getpgid() must not leave the server alive.
+
+    ``os.getpgid`` can fail (the child may already be reaped, or the
+    platform may refuse the query).  The group signal then has no target,
+    and a server that survives keeps holding ``state.db`` and its WAL
+    sidecars — the exact failure mode issue #117 exists to eliminate.
+    """
+    from tests._spawned_server import stop_server
+
+    proc = _spawn_stubborn_child()
+    real_getpgid = os.getpgid
+
+    def failing_getpgid(pid):
+        if pid == proc.pid:
+            raise OSError("getpgid failed on purpose")
+        return real_getpgid(pid)
+
+    try:
+        assert _wait_for_ready(proc), (
+            "the child never announced READY; the guard would be vacuous"
+        )
+        monkeypatch.setattr(os, "getpgid", failing_getpgid)
+        stop_server(proc, timeout=2.0)
+        assert proc.poll() is not None, (
+            "stop_server left the child running when os.getpgid() failed"
+        )
+    finally:
+        monkeypatch.undo()
+        _kill_leftover(proc)
+
+
+def test_stop_server_never_signals_the_runners_process_group(monkeypatch):
+    """A child in the runner's group must not drag the runner down with it.
+
+    ``spawn_server`` only *defaults* to ``start_new_session=True``, so a
+    caller can override it.  Signalling the shared group would then hit
+    the pytest process itself, killing the whole test run.
+
+    ``os.killpg`` is replaced by a recorder instead of being called for
+    real: a buggy implementation would otherwise take this very test
+    process down with it, which is exactly what must be proven impossible.
+    """
+    from tests._spawned_server import stop_server
+
+    proc = _spawn_stubborn_child(start_new_session=False)
+    own_pgid = os.getpgid(os.getpid())
+    signalled_groups = []
+
+    def recording_killpg(pgid, sig):
+        signalled_groups.append((pgid, sig))
+
+    try:
+        assert os.getpgid(proc.pid) == own_pgid, (
+            "the child was expected to share the runner's process group"
+        )
+        assert _wait_for_ready(proc), (
+            "the child never announced READY; the guard would be vacuous"
+        )
+        monkeypatch.setattr(os, "killpg", recording_killpg)
+        stop_server(proc, timeout=2.0)
+        assert own_pgid not in [pgid for pgid, _ in signalled_groups], (
+            "stop_server signalled the test runner's own process group: "
+            f"{signalled_groups!r}"
+        )
+        assert proc.poll() is not None, "stop_server left the child running"
+    finally:
+        monkeypatch.undo()
+        _kill_leftover(proc)
 
 
 def test_spawned_server_env_points_both_home_vars_at_one_fresh_dir():
@@ -262,6 +405,52 @@ def test_spawned_server_env_refuses_to_reuse_the_parent_state_dir():
     # A plain call still yields a fresh, different state dir.
     env = isolated_server_env(base)
     assert Path(env["HERMES_WEBUI_STATE_DIR"]).resolve() != Path(parent_state).resolve()
+
+
+def test_spawned_server_env_refuses_a_symlink_alias_of_the_parent_home():
+    """A symlink alias of the parent home must be refused too.
+
+    The refusal guards compare *resolved* paths: an alias names the very
+    same directory as the plain path, so a raw string comparison would let
+    it through and the spawned server would open the parent's ``state.db``
+    — the exact issue #117 failure mode, reachable through the very
+    parameter the guard polices.
+    """
+    from tests._spawned_server import isolated_server_env
+
+    parent = tempfile.mkdtemp(prefix="leap-aide-parent-home-")
+    alias = tempfile.mkdtemp(prefix="leap-aide-parent-alias-")
+    alias_link = Path(alias) / "home-link"
+    alias_link.symlink_to(parent)
+    base = dict(os.environ)
+    base["HERMES_HOME"] = parent
+    base["HERMES_BASE_HOME"] = parent
+
+    with pytest.raises(RuntimeError):
+        isolated_server_env(base, extra_env={"HERMES_HOME": str(alias_link)})
+    with pytest.raises(RuntimeError):
+        isolated_server_env(base, extra_env={"HERMES_BASE_HOME": str(alias_link)})
+
+    # A trailing slash names the same directory too.
+    with pytest.raises(RuntimeError):
+        isolated_server_env(base, extra_env={"HERMES_HOME": parent + os.sep})
+
+
+def test_spawned_server_env_refuses_a_symlink_alias_of_the_parent_state_dir():
+    """The state-dir guard must compare resolved paths as well."""
+    from tests._spawned_server import isolated_server_env
+
+    parent_state = tempfile.mkdtemp(prefix="leap-aide-parent-state-")
+    alias = tempfile.mkdtemp(prefix="leap-aide-parent-alias-")
+    alias_link = Path(alias) / "state-link"
+    alias_link.symlink_to(parent_state)
+    base = dict(os.environ)
+    base["HERMES_WEBUI_STATE_DIR"] = parent_state
+
+    with pytest.raises(RuntimeError):
+        isolated_server_env(
+            base, extra_env={"HERMES_WEBUI_STATE_DIR": str(alias_link)}
+        )
 
 
 def test_spawned_server_env_copies_the_config_from_the_base_home():
