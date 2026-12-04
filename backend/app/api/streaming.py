@@ -77,6 +77,40 @@ def _truncate_tool_output(text, max_chars: int = _MAX_TOOL_OUTPUT_CHARS):
 _CANCEL_EVENTS: dict = {}
 
 
+# Sessions the user explicitly stopped via POST /api/chat/cancel, mapped to
+# the stop timestamp.  A completion that arrives while the session is
+# stopped is dropped instead of re-activating the cancelled session
+# (issue #121).  Cleared when the session starts its next turn.
+_STOPPED_SESSIONS: dict[str, float] = {}
+_STOPPED_SESSIONS_LOCK = threading.Lock()
+
+
+def mark_session_stopped(session_id: str) -> float:
+    """Record that the user stopped *session_id*; return the stop time.
+
+    An empty session id identifies no session, so nothing is recorded and
+    ``0.0`` is returned.
+    """
+    if not session_id:
+        return 0.0
+    stopped_at = time.time()
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS[session_id] = stopped_at
+    return stopped_at
+
+
+def session_is_stopped(session_id: str) -> bool:
+    """Whether *session_id* was stopped and has not started a new turn."""
+    with _STOPPED_SESSIONS_LOCK:
+        return bool(session_id) and session_id in _STOPPED_SESSIONS
+
+
+def clear_session_stopped(session_id: str) -> None:
+    """Drop the stop marker so the session's next turn is delivered normally."""
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS.pop(session_id, None)
+
+
 # NOTE: BROWSER_CDP_URL is no longer written to os.environ here (nor is the
 # old 19999 sentinel). Per-session CDP endpoints ride the ContextVar overrides
 # in app.compat.env_overrides; the shared sentinel constant lives in
@@ -772,6 +806,41 @@ def _abandon_completion_delivery(event, claim, stream_id=None):
     process_registry.completion_queue.put(event)
 
 
+def _drop_stopped_completion(event, claim, session_id, delegation_id):
+    """Terminally drop a completion for a session the user stopped (#121).
+
+    The event was already claimed, so the WebUI owns the delivery right and
+    may decide to drop it.  ``drop_completion_delivery`` marks the durable
+    row ``dropped``, which keeps ``restore_undelivered_completions`` from
+    replaying it after a restart.  A failing drop must NOT fall back to
+    delivering: re-activating a cancelled session is worse than one replay
+    after a restart.
+
+    *event* is the claimed completion, accepted so the caller can pass the
+    event it already holds; the durable row is identified by
+    *delegation_id* and owned by *claim*.
+    """
+    try:
+        from tools.async_delegation import drop_completion_delivery
+    except ImportError:
+        logger.debug(
+            "[drain] SDK delivery API unavailable; stopped session=%s", session_id,
+        )
+        return
+    try:
+        drop_completion_delivery(delegation_id, claim)
+    except Exception:
+        logger.warning(
+            "[drain] drop failed for stopped session delegation_id=%s session=%s",
+            delegation_id, session_id, exc_info=True,
+        )
+        return
+    logger.info(
+        "[drain] dropped completion for stopped session delegation_id=%s session=%s",
+        delegation_id, session_id,
+    )
+
+
 def _cleanup_stream_after_run(session, stream_id):
     """End the stream even when the session could not be loaded."""
     if session is not None:
@@ -939,6 +1008,12 @@ def _drain_process_notifications_for_session(session, session_id):
                 "[drain] claim held elsewhere, dropping local copy delegation_id=%s",
                 delegation_id,
             )
+            return
+
+        # The user stopped this session: delivering the completion now would
+        # re-activate the cancelled session (issue #121).
+        if session_is_stopped(session_id):
+            _drop_stopped_completion(event, claim, session_id, delegation_id)
             return
 
         try:
@@ -1562,6 +1637,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     the user picked for it, so its messages talk about "the current model"
     instead of "the default model" (issue #44 follow-up).
     """
+    # A new turn revives the session: drop the stop marker so a child
+    # completion may be delivered again (issue #121).  Every turn goes
+    # through this entry point -- the /btw and background-task paths pass
+    # a DIFFERENT session id, so they never clear the parent session's
+    # marker by accident.
+    clear_session_stopped(session_id)
     q = stream_manager.get_stream_by_id(stream_id)
     if q is None:
         return
@@ -3789,15 +3870,44 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     return j(handler, result)
 
 
-def cancel_stream(stream_id: str) -> bool:
+def _interrupt_session_delegations(session_id: str) -> None:
+    """Stop the session's in-flight delegations (best effort, issue #121).
+
+    Only the user-initiated cancel calls this: in busy_input_mode=interrupt
+    the child must keep running and its result must still reach the
+    session's next turn.
+    """
+    try:
+        from tools.async_delegation import interrupt_for_session
+    except ImportError:
+        logger.debug("[cancel] SDK delegation API unavailable; children keep running")
+        return
+    try:
+        interrupt_for_session(origin_ui_session_id=session_id, reason="session cancelled")
+    except Exception:
+        logger.debug(
+            "[cancel] interrupt_for_session failed for session=%s", session_id,
+            exc_info=True,
+        )
+
+
+def cancel_stream(stream_id: str, *, discard_completions: bool = False) -> bool:
     """Signal an in-flight stream to cancel. Returns True if the stream existed.
 
     Waits for the agent thread to fully exit before performing session cleanup,
     so ``s.messages`` is guaranteed to be in its final state with no race
     between cancel_stream and the agent thread's _restore_reasoning_metadata.
 
+    ``discard_completions`` marks the session as "stopped by the user" and
+    interrupts its in-flight delegations: a child that finishes afterwards
+    must not re-activate the cancelled session (issue #121).  It stays off
+    by default because the busy_input_mode=interrupt path and the shutdown
+    path cancel a turn too -- there the child has to keep running and its
+    result still has to reach the session.
+
     Step order:
       1. Set cancel flag
+      1b. User-initiated stop: mark the session + interrupt its children
       2. Wait for agent to appear in AGENT_INSTANCES (timeout 5 s)
       3. Call agent.interrupt()
       4. Wait for agent thread to exit (AGENT_INSTANCES removed by finally)
@@ -3819,6 +3929,22 @@ def cancel_stream(stream_id: str) -> bool:
         # cancel), so missing them in the saved partial is consistent
         # with what the user saw streaming.
         _cancel_partial_text = STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
+
+    # ── Step 1b: user-initiated stop ─────────────────────────────────────
+    # A completion that arrives from here on must not re-activate the
+    # cancelled session (issue #121).  The marker is written BEFORE the
+    # waits below (up to 15 s) so a child that finishes while the cancel
+    # is still running cannot slip into the delivery path.
+    if discard_completions:
+        _stopped_session_id = stream_manager.get_session_id_by_stream_id(stream_id)
+        if _stopped_session_id:
+            mark_session_stopped(_stopped_session_id)
+            _interrupt_session_delegations(_stopped_session_id)
+        else:
+            logger.warning(
+                "[cancel] no session id for stopped stream %s — child "
+                "completions may still re-activate the session", stream_id,
+            )
 
     # ── Step 2: wait for agent to be initialised ─────────────────────────
     # The agent thread registers itself in AGENT_INSTANCES partway through

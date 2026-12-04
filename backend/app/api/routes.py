@@ -498,7 +498,10 @@ from app.api.workspace import (
     _workspace_blocked_roots,
 )
 from app.api.upload import handle_upload, handle_transcribe
-from app.api.streaming import _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS
+from app.api.streaming import (
+    _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS,
+    clear_session_stopped,
+)
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
 from app.api.session_keys import sdk_session_key
 from app.api import approval_state
@@ -1379,7 +1382,7 @@ def handle_get(handler, parsed) -> bool:
         stream_id = parse_qs(parsed.query).get("stream_id", [""])[0]
         if not stream_id:
             return bad(handler, "stream_id required")
-        cancelled = cancel_stream(stream_id)
+        cancelled = cancel_stream(stream_id, discard_completions=True)
         if not cancelled:
             # Idempotent no-op: cancelling an unknown or already-ended stream is
             # not an error from the caller's perspective. Returning cancelled=false
@@ -1953,6 +1956,8 @@ def handle_post(handler, parsed) -> bool:
         # Evict cached agent so turn count doesn't leak into a recycled session
         from app.api.config import _evict_session_agent
         _evict_session_agent(sid)
+        # Drop the stop marker so a deleted session leaves no orphan entry.
+        clear_session_stopped(sid)
         try:
             p = (SESSION_DIR / f"{sid}.json").resolve()
             p.relative_to(SESSION_DIR.resolve())
