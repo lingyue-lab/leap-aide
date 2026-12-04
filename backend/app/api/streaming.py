@@ -77,6 +77,40 @@ def _truncate_tool_output(text, max_chars: int = _MAX_TOOL_OUTPUT_CHARS):
 _CANCEL_EVENTS: dict = {}
 
 
+# Sessions the user explicitly stopped via POST /api/chat/cancel, mapped to
+# the stop timestamp.  A completion that arrives while the session is
+# stopped is dropped instead of re-activating the cancelled session
+# (issue #121).  Cleared when the session starts its next turn.
+_STOPPED_SESSIONS: dict[str, float] = {}
+_STOPPED_SESSIONS_LOCK = threading.Lock()
+
+
+def mark_session_stopped(session_id: str) -> float:
+    """Record that the user stopped *session_id*; return the stop time.
+
+    An empty session id identifies no session, so nothing is recorded and
+    ``0.0`` is returned.
+    """
+    if not session_id:
+        return 0.0
+    stopped_at = time.time()
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS[session_id] = stopped_at
+    return stopped_at
+
+
+def session_is_stopped(session_id: str) -> bool:
+    """Whether *session_id* was stopped and has not started a new turn."""
+    with _STOPPED_SESSIONS_LOCK:
+        return bool(session_id) and session_id in _STOPPED_SESSIONS
+
+
+def clear_session_stopped(session_id: str) -> None:
+    """Drop the stop marker so the session's next turn is delivered normally."""
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS.pop(session_id, None)
+
+
 # NOTE: BROWSER_CDP_URL is no longer written to os.environ here (nor is the
 # old 19999 sentinel). Per-session CDP endpoints ride the ContextVar overrides
 # in app.compat.env_overrides; the shared sentinel constant lives in
@@ -772,6 +806,41 @@ def _abandon_completion_delivery(event, claim, stream_id=None):
     process_registry.completion_queue.put(event)
 
 
+def _drop_stopped_completion(event, claim, session_id, delegation_id):
+    """Terminally drop a completion for a session the user stopped (#121).
+
+    The event was already claimed, so the WebUI owns the delivery right and
+    may decide to drop it.  ``drop_completion_delivery`` marks the durable
+    row ``dropped``, which keeps ``restore_undelivered_completions`` from
+    replaying it after a restart.  A failing drop must NOT fall back to
+    delivering: re-activating a cancelled session is worse than one replay
+    after a restart.
+
+    *event* is the claimed completion, accepted so the caller can pass the
+    event it already holds; the durable row is identified by
+    *delegation_id* and owned by *claim*.
+    """
+    try:
+        from tools.async_delegation import drop_completion_delivery
+    except ImportError:
+        logger.debug(
+            "[drain] SDK delivery API unavailable; stopped session=%s", session_id,
+        )
+        return
+    try:
+        drop_completion_delivery(delegation_id, claim)
+    except Exception:
+        logger.warning(
+            "[drain] drop failed for stopped session delegation_id=%s session=%s",
+            delegation_id, session_id, exc_info=True,
+        )
+        return
+    logger.info(
+        "[drain] dropped completion for stopped session delegation_id=%s session=%s",
+        delegation_id, session_id,
+    )
+
+
 def _cleanup_stream_after_run(session, stream_id):
     """End the stream even when the session could not be loaded."""
     if session is not None:
@@ -939,6 +1008,12 @@ def _drain_process_notifications_for_session(session, session_id):
                 "[drain] claim held elsewhere, dropping local copy delegation_id=%s",
                 delegation_id,
             )
+            return
+
+        # The user stopped this session: delivering the completion now would
+        # re-activate the cancelled session (issue #121).
+        if session_is_stopped(session_id):
+            _drop_stopped_completion(event, claim, session_id, delegation_id)
             return
 
         try:
