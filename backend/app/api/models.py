@@ -391,6 +391,12 @@ class Session:
         self.reasoning_effort = reasoning_effort  # None = use global config.yaml default
         self.service_tier = service_tier  # None = normal, "priority" = fast mode enabled
         self._metadata_message_count = None
+        # state.db watermark stamped when a delegated child session is cached
+        # (parent_session_id set). get_session() compares it on every read; a
+        # mismatch means the child process wrote something and the cached copy
+        # must be reloaded. Runtime-only: copy_from() does not carry it, so
+        # in-place refreshes must stamp it explicitly.
+        self._db_version = None
         # Compression lineage (v1 — WebUI-native sessions only)
         self.parent_session_id = parent_session_id
         self.compression_segment_count = compression_segment_count or 0
@@ -1061,6 +1067,93 @@ class Session:
             '_delegate_running_count': getattr(self, '_delegate_running_count', 0),
         }
 
+# ── Delegated-child cache watermark ────────────────────────────────────────
+# A delegated subagent session (sessions.parent_session_id != NULL) is written
+# to state.db by the child agent process, not by this WebUI process. The cached
+# Session object is never updated as the child works, so serving it blindly
+# froze the transcript at first-load time and made the newest tool call vanish
+# from the session view after a refresh (issue #130). Each read compares a
+# cheap state.db watermark with the one stamped when the object was loaded and
+# reloads only when the child has written something.
+_DELEGATED_DB_UNAVAILABLE = object()
+
+_DELEGATED_DB_VERSION_SQL = (
+    "SELECT COALESCE(s.message_count, 0), s.ended_at, "
+    "COALESCE(s.rewind_count, 0), "
+    "COALESCE((SELECT MAX(m.id) FROM messages m "
+    "          WHERE m.session_id = s.id), 0) "
+    "FROM sessions s WHERE s.id = ?"
+)
+
+
+def _is_delegated_session(session):
+    """True for a delegated child session (placeholder or persisted)."""
+    return getattr(session, 'parent_session_id', None) is not None
+
+
+def _read_delegated_db_version(db, sid):
+    """Return the state.db watermark for *sid*, or None when the row is gone."""
+    with db._read_ctx() as conn:
+        row = conn.execute(_DELEGATED_DB_VERSION_SQL, (sid,)).fetchone()
+    if row is None:
+        return None
+    return (int(row[0] or 0), row[1], int(row[2] or 0), int(row[3] or 0))
+
+
+def _delegated_db_version_from_session(session):
+    """Build the same watermark from an already-loaded Session.
+
+    Must be derived from the loaded object (its row kwargs and message ids),
+    never from a fresh DB query after the load: a child write racing the load
+    would otherwise be stamped into the baseline and the cached transcript
+    would miss it forever.
+    """
+    if not hasattr(session, 'message_count'):
+        return None
+    max_id = 0
+    for m in getattr(session, 'messages', None) or []:
+        if isinstance(m, dict):
+            try:
+                mid = int(m.get('id') or 0)
+            except (TypeError, ValueError):
+                mid = 0
+            if mid > max_id:
+                max_id = mid
+    return (
+        int(getattr(session, 'message_count', 0) or 0),
+        getattr(session, 'ended_at', None),
+        int(getattr(session, 'rewind_count', 0) or 0),
+        max_id,
+    )
+
+
+def reopen_session_if_ended(sid):
+    """Clear ended_at before a new turn so the session reads as active.
+
+    Mirrors the SDK CLI resume path (cli_agent_setup_mixin.py). Best-effort:
+    a missing row or a failed write is logged and must never block the turn.
+    Returns True when an ended row was reopened.
+    """
+    db = _get_session_db()
+    if db is None:
+        return False
+    try:
+        row = db.get_session(sid)
+        if row is None or row.get('ended_at') is None:
+            return False
+        db.reopen_session(sid)
+        with LOCK:
+            cached = SESSIONS.get(sid)
+            if cached is not None:
+                cached.ended_at = None
+        return True
+    except Exception:
+        logger.warning(
+            "reopen_session failed for %s", sid[:12], exc_info=True
+        )
+        return False
+
+
 def get_session(sid, metadata_only=False):
     """Load a session, optionally with metadata only (skipping the messages array).
 
@@ -1068,18 +1161,81 @@ def get_session(sid, metadata_only=False):
     Otherwise a later full load could return a compact object with an empty
     messages list. Use this when you only need compact() metadata and not the
     actual message history (e.g., for fast sidebar switching).
+
+    WebUI-owned sessions are served from the in-process object, which carries
+    runtime state (process loop, pending input) and may be ahead of state.db.
+    Delegated child sessions are written by the child process; they stay cached
+    while a cheap state.db watermark matches the one stamped at load time and
+    are reloaded when it changes.
     """
+    cached = None
     with LOCK:
-        if sid in SESSIONS:
-            cached = SESSIONS[sid]
-            # External-source sessions (gateway/CLI) are written by a
-            # separate process — always reload from state.db so new
-            # messages are visible without a server restart.
-            if not getattr(cached, 'is_cli_session', None):
+        cached = SESSIONS.get(sid)
+        if cached is not None:
+            if getattr(cached, 'is_cli_session', None):
+                # External-source sessions (gateway/CLI) are written by a
+                # separate process — always reload from state.db so messages
+                # and metadata are visible without a server restart.
+                SESSIONS.pop(sid, None)
+                cached = None
+            elif not _is_delegated_session(cached):
+                # WebUI-owned session: this process is the writer.
                 SESSIONS.move_to_end(sid)
                 return cached
-            # Stale cache for external session — evict and fall through to reload
-            SESSIONS.pop(sid, None)
+
+    if cached is not None:
+        db = _get_session_db()
+        if db is None:
+            db_version = _DELEGATED_DB_UNAVAILABLE
+        else:
+            try:
+                db_version = _read_delegated_db_version(db, sid)
+            except Exception:
+                logger.debug(
+                    "delegated session version read failed for %s", sid,
+                    exc_info=True,
+                )
+                db_version = _DELEGATED_DB_UNAVAILABLE
+
+        if db_version is _DELEGATED_DB_UNAVAILABLE:
+            # state.db unreadable: fail open to the cached known-good object
+            # rather than turning a transient read failure into a 404.
+            with LOCK:
+                current = SESSIONS.get(sid)
+                if current is not None and _is_delegated_session(current):
+                    SESSIONS.move_to_end(sid)
+                    return current
+            cached = None
+        elif (
+            db_version is not None
+            and getattr(cached, '_db_version', None) == db_version
+        ):
+            with LOCK:
+                current = SESSIONS.get(sid)
+                if current is cached:
+                    SESSIONS.move_to_end(sid)
+                    return current
+            cached = None
+        elif db_version is None and getattr(cached, '_is_placeholder', False):
+            # The child row has not been persisted yet; keep the memory stub.
+            with LOCK:
+                current = SESSIONS.get(sid)
+                if current is cached:
+                    SESSIONS.move_to_end(sid)
+                    return current
+            cached = None
+        elif metadata_only:
+            # Stale body: return fresh metadata without evicting the full
+            # cached entry. A later full read reloads it.
+            s = Session.load_metadata_only(sid)
+            if s:
+                return s
+            raise KeyError(sid)
+        else:
+            # Body changed or the row disappeared: evict and reload.
+            with LOCK:
+                if SESSIONS.get(sid) is cached:
+                    SESSIONS.pop(sid, None)
     if metadata_only:
         s = Session.load_metadata_only(sid)
         if s:
@@ -1102,6 +1258,11 @@ def get_session(sid, metadata_only=False):
         # restart cannot leave the UI showing YOLO while the SDK runs the
         # configured approval mode and raises approval cards.
         approval_state.apply_session_mode(sid, getattr(s, 'mode', 'manual'))
+        if _is_delegated_session(s):
+            # Baseline for the next read's watermark comparison. Derived from
+            # this load's own row/messages so a concurrent child write cannot
+            # be stamped as already-cached.
+            s._db_version = _delegated_db_version_from_session(s)
         with LOCK:
             SESSIONS[sid] = s
             SESSIONS.move_to_end(sid)
@@ -2253,10 +2414,24 @@ def _setup_stream_cache_invalidation():
                 if fresh:
                     with LOCK:
                         cached.copy_from(fresh)
+                        if _is_delegated_session(fresh):
+                            # copy_from preserves runtime fields and does not
+                            # carry these DB-row values; keep the cached object
+                            # and its watermark consistent with the fresh load.
+                            cached._db_version = _delegated_db_version_from_session(fresh)
+                            cached.ended_at = getattr(fresh, 'ended_at', None)
+                            cached.message_count = getattr(fresh, 'message_count', None)
+                            cached.rewind_count = getattr(fresh, 'rewind_count', 0)
+                        cached._is_placeholder = False
                         SESSIONS.move_to_end(session_id)
                     _notify_session_event('upsert_session', cached)
-            except (KeyError, Exception):
-                pass
+            except Exception:
+                # Best-effort: reads validate the watermark themselves, so a
+                # failed refresh no longer leaves a permanently stale cache.
+                logger.warning(
+                    "stream-end cache reload failed for session %s",
+                    session_id[:12], exc_info=True,
+                )
     stream_manager.register_on_end(_on_stream_end)
 
 _setup_stream_cache_invalidation()

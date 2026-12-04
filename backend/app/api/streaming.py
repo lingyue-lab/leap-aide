@@ -125,7 +125,7 @@ def _get_ai_agent():
         except ImportError:
             pass
     return AIAgent
-from app.api.models import get_session
+from app.api.models import get_session, reopen_session_if_ended
 
 # Fields that are safe to send to LLM provider APIs.
 # Everything else (attachments, timestamp, _ts, etc.) is display-only
@@ -1643,6 +1643,11 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     try:
         s = get_session(session_id)
 
+        if not ephemeral:
+            # A new turn on an ended session must clear ended_at, mirroring the
+            # SDK CLI resume path. Best-effort; never blocks the turn.
+            reopen_session_if_ended(session_id)
+
         # 确保 session 有活跃的主循环（对齐 CLI 的 process_loop）
         _ensure_process_loop(s, session_id)
 
@@ -2068,17 +2073,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     from pathlib import Path as _Path
 
                     def _close_child_stream():
+                        # end_stream fires the models cache-invalidation
+                        # callback, which reloads the child's persisted state.
+                        # Reads also self-validate against state.db, so no
+                        # placeholder upgrade is needed here (the old branch
+                        # referenced an unbound _Session on this path).
                         child_session = _get_or_stub_session(child_session_id)
-                        # If placeholder, try to load real session from DB and update in-place
-                        if getattr(child_session, '_is_placeholder', False):
-                            try:
-                                from app.api.models import get_session as _get_sess
-                                real_session = _get_sess(child_session_id)
-                                if isinstance(real_session, _Session):
-                                    child_session.copy_from(real_session)
-                                    child_session._is_placeholder = False
-                            except (KeyError, Exception):
-                                pass  # keep placeholder if DB load fails
                         stream_manager.end_stream(child_session)
 
                     def _poll():

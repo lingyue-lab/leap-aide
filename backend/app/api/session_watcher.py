@@ -3,17 +3,17 @@ Hermes Web UI -- Session watcher.
 
 Background daemon thread that polls state.db every 5 seconds for changes
 to non-webui sessions (CLI, gateway, cron). When changes are detected,
-it pushes upsert_session / delete_session events to the global notify stream.
+it pushes upsert_session / delete_session events to the global notify stream,
+so the sidebar reflects external sessions without a manual refresh.
 
-Also handles subagent placeholder upgrades: when a real subagent session
-appears in state.db, the placeholder created by subagent.start is upgraded
-with real data. Once ended_at is set, the subagent is marked as finalized
-and skipped on future polls (subagent sessions are immutable after ended_at).
+This is list/metadata notification only. Message bodies are NOT cached for
+these sessions: get_session() reloads CLI/gateway sessions from state.db on
+every read. Delegated subagent (child) sessions are validated by get_session's
+read-time watermark and are not polled here.
 
-Webui sessions do NOT need polling — their SESSIONS cache mutations
-(new_session, get_session, end_stream callback) push notifications directly.
+Webui-owned sessions do NOT need polling — their SESSIONS cache mutations
+(new_session, streaming, end_stream callback) push notifications directly.
 """
-import hashlib
 import logging
 import os
 import threading
@@ -94,9 +94,9 @@ def _get_agent_sessions_from_db() -> list:
 class SessionWatcher:
     """Background daemon that polls state.db for non-webui session changes.
 
-    Pushes upsert_session / delete_session to the global notify stream.
-    Subagent placeholders are upgraded once when real data appears, then
-    skipped once finalized (ended_at set).
+    Pushes upsert_session / delete_session to the global notify stream so the
+    sidebar tracks external (CLI/gateway/cron) sessions live. It does not cache
+    or refresh message bodies — get_session() owns that.
     """
 
     POLL_INTERVAL = 5  # seconds
@@ -106,8 +106,6 @@ class SessionWatcher:
         self._thread: threading.Thread | None = None
         # CLI/gateway sessions: session_id -> compact dict from last poll
         self._last_cli_sessions: dict[str, dict] = {}
-        # Subagent sessions: session_id -> True when finalized (ended_at set)
-        self._finalized_subagents: set[str] = set()
 
     def start(self):
         """Start the watcher daemon thread."""
@@ -139,7 +137,6 @@ class SessionWatcher:
         while not self._stop_event.is_set():
             try:
                 self._poll_cli_sessions(notify_stream)
-                self._poll_subagent_sessions(notify_stream)
             except Exception:
                 logger.debug("Error in session watcher poll loop", exc_info=True)
 
@@ -181,65 +178,6 @@ class SessionWatcher:
             or old.get('updated_at') != new.get('updated_at')
             or old.get('last_seen_msg_count') != new.get('last_seen_msg_count')
         )
-
-    # ── Subagent placeholder upgrade ─────────────────────────────────────
-
-    def _poll_subagent_sessions(self, notify_stream):
-        """Detect real subagent sessions and upgrade placeholders.
-
-        For each placeholder in SESSIONS with _is_placeholder=True:
-        - Try to load real data from state.db
-        - If found and ended_at is set → finalize (upgrade + mark finalized)
-        - If found but not ended → upgrade placeholder (keep polling)
-        - If not found → keep placeholder, retry next poll
-
-        Once finalized (ended_at set), the session is skipped on future polls.
-        Subagent sessions are immutable after ended_at — no further updates.
-        """
-        from app.api.models import LOCK as MODELS_LOCK, SESSIONS, Session, _notify_session_event
-
-        with MODELS_LOCK:
-            placeholders = [
-                sid for sid, s in SESSIONS.items()
-                if getattr(s, '_is_placeholder', False)
-                and sid not in self._finalized_subagents
-            ]
-
-        for child_sid in placeholders:
-            try:
-                real = Session.load(child_sid)
-                if real is None:
-                    continue
-
-                # Check if ended_at is set (session is final)
-                ended_at = None
-                try:
-                    from app.api.models import _get_session_db
-                    db = _get_session_db()
-                    if db:
-                        row = db.get_session(child_sid)
-                        if row:
-                            ended_at = row.get('ended_at')
-                except Exception:
-                    pass
-
-                # Upgrade placeholder with real data (in-place to preserve references)
-                with MODELS_LOCK:
-                    cached = SESSIONS.get(child_sid)
-                    if cached and getattr(cached, '_is_placeholder', False):
-                        cached.copy_from(real)
-                        cached._is_placeholder = False
-                    else:
-                        SESSIONS[child_sid] = real
-                    SESSIONS.move_to_end(child_sid)
-                _notify_session_event('upsert_session', real)
-
-                if ended_at:
-                    self._finalized_subagents.add(child_sid)
-                    logger.debug("[session-watcher] subagent %s finalized", child_sid[:12])
-
-            except (KeyError, Exception):
-                pass  # Not yet persisted, retry next poll
 
     # ── Push helpers ─────────────────────────────────────────────────────
 
