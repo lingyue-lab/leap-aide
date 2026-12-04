@@ -20,6 +20,7 @@ import { onApprovalCardVisibleChange } from '@/components/dialogs/ApprovalCard';
 import { onClarifyCardVisibleChange } from '@/components/dialogs/ClarifyCard';
 import { onBackgroundTaskCardVisibleChange } from '@/components/dialogs/BackgroundTaskCard';
 import { markSessionSeen } from '@/utils/sessionSeen';
+import { shouldApplyBackendSnapshot } from '@/utils/sessionRefresh';
 
 interface ChatInterfaceProps {
   sessionId?: string | null;
@@ -197,8 +198,25 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
           });
         }
       }
-      if (msgs.length) setMessages(msgs);
-      if (session.tool_calls) setToolCalls(session.tool_calls);
+      // Never downgrade the live buffer with a backend snapshot that lags it.
+      // Delegated subagent sessions are written by the child process, so a
+      // session read can be older than the replay buffer already on screen
+      // (and the DB may not have persisted the newest tool call yet). Blindly
+      // replacing messages here made the last tool card vanish after
+      // refreshFromBackend while the subagent session was being viewed.
+      const liveMessageCount =
+        StreamManager.getSessionStreamState(sid)?.messages.length ?? 0;
+      const applySnapshot = shouldApplyBackendSnapshot(
+        liveMessageCount,
+        msgs.length,
+      );
+      if (msgs.length && applySnapshot) setMessages(msgs);
+      // The backend tool_calls list is empty by design (session.tool_calls is
+      // not persisted); keep the live tool state when we keep the live
+      // messages, and preserve the previous behaviour for empty sessions.
+      if (session.tool_calls && (applySnapshot || !msgs.length)) {
+        setToolCalls(session.tool_calls);
+      }
       window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
 
       // Restore context usage from persisted compressor data.

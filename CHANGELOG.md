@@ -39,6 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Switching a session to YOLO mode no longer claims that the command was denied: the switch auto-approves the pending approvals, so the card is now closed with an "approved by YOLO" resolution instead of a "this approval timed out; the command was not allowed" notice, and an approval that runs out of time still says so.
 - Approval prompts reach the chat again: every approval lookup used the bare WebUI session id while the agent SDK keys its approval state by the prefixed `agent:main:webui:dm:<session_id>`, so the SDK answered `pending_approval` without ever emitting a stream event and no card appeared. Registration and every reader now use that one key.
 - YOLO mode now survives a service restart: a session's persisted approval mode is re-applied to the agent runtime when the session loads, so a conversation that still shows YOLO in the UI no longer falls back to smart approvals and raises approval cards after the server restarts.
+- A subagent session no longer loses its newest messages when you open it: delegated child sessions are now read from `state.db` instead of a stale in-memory copy that froze at first load, and a session refresh can no longer replace the live transcript with a shorter backend snapshot. This is what made the last terminal tool card disappear from a running subagent's session view after `refreshFromBackend: checking stream`.
 
 ## [0.1.0] - 2026-11-09
 

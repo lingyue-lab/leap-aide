@@ -1076,8 +1076,24 @@ def get_session(sid, metadata_only=False):
             # separate process — always reload from state.db so new
             # messages are visible without a server restart.
             if not getattr(cached, 'is_cli_session', None):
-                SESSIONS.move_to_end(sid)
-                return cached
+                # A delegated subagent session is written to state.db by the
+                # child agent process, not by this WebUI process. Its cached
+                # object is never updated as the child works, so serving it
+                # would freeze the transcript at first-load time — and the
+                # end-of-stream cache reload is best-effort, so a single
+                # failed reload would leave a stale snapshot visible forever
+                # (the "newest tool call disappears after a refresh" bug).
+                # Reload delegated sessions from state.db exactly like CLI
+                # sessions. Placeholders are the exception: they exist only in
+                # memory until the child row is persisted, and the watcher /
+                # deferred end-stream paths upgrade them in place.
+                _is_delegated_child = (
+                    getattr(cached, 'parent_session_id', None) is not None
+                    and not getattr(cached, '_is_placeholder', False)
+                )
+                if not _is_delegated_child:
+                    SESSIONS.move_to_end(sid)
+                    return cached
             # Stale cache for external session — evict and fall through to reload
             SESSIONS.pop(sid, None)
     if metadata_only:
