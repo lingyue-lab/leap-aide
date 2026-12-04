@@ -1379,7 +1379,7 @@ def handle_get(handler, parsed) -> bool:
         stream_id = parse_qs(parsed.query).get("stream_id", [""])[0]
         if not stream_id:
             return bad(handler, "stream_id required")
-        cancelled = cancel_stream(stream_id)
+        cancelled = cancel_stream(stream_id, discard_completions=True)
         if not cancelled:
             # Idempotent no-op: cancelling an unknown or already-ended stream is
             # not an error from the caller's perspective. Returning cancelled=false

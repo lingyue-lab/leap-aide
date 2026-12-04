@@ -109,6 +109,19 @@ class StreamManager:
         with self._lock:
             return self._streams.get(stream_id)
 
+    def get_session_id_by_stream_id(self, stream_id: str) -> str | None:
+        """Reverse lookup: the session id that owns *stream_id*.
+
+        begin_stream() writes both maps and end_stream() /
+        cleanup_by_stream_id() remove both, so a stream that
+        get_stream_by_id() still knows about always has an owner.
+        """
+        with self._lock:
+            for sid, mapped in self._session_streams.items():
+                if mapped == stream_id:
+                    return sid
+            return None
+
     def subscribe(self, session_id: str):
         """Subscribe to a session's stream. Returns queue or None."""
         stream = self.get_stream(session_id)

@@ -323,3 +323,213 @@ def test_empty_session_id_is_a_no_op(harness):
     streaming.clear_session_stopped(None)
 
     assert streaming.session_is_stopped(SESSION_ID) is False
+
+
+# ── cancel 路径：用户 Stop 才打断 child 并丢弃投递 ─────────────────────────
+
+class FakeClock:
+    """Fake clock whose sleep() jumps the deadline forward.
+
+    cancel_stream() waits up to 5 s for the agent to appear and up to 10 s
+    for the agent thread to exit.  Both waits are wall-clock, so without
+    this stub every cancel test would burn 15 s.
+    """
+
+    def __init__(self, start=1_000_000.0):
+        self._now = start
+
+    def time(self):
+        return self._now
+
+    def monotonic(self):
+        return self._now
+
+    def sleep(self, seconds):
+        self._now += max(float(seconds), 0.05)
+
+
+def _raise_key_error(_sid):
+    raise KeyError(_sid)
+
+
+@pytest.fixture
+def cancel_env(monkeypatch):
+    """A live stream owned by SESSION_ID with the SDK delegation API faked."""
+    import threading
+
+    from app.api.config import AGENT_INSTANCES, CANCEL_FLAGS, ReplayableStream
+    from app.api.stream_manager import stream_manager
+
+    interrupt_calls = []
+    knobs = {"interrupt_count": 1, "interrupt_error": None}
+
+    def interrupt_for_session(session_key="", origin_ui_session_id="",
+                              parent_session_id="", reason=""):
+        interrupt_calls.append((origin_ui_session_id, reason))
+        if knobs["interrupt_error"] is not None:
+            raise knobs["interrupt_error"]
+        return knobs["interrupt_count"]
+
+    monkeypatch.setattr(async_delegation, "interrupt_for_session", interrupt_for_session)
+    monkeypatch.setattr(streaming, "time", FakeClock())
+    # cancel_stream's session cleanup would otherwise hit state.db.
+    monkeypatch.setattr(streaming, "get_session", _raise_key_error)
+
+    stream_manager._streams.clear()
+    stream_manager._session_streams.clear()
+    CANCEL_FLAGS.clear()
+    AGENT_INSTANCES.clear()
+    streaming.clear_session_stopped(SESSION_ID)
+
+    stream_id = "agent-stream"
+    stream_manager._streams[stream_id] = ReplayableStream()
+    stream_manager._session_streams[SESSION_ID] = stream_id
+    CANCEL_FLAGS[stream_id] = threading.Event()
+
+    yield SimpleNamespace(
+        stream_id=stream_id, interrupt_calls=interrupt_calls, knobs=knobs,
+        stream_manager=stream_manager,
+    )
+
+    stream_manager._streams.clear()
+    stream_manager._session_streams.clear()
+    CANCEL_FLAGS.clear()
+    AGENT_INSTANCES.clear()
+    streaming.clear_session_stopped(SESSION_ID)
+
+
+# ── 验收用例 6：用户 Stop 时中断本会话 child ───────────────────────────────
+
+def test_user_stop_interrupts_the_session_children(cancel_env):
+    """Stop 会中断本会话仍在跑的 child，参数是 origin_ui_session_id。"""
+    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+
+    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
+    assert streaming.session_is_stopped(SESSION_ID) is True
+
+
+# ── 验收用例 7：interrupt 模式不打断、不丢弃 ──────────────────────────────
+
+def test_default_cancel_keeps_child_deliveries(cancel_env):
+    """默认参数（busy_input_mode=interrupt、服务关闭走的就是它）不打断、不标记。"""
+    assert streaming.cancel_stream(cancel_env.stream_id) is True
+
+    assert cancel_env.interrupt_calls == []
+    assert streaming.session_is_stopped(SESSION_ID) is False
+
+
+# ── 验收用例 8：interrupt 抛异常不阻断取消 ────────────────────────────────
+
+def test_interrupt_failure_does_not_block_the_cancel(cancel_env):
+    """中断失败不影响取消本身，停止标记仍然写入（丢弃是硬要求）。"""
+    cancel_env.knobs["interrupt_error"] = RuntimeError("registry unavailable")
+
+    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+
+    assert streaming.session_is_stopped(SESSION_ID) is True
+
+
+# ── 验收用例 9：幂等（不存在的 stream） ───────────────────────────────────
+
+def test_cancel_of_unknown_stream_marks_nothing(cancel_env):
+    """对不存在的 stream 取消：不写标记、不打断 child、返回 False。"""
+    assert streaming.cancel_stream("no-such-stream", discard_completions=True) is False
+
+    assert cancel_env.interrupt_calls == []
+    assert streaming.session_is_stopped(SESSION_ID) is False
+
+
+# ── 验收用例 10：没有 live child 的 Stop ─────────────────────────────────
+
+def test_stop_without_live_children_still_marks(cancel_env):
+    """interrupt_for_session 返回 0（没有 live child）时，取消照样成功并标记。"""
+    cancel_env.knobs["interrupt_count"] = 0
+
+    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+
+    assert streaming.session_is_stopped(SESSION_ID) is True
+
+
+# ── 验收用例 13：agent 还没注册时也能打标记 ───────────────────────────────
+
+def test_stop_marks_the_session_before_the_agent_registers(cancel_env):
+    """agent 尚未注册时，标记仍然写入（依赖 stream_id -> session_id 反查）。"""
+    from app.api.config import AGENT_INSTANCES
+
+    assert cancel_env.stream_id not in AGENT_INSTANCES
+
+    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+
+    assert streaming.session_is_stopped(SESSION_ID) is True
+    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
+
+
+# ── Review Focus 5：默认参数必须是"不丢弃" ────────────────────────────────
+
+def test_cancel_stream_default_keeps_deliveries(cancel_env):
+    """签名钉死：discard_completions 是 keyword-only 且默认 False。"""
+    import inspect
+
+    param = inspect.signature(streaming.cancel_stream).parameters["discard_completions"]
+
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is False
+
+
+# ── 生产接线：/api/chat/cancel 必须走"用户 Stop"语义 ─────────────────────
+
+def test_chat_cancel_route_stops_the_session_children(cancel_env):
+    """/api/chat/cancel 真的中断 child 并标记会话。
+
+    上面那些用例直接调 cancel_stream()，所以它们抓不到"调用点忘了传
+    discard_completions=True"这种回归——那会让整个修复在生产里静默失效
+    （issue #121）。这条用例走真实的路由。
+    """
+    import json
+
+    from app.api import routes
+
+    class _Handler:
+        """Minimal stand-in for the BaseHTTPRequestHandler routes expect."""
+
+        def __init__(self):
+            self.status = None
+            self.headers = {"Content-Length": "0"}
+            self._body = bytearray()
+
+        def send_response(self, status):
+            self.status = status
+
+        def send_header(self, *args):
+            pass
+
+        def end_headers(self):
+            pass
+
+        def write(self, data):
+            self._body.extend(data)
+
+        @property
+        def wfile(self):
+            return self
+
+    class _Parsed:
+        """Minimal stand-in for the parsed request object handle_get expects."""
+
+        def __init__(self, path, query):
+            self.path = path
+            self.query = query
+
+    handler = _Handler()
+    routes.handle_get(
+        handler,
+        _Parsed("/api/chat/cancel", f"stream_id={cancel_env.stream_id}"),
+    )
+
+    assert handler.status == 200
+    payload = json.loads(bytes(handler._body).decode("utf-8"))
+    assert payload == {
+        "ok": True, "cancelled": True, "stream_id": cancel_env.stream_id,
+    }
+    assert streaming.session_is_stopped(SESSION_ID) is True
+    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]

@@ -3864,15 +3864,44 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     return j(handler, result)
 
 
-def cancel_stream(stream_id: str) -> bool:
+def _interrupt_session_delegations(session_id: str) -> None:
+    """Stop the session's in-flight delegations (best effort, issue #121).
+
+    Only the user-initiated cancel calls this: in busy_input_mode=interrupt
+    the child must keep running and its result must still reach the
+    session's next turn.
+    """
+    try:
+        from tools.async_delegation import interrupt_for_session
+    except ImportError:
+        logger.debug("[cancel] SDK delegation API unavailable; children keep running")
+        return
+    try:
+        interrupt_for_session(origin_ui_session_id=session_id, reason="session cancelled")
+    except Exception:
+        logger.debug(
+            "[cancel] interrupt_for_session failed for session=%s", session_id,
+            exc_info=True,
+        )
+
+
+def cancel_stream(stream_id: str, *, discard_completions: bool = False) -> bool:
     """Signal an in-flight stream to cancel. Returns True if the stream existed.
 
     Waits for the agent thread to fully exit before performing session cleanup,
     so ``s.messages`` is guaranteed to be in its final state with no race
     between cancel_stream and the agent thread's _restore_reasoning_metadata.
 
+    ``discard_completions`` marks the session as "stopped by the user" and
+    interrupts its in-flight delegations: a child that finishes afterwards
+    must not re-activate the cancelled session (issue #121).  It stays off
+    by default because the busy_input_mode=interrupt path and the shutdown
+    path cancel a turn too -- there the child has to keep running and its
+    result still has to reach the session.
+
     Step order:
       1. Set cancel flag
+      1b. User-initiated stop: mark the session + interrupt its children
       2. Wait for agent to appear in AGENT_INSTANCES (timeout 5 s)
       3. Call agent.interrupt()
       4. Wait for agent thread to exit (AGENT_INSTANCES removed by finally)
@@ -3894,6 +3923,22 @@ def cancel_stream(stream_id: str) -> bool:
         # cancel), so missing them in the saved partial is consistent
         # with what the user saw streaming.
         _cancel_partial_text = STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
+
+    # ── Step 1b: user-initiated stop ─────────────────────────────────────
+    # A completion that arrives from here on must not re-activate the
+    # cancelled session (issue #121).  The marker is written BEFORE the
+    # waits below (up to 15 s) so a child that finishes while the cancel
+    # is still running cannot slip into the delivery path.
+    if discard_completions:
+        _stopped_session_id = stream_manager.get_session_id_by_stream_id(stream_id)
+        if _stopped_session_id:
+            mark_session_stopped(_stopped_session_id)
+            _interrupt_session_delegations(_stopped_session_id)
+        else:
+            logger.warning(
+                "[cancel] no session id for stopped stream %s — child "
+                "completions may still re-activate the session", stream_id,
+            )
 
     # ── Step 2: wait for agent to be initialised ─────────────────────────
     # The agent thread registers itself in AGENT_INSTANCES partway through
