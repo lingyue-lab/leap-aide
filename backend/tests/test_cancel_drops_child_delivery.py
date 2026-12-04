@@ -327,7 +327,7 @@ def test_empty_session_id_is_a_no_op(harness):
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── cancel 路径：用户 Stop 才打断 child 并丢弃投递 ─────────────────────────
+# ── Cancel path: only a user Stop interrupts children and drops deliveries ─
 
 class FakeClock:
     """Fake clock whose sleep() jumps the deadline forward.
@@ -400,30 +400,30 @@ def cancel_env(monkeypatch):
     streaming.clear_session_stopped(SESSION_ID)
 
 
-# ── 验收用例 6：用户 Stop 时中断本会话 child ───────────────────────────────
+# ── Acceptance case 6: a user Stop interrupts this session's children ─────
 
 def test_user_stop_interrupts_the_session_children(cancel_env):
-    """Stop 会中断本会话仍在跑的 child，参数是 origin_ui_session_id。"""
+    """Stop interrupts this session's children (origin_ui_session_id)."""
     assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
 
     assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
     assert streaming.session_is_stopped(SESSION_ID) is True
 
 
-# ── 验收用例 7：interrupt 模式不打断、不丢弃 ──────────────────────────────
+# ── Acceptance case 7: interrupt mode neither interrupts nor discards ─────
 
 def test_default_cancel_keeps_child_deliveries(cancel_env):
-    """默认参数（busy_input_mode=interrupt、服务关闭走的就是它）不打断、不标记。"""
+    """The defaults (busy_input_mode=interrupt, used on shutdown) do not interrupt or mark."""
     assert streaming.cancel_stream(cancel_env.stream_id) is True
 
     assert cancel_env.interrupt_calls == []
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── 验收用例 8：interrupt 抛异常不阻断取消 ────────────────────────────────
+# ── Acceptance case 8: an interrupt that raises does not block the cancel ─
 
 def test_interrupt_failure_does_not_block_the_cancel(cancel_env):
-    """中断失败不影响取消本身，停止标记仍然写入（丢弃是硬要求）。"""
+    """A failed interrupt does not block the cancel; the stop marker is still written."""
     cancel_env.knobs["interrupt_error"] = RuntimeError("registry unavailable")
 
     assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
@@ -431,20 +431,20 @@ def test_interrupt_failure_does_not_block_the_cancel(cancel_env):
     assert streaming.session_is_stopped(SESSION_ID) is True
 
 
-# ── 验收用例 9：幂等（不存在的 stream） ───────────────────────────────────
+# ── Acceptance case 9: idempotence (an unknown stream) ────────────────────
 
 def test_cancel_of_unknown_stream_marks_nothing(cancel_env):
-    """对不存在的 stream 取消：不写标记、不打断 child、返回 False。"""
+    """Cancelling an unknown stream: no marker, no child interrupt, returns False."""
     assert streaming.cancel_stream("no-such-stream", discard_completions=True) is False
 
     assert cancel_env.interrupt_calls == []
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── 验收用例 10：没有 live child 的 Stop ─────────────────────────────────
+# ── Acceptance case 10: a Stop with no live children ──────────────────────
 
 def test_stop_without_live_children_still_marks(cancel_env):
-    """interrupt_for_session 返回 0（没有 live child）时，取消照样成功并标记。"""
+    """interrupt_for_session returns 0 (no live child): the cancel still succeeds and marks."""
     cancel_env.knobs["interrupt_count"] = 0
 
     assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
@@ -452,10 +452,10 @@ def test_stop_without_live_children_still_marks(cancel_env):
     assert streaming.session_is_stopped(SESSION_ID) is True
 
 
-# ── 验收用例 13：agent 还没注册时也能打标记 ───────────────────────────────
+# ── Acceptance case 13: the marker is written before the agent registers ──
 
 def test_stop_marks_the_session_before_the_agent_registers(cancel_env):
-    """agent 尚未注册时，标记仍然写入（依赖 stream_id -> session_id 反查）。"""
+    """The marker is written even before the agent registers (stream_id -> session_id)."""
     from app.api.config import AGENT_INSTANCES
 
     assert cancel_env.stream_id not in AGENT_INSTANCES
@@ -466,10 +466,10 @@ def test_stop_marks_the_session_before_the_agent_registers(cancel_env):
     assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
 
 
-# ── Review Focus 5：默认参数必须是"不丢弃" ────────────────────────────────
+# ── Review Focus 5: the default must not discard ──────────────────────────
 
 def test_cancel_stream_default_keeps_deliveries(cancel_env):
-    """签名钉死：discard_completions 是 keyword-only 且默认 False。"""
+    """The signature pins it: discard_completions is keyword-only, default False."""
     import inspect
 
     param = inspect.signature(streaming.cancel_stream).parameters["discard_completions"]
@@ -478,17 +478,15 @@ def test_cancel_stream_default_keeps_deliveries(cancel_env):
     assert param.default is False
 
 
-# ── 生产接线：/api/chat/cancel 必须走"用户 Stop"语义 ─────────────────────
+# ── Production wiring: /api/chat/cancel must keep the user Stop semantics ─
 
 def test_chat_cancel_route_stops_the_session_children(cancel_env):
-    """/api/chat/cancel 真的中断 child 并标记会话。
+    """/api/chat/cancel really interrupts the children and marks the session.
 
-    上面那些用例直接调 cancel_stream()，所以它们抓不到"调用点忘了传
-    discard_completions=True"这种回归——那会让整个修复在生产里静默失效
-    （issue #121）。这条用例走真实的路由。
+    The cases above call cancel_stream() directly, so they cannot catch the
+    "forgot discard_completions=True" regression -- that would silently break
+    the fix in production (issue #121).  This case drives the real route.
     """
-    import json
-
     from app.api import routes
 
     class _Handler:
