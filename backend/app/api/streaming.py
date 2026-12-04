@@ -1637,6 +1637,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     the user picked for it, so its messages talk about "the current model"
     instead of "the default model" (issue #44 follow-up).
     """
+    # A new turn revives the session: drop the stop marker so a child
+    # completion may be delivered again (issue #121).  Every turn goes
+    # through this entry point -- the /btw and background-task paths pass
+    # a DIFFERENT session id, so they never clear the parent session's
+    # marker by accident.
+    clear_session_stopped(session_id)
     q = stream_manager.get_stream_by_id(stream_id)
     if q is None:
         return

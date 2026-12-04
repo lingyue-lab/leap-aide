@@ -8,6 +8,8 @@ No server fixture: the registry, the queue, the delegation claim helpers,
 the stream manager and threading are all faked so a single drain tick can
 be driven synchronously and its call order asserted.
 """
+import io
+import json
 import queue
 import time
 from types import SimpleNamespace
@@ -533,3 +535,135 @@ def test_chat_cancel_route_stops_the_session_children(cancel_env):
     }
     assert streaming.session_is_stopped(SESSION_ID) is True
     assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
+
+
+# -- A new turn revives the session; deleting it cleans the marker up ------
+
+@pytest.fixture
+def turn_env(monkeypatch):
+    """Fake environment for the REAL _run_agent_streaming turn entry point.
+
+    The drain `harness` fixture replaces `streaming.threading` with a
+    Thread-only namespace, but _run_agent_streaming also needs
+    threading.Event -- so this fixture keeps its own stub (with the real
+    Event class) instead of reusing the drain fixture.
+    """
+    import threading as real_threading
+
+    calls = []
+    session = FakeSession()
+    registry = FakeRegistry(calls)
+    sm = FakeStreamManager(calls)
+    th = FakeThreading(calls)
+
+    def claim_event_delivery(event, consumer):
+        calls.append("claim")
+        return "claim-1"
+
+    def complete_event_delivery(event, claim):
+        calls.append("complete")
+
+    def release_event_delivery(event, claim):
+        calls.append("release")
+
+    def drop_completion_delivery(delegation_id, claim_id):
+        calls.append("drop")
+
+    monkeypatch.setattr(process_registry_module, "process_registry", registry)
+    monkeypatch.setattr(async_delegation, "claim_event_delivery", claim_event_delivery)
+    monkeypatch.setattr(async_delegation, "complete_event_delivery", complete_event_delivery)
+    monkeypatch.setattr(async_delegation, "release_event_delivery", release_event_delivery)
+    monkeypatch.setattr(async_delegation, "drop_completion_delivery", drop_completion_delivery)
+    monkeypatch.setattr(streaming, "stream_manager", sm)
+    monkeypatch.setattr(
+        streaming, "threading",
+        SimpleNamespace(Thread=th.Thread, Event=real_threading.Event),
+    )
+    streaming.clear_session_stopped(SESSION_ID)
+    yield SimpleNamespace(
+        calls=calls, session=session, registry=registry, sm=sm, th=th,
+    )
+    streaming.clear_session_stopped(SESSION_ID)
+
+
+def test_new_turn_clears_the_stop_marker(turn_env):
+    """A new turn revives the session: the stop marker is cleared.
+
+    The turn entry point returns immediately when the stream does not
+    exist, but the marker must already have been cleared there.
+    """
+    streaming.mark_session_stopped(SESSION_ID)
+    assert streaming.session_is_stopped(SESSION_ID) is True
+
+    streaming._run_agent_streaming(
+        SESSION_ID, "hello", "@test:model", "/tmp/ws", "no-such-stream",
+    )
+
+    assert streaming.session_is_stopped(SESSION_ID) is False
+
+    # A later child result is delivered normally again.
+    turn_env.registry.completion_queue.put(_event())
+    turn_env.calls.clear()
+    _drain_process_notifications_for_session(turn_env.session, SESSION_ID)
+
+    assert "drop" not in turn_env.calls
+    assert "begin_stream" in turn_env.calls
+
+
+class _FakeHandler:
+    """Minimal stand-in for the BaseHTTPRequestHandler routes expect."""
+
+    def __init__(self, body=None):
+        self.status = None
+        raw = json.dumps(body).encode("utf-8") if body is not None else b"{}"
+        self.headers = {"Content-Length": str(len(raw))}
+        self.rfile = io.BytesIO(raw)
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, *args):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def payload(self):
+        return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+class _Parsed:
+    """Minimal stand-in for the parsed request object handle_post expects."""
+
+    def __init__(self, path):
+        self.path = path
+        self.query = ""
+
+
+def test_session_delete_clears_the_stop_marker(monkeypatch, tmp_path):
+    """Deleting a session drops its stop marker (no orphan entry)."""
+    from app.api import routes
+    import app.api.models as models
+
+    sid = "sessdeleted"
+    streaming.mark_session_stopped(sid)
+    assert streaming.session_is_stopped(sid) is True
+
+    monkeypatch.setattr(routes, "SESSIONS", {})
+    monkeypatch.setattr(routes, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(routes, "SESSION_INDEX_FILE", tmp_path / "_index.json")
+    monkeypatch.setattr(models, "_get_session_db", lambda: None)
+    monkeypatch.setattr(models, "delete_cli_session", lambda _sid: None)
+
+    try:
+        handler = _FakeHandler({"session_id": sid})
+        routes.handle_post(handler, _Parsed("/api/session/delete"))
+
+        assert handler.status == 200
+        assert handler.payload() == {"ok": True}
+        assert streaming.session_is_stopped(sid) is False
+    finally:
+        # The registry is process-global: never leak the marker into the
+        # next test, not even when the assertions above fail.
+        streaming.clear_session_stopped(sid)
