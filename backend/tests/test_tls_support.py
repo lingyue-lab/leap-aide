@@ -15,6 +15,8 @@ import unittest
 from contextlib import suppress
 from pathlib import Path
 
+from tests._spawned_server import isolated_server_env, spawn_server, stop_server
+
 ROOT = Path(__file__).parent.parent
 
 
@@ -77,19 +79,30 @@ def _start_server(port: int, cert: str = None, key: str = None) -> tuple[subproc
     stdout/stderr log file. Tests can read this file to debug startup failures
     without contending with the OS pipe buffer.
     """
-    env = {k: v for k, v in os.environ.items()}
+    # The spawned server runs WITHOUT a password. isolated_server_env()
+    # drops an ambient HERMES_WEBUI_PASSWORD (and the inherited TLS
+    # cert/key) from the parent environment, and points the child at a
+    # fresh state dir, so no password_hash is inherited from the parent's
+    # settings.json either. Only the TLS variables this test explicitly
+    # asks for are put back, via tls_env.
+    #
+    # Why it matters: with a password set, the child boots with auth
+    # enabled, and every non-public path (the HTML routes and /api/*)
+    # answers 401 instead of the status these tests expect — /health
+    # happens to be public and would still answer, but the child would
+    # then be running in an auth-enabled mode this file never intends to
+    # exercise. An ambient credential must never leak into the child.
+    tls_env = {}
+    if cert:
+        tls_env["HERMES_WEBUI_TLS_CERT"] = cert
+    if key:
+        tls_env["HERMES_WEBUI_TLS_KEY"] = key
+    env = isolated_server_env(extra_env=tls_env)
     env["HERMES_WEBUI_HOST"] = "127.0.0.1"
     env["HERMES_WEBUI_PORT"] = str(port)
-    env.pop("HERMES_WEBUI_TLS_CERT", None)
-    env.pop("HERMES_WEBUI_TLS_KEY", None)
-    if cert:
-        env["HERMES_WEBUI_TLS_CERT"] = cert
-    if key:
-        env["HERMES_WEBUI_TLS_KEY"] = key
-    env["HERMES_WEBUI_STATE_DIR"] = str(Path(tempfile.mkdtemp()))
     log_path = Path(tempfile.mkdtemp()) / "server.log"
     log_file = open(log_path, "w+")
-    proc = subprocess.Popen(
+    proc = spawn_server(
         [os.sys.executable, "-m", "app.server"],
         env=env, stdout=log_file, stderr=subprocess.STDOUT,
         text=True, cwd=str(ROOT),
@@ -165,12 +178,9 @@ class TestTLSEndToEnd(unittest.TestCase):
             shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def tearDown(self):
-        if hasattr(self, "_proc") and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        # Kill the whole process group: a survivor would keep state.db and
+        # its WAL sidecars open past the test run (issue #117).
+        stop_server(getattr(self, "_proc", None))
         if hasattr(self, "_proc"):
             log_file = getattr(self._proc, "_log_file", None)
             if log_file is not None:

@@ -30,7 +30,14 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._spawned_server import isolated_server_env, spawn_server, stop_server
+
 ROOT = Path(__file__).parent.parent  # backend/
+
+# Seconds of the stall window kept in reserve by the stall-log poll below.
+# The poll must finish before the stall expires, otherwise it eats the very
+# window the /health 503 assertion needs. See the comment at the poll.
+_STALL_POLL_MARGIN = 0.5
 
 
 def _find_free_port() -> int:
@@ -41,22 +48,23 @@ def _find_free_port() -> int:
 
 
 def _start_server(port: int, extra_env: dict | None = None):
-    """Start server.py as a subprocess; returns (proc, log_path)."""
-    env = {k: v for k, v in os.environ.items()}
+    """Start server.py as a subprocess; returns (proc, log_path).
+
+    The spawned server gets its own Hermes home and state dir (issue #117):
+    sharing the pytest-wide ``TEST_STATE_DIR`` means both processes open the
+    same ``state.db``, and the spawned server's shutdown unlinks the shared
+    ``-wal``/``-shm`` sidecars out from under the surviving test server.
+
+    ``extra_env`` is handed to the helper so a caller can still widen a
+    window (e.g. the boot-stall hook) without giving up the isolation.
+    """
+    env = isolated_server_env(extra_env=extra_env)
     env["HERMES_WEBUI_HOST"] = "127.0.0.1"
     env["HERMES_WEBUI_PORT"] = str(port)
     env["LOG_LEVEL"] = "INFO"  # capture Listening:/stage lines
-    # Fresh state dir + no password: auth disabled, no cross-test leakage.
-    env["HERMES_WEBUI_STATE_DIR"] = str(Path(tempfile.mkdtemp()))
-    env.pop("HERMES_WEBUI_PASSWORD", None)
-    env.pop("HERMES_WEBUI_TLS_CERT", None)
-    env.pop("HERMES_WEBUI_TLS_KEY", None)
-    env.pop("LEAP_AIDE_TEST_BOOT_STALL", None)
-    for k, v in (extra_env or {}).items():
-        env[k] = v
     log_path = Path(tempfile.mkdtemp()) / "server.log"
     log_file = open(log_path, "w+")
-    proc = subprocess.Popen(
+    proc = spawn_server(
         [os.sys.executable, "-m", "app.server"],
         env=env, stdout=log_file, stderr=subprocess.STDOUT,
         text=True, cwd=str(ROOT),
@@ -112,12 +120,11 @@ class _ServerTestCase(unittest.TestCase):
     _log_path = None
 
     def tearDown(self):
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        # stop_server escalates to SIGKILL on the child's process group: the
+        # server's own shutdown cascade can outlive a plain terminate(), and a
+        # survivor keeps state.db (and its WAL sidecars) open past the test
+        # run (issue #117).
+        stop_server(self._proc)
         log_file = getattr(self._proc, "_log_file", None) if self._proc else None
         if log_file is not None:
             try:
@@ -188,6 +195,31 @@ class TestRequestsAnsweredDuringInit(_ServerTestCase):
         # pre-bind stages 1-6, so it is not asserted here.)
         _elapsed, status, _headers, _body = first
         self.assertEqual(status, 200)
+
+        # The stall hook must actually reach the child: without it the
+        # 503 window below would only be a race against real init time.
+        #
+        # The poll is bounded by the stall window itself. The hook logs
+        # "TEST BOOT STALL" and then sleeps for `stall` seconds, still
+        # before the server reaches readiness, so a poll that outlasts
+        # the stall consumes the very window the /health 503 assertion
+        # below needs and can mask the failure it is meant to guard
+        # against. The hook runs immediately after the serve thread
+        # starts, i.e. no later than the moment /login was answered, so
+        # `stall` seconds from now is the latest instant at which the
+        # stall can still be in effect; _STALL_POLL_MARGIN keeps the poll
+        # strictly inside that window.
+        stall_log = ""
+        stall_deadline = time.time() + stall - _STALL_POLL_MARGIN
+        while time.time() < stall_deadline:
+            stall_log = Path(self._log_path).read_text(errors="replace")
+            if "TEST BOOT STALL" in stall_log:
+                break
+            time.sleep(0.1)
+        self.assertIn(
+            "TEST BOOT STALL", stall_log,
+            f"the boot-stall hook never reached the server; see log: {self._log_path}",
+        )
 
         # Still in the init window: /health gates readiness...
         status, _headers, body = _get(port, "/health", timeout=2.0)
