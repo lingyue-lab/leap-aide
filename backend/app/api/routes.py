@@ -1701,6 +1701,7 @@ def handle_post(handler, parsed) -> bool:
             try:
                 aborted = abort_subagent_session(child_id)
             except Exception:
+                logger.debug("[abort] unexpected failure for child=%s", child_id, exc_info=True)
                 aborted = False
             return j(handler, {
                 "ok": True,
