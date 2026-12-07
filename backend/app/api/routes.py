@@ -500,7 +500,7 @@ from app.api.workspace import (
 from app.api.upload import handle_upload, handle_transcribe
 from app.api.streaming import (
     _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS,
-    clear_session_stopped,
+    clear_session_stopped, abort_subagent_session,
 )
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
 from app.api.session_keys import sdk_session_key
@@ -1690,6 +1690,23 @@ def handle_post(handler, parsed) -> bool:
         return _handle_skill_import(handler)
 
     body = read_body(handler)
+
+    # /api/sessions/<child_id>/abort — interrupt a single delegate child.
+    # The path shape matches /api/sessions/<id>/children (same segment
+    # count), so the last literal is what distinguishes the two routes.
+    if parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/abort"):
+        parts = parsed.path.split("/")
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "abort":
+            child_id = parts[3]
+            try:
+                aborted = abort_subagent_session(child_id)
+            except Exception:
+                aborted = False
+            return j(handler, {
+                "ok": True,
+                "aborted": bool(aborted),
+                "child_session_id": child_id,
+            })
 
     # ── Config file raw YAML (POST) ──
     if parsed.path == "/api/config/raw":

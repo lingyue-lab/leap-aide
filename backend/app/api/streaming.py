@@ -2255,6 +2255,10 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                             except (KeyError, Exception):
                                 pass  # keep placeholder if DB load fails
                         stream_manager.end_stream(child_session)
+                        # The child is done: drop the pairing so a later
+                        # child that reuses the session id cannot inherit
+                        # a stale subagent id.
+                        forget_child_subagent(child_session_id)
 
                     def _poll():
                         try:
@@ -2314,6 +2318,17 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     # Log subagent events for debugging
                     child_sid = cb_kwargs.get('child_session_id', 'unknown')
                     print(f'[webui] subagent event: type={event_type} child={child_sid} session={session_id}', flush=True)
+
+                    # Remember which SDK subagent controls this child so a
+                    # single child can be interrupted later (issue #121
+                    # follow-up).  The relay carries both ids on every
+                    # child event; `subagent.start` is the earliest one the
+                    # SDK actually forwards to us -- `subagent.spawn_requested`
+                    # is dropped by the SDK's own event normalisation, so it
+                    # never reaches this callback.
+                    _sub_id = cb_kwargs.get('subagent_id')
+                    if _sub_id and child_sid != 'unknown':
+                        record_child_subagent(child_sid, str(_sub_id))
 
                     # ── Create child stream on subagent.start ──
                     if event_type == 'subagent.start':

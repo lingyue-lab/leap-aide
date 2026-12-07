@@ -9,6 +9,9 @@ call is monkeypatched, so every case runs synchronously.
 """
 import ast
 import inspect
+import io
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,3 +107,149 @@ def test_abort_returns_false_when_the_sdk_is_unavailable(monkeypatch):
     streaming.record_child_subagent(CHILD_ID, SUBAGENT_ID)
 
     assert streaming.abort_subagent_session(CHILD_ID) is False
+
+
+# ── endpoint contract ──────────────────────────────────────────────────────
+
+class _FakeHandler:
+    """Minimal stand-in for the BaseHTTPRequestHandler routes expect."""
+
+    def __init__(self, body=None):
+        self.status = None
+        raw = b"" if body is None else b"{}"
+        self.headers = {"Content-Length": str(len(raw))}
+        self.rfile = io.BytesIO(raw)
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, *args):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def payload(self):
+        return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+class _Parsed:
+    """Minimal stand-in for the parsed request object handle_post expects."""
+
+    def __init__(self, path):
+        self.path = path
+        self.query = ""
+
+
+@pytest.fixture
+def abort_env(monkeypatch):
+    """A recorded child -> subagent pairing plus a fake SDK interrupt."""
+    from app.api import routes
+
+    calls = []
+
+    def fake_interrupt(subagent_id):
+        calls.append(subagent_id)
+        return True
+
+    monkeypatch.setattr(streaming, "_import_interrupt_subagent", lambda: fake_interrupt)
+    monkeypatch.setattr(routes, "_check_csrf", lambda handler: True)
+
+    streaming.record_child_subagent(CHILD_ID, SUBAGENT_ID)
+    yield SimpleNamespace(calls=calls)
+    streaming.forget_child_subagent(CHILD_ID)
+
+
+def test_endpoint_aborts_the_mapped_child(abort_env):
+    """The endpoint hands the mapped subagent_id to the SDK interrupt primitive."""
+    from app.api import routes
+
+    handler = _FakeHandler()
+    routes.handle_post(handler, _Parsed(f"/api/sessions/{CHILD_ID}/abort"))
+
+    assert handler.status == 200
+    assert handler.payload() == {
+        "ok": True,
+        "aborted": True,
+        "child_session_id": CHILD_ID,
+    }
+    assert abort_env.calls == [SUBAGENT_ID]
+
+
+def test_endpoint_reports_failure_without_a_404(abort_env):
+    """A missing mapping still returns 200 + aborted:false, not an error."""
+    from app.api import routes
+
+    handler = _FakeHandler()
+    routes.handle_post(handler, _Parsed("/api/sessions/never-seen/abort"))
+
+    assert handler.status == 200
+    assert handler.payload() == {
+        "ok": True,
+        "aborted": False,
+        "child_session_id": "never-seen",
+    }
+    assert abort_env.calls == []
+
+
+def test_endpoint_reports_a_failing_interrupt_without_a_404(abort_env, monkeypatch):
+    """An SDK False result is also 200 + aborted:false."""
+    from app.api import routes
+
+    monkeypatch.setattr(streaming, "_import_interrupt_subagent", lambda: (lambda sid: False))
+
+    handler = _FakeHandler()
+    routes.handle_post(handler, _Parsed(f"/api/sessions/{CHILD_ID}/abort"))
+
+    assert handler.status == 200
+    assert handler.payload()["aborted"] is False
+
+
+def test_endpoint_does_not_shadow_the_children_endpoint(abort_env):
+    """The new branch must not shadow /api/sessions/<id>/children."""
+    from app.api import routes
+
+    handler = _FakeHandler()
+    handled = routes.handle_post(handler, _Parsed(f"/api/sessions/{CHILD_ID}/children"))
+
+    # /children is a GET route: handle_post must not claim it.
+    assert handled is not True or handler.status != 200
+
+
+# ── aborting one child must not touch the parent or its siblings ───────────
+
+def test_abort_touches_neither_the_parent_session_nor_other_children(abort_env, monkeypatch):
+    """Aborting one child writes no stop marker and touches no sibling mapping."""
+    from app.api import routes
+
+    parent_session = "parent-sess-1"
+    streaming.record_child_subagent(OTHER_CHILD_ID, OTHER_SUBAGENT_ID)
+    streaming.mark_session_stopped(parent_session)
+    try:
+        handler = _FakeHandler()
+        routes.handle_post(handler, _Parsed(f"/api/sessions/{CHILD_ID}/abort"))
+
+        assert handler.payload()["aborted"] is True
+        # The parent's stop marker (PR #129 semantics) is untouched.
+        assert streaming.session_is_stopped(parent_session) is True
+        # The sibling child's pairing is untouched.
+        assert streaming.lookup_child_subagent(OTHER_CHILD_ID) == OTHER_SUBAGENT_ID
+    finally:
+        streaming.clear_session_stopped(parent_session)
+        streaming.forget_child_subagent(OTHER_CHILD_ID)
+
+
+def test_abort_does_not_drop_the_child_result(abort_env, monkeypatch):
+    """Aborting writes no drop marker: the child partial result is still delivered."""
+    from app.api import routes
+
+    parent_session = "parent-sess-1"
+    handler = _FakeHandler()
+    routes.handle_post(handler, _Parsed(f"/api/sessions/{CHILD_ID}/abort"))
+
+    assert handler.payload()["aborted"] is True
+    # No session was marked stopped -> the child's completion is still
+    # delivered to the parent (the "result delivered as usual" decision).
+    assert streaming.session_is_stopped(parent_session) is False
+    assert streaming.session_is_stopped(CHILD_ID) is False
