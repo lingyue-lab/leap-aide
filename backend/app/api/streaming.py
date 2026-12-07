@@ -85,6 +85,100 @@ _STOPPED_SESSIONS: dict[str, float] = {}
 _STOPPED_SESSIONS_LOCK = threading.Lock()
 
 
+# Maps a delegate child's session id to the SDK subagent id that controls
+# it.  The SDK relays both ids together on every child event, so the WebUI
+# can keep them paired and interrupt one child without going through the
+# parent's agent (issue #121 follow-up).
+_CHILD_SUBAGENT_IDS: dict[str, str] = {}
+_CHILD_SUBAGENT_IDS_LOCK = threading.Lock()
+
+
+def record_child_subagent(child_session_id: str, subagent_id: str) -> None:
+    """Pair a delegate child's session id with the SDK subagent id.
+
+    The same child_session_id may be reused by a later child; the newer
+    pairing replaces the older one on purpose, so a stale subagent id is
+    never handed to the SDK.
+    """
+    # 'unknown' is the relay's placeholder when the SDK did not supply a
+    # child session id; it must never be paired with a subagent id.
+    if not child_session_id or child_session_id == "unknown" or not subagent_id:
+        return
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        _CHILD_SUBAGENT_IDS[str(child_session_id)] = str(subagent_id)
+
+
+def lookup_child_subagent(child_session_id: str) -> str | None:
+    """The SDK subagent id for *child_session_id*, or None when unknown."""
+    if not child_session_id:
+        return None
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        return _CHILD_SUBAGENT_IDS.get(str(child_session_id))
+
+
+def forget_child_subagent(child_session_id: str) -> None:
+    """Drop the pairing for a child whose stream has been closed."""
+    if not child_session_id:
+        return
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        _CHILD_SUBAGENT_IDS.pop(str(child_session_id), None)
+
+
+def _import_interrupt_subagent():
+    """Import the SDK's single-child interrupt primitive.
+
+    Imported lazily on purpose: the SDK module pulls in optional
+    dependencies (requests, httpx) that are not present in every
+    deployment, and a module-level import would take the whole WebUI
+    down when they are missing.
+    """
+    from tools.delegate_tool import interrupt_subagent
+    return interrupt_subagent
+
+
+def abort_subagent_session(child_session_id: str) -> bool:
+    """Interrupt one delegate child; False when it is no longer running.
+
+    Best effort by design: the child may have finished a moment ago, its
+    pairing may already have been cleaned up, or the SDK may be
+    unavailable.  None of those is an error — the caller only needs to
+    know whether an interrupt was actually requested.
+    """
+    if not child_session_id:
+        return False
+    subagent_id = lookup_child_subagent(child_session_id)
+    if not subagent_id:
+        logger.debug("[abort] no subagent id known for child=%s", child_session_id)
+        return False
+    try:
+        interrupt_subagent = _import_interrupt_subagent()
+    except Exception:
+        logger.debug(
+            "[abort] SDK interrupt primitive unavailable for child=%s",
+            child_session_id, exc_info=True,
+        )
+        return False
+    try:
+        aborted = bool(interrupt_subagent(subagent_id))
+    except Exception:
+        logger.debug(
+            "[abort] interrupt failed for child=%s subagent=%s",
+            child_session_id, subagent_id, exc_info=True,
+        )
+        return False
+    if aborted:
+        logger.info(
+            "[abort] interrupted subagent=%s for child=%s",
+            subagent_id, child_session_id,
+        )
+    else:
+        logger.debug(
+            "[abort] subagent=%s was no longer running (child=%s)",
+            subagent_id, child_session_id,
+        )
+    return aborted
+
+
 def mark_session_stopped(session_id: str) -> float:
     """Record that the user stopped *session_id*; return the stop time.
 
