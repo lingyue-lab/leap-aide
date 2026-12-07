@@ -8,7 +8,7 @@ import { useSessionStreaming } from '@/hooks/useSessionStreaming';
 import { markSessionSeen } from '@/utils/sessionSeen';
 import { unreadCount as sharedUnreadCount, isSessionUnread } from '@/utils/unread';
 import { isChatPanelActive } from '@/utils/panelTabs';
-import { sessionService } from '@/services/api';
+import { api, sessionService } from '@/services/api';
 import { TrashMultiIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import M3Dialog from '@/components/common/M3Dialog';
@@ -620,8 +620,11 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
 
 /**
  * DelegateChildItem — A single delegate (subagent) child session in the sidebar.
- * Uses useSessionStreaming hook to subscribe to streaming state changes
- * for real-time breathing animation.
+ *
+ * The abort button is driven by the polled `streaming` flag rather than by
+ * useSessionStreaming: the hook only knows about streams this tab has seen
+ * since it loaded, so a page reload would hide the button for a child that
+ * is still running.
  */
 function DelegateChildItem({ child, isActive, onClick }: {
   child: DelegateChildSession;
@@ -630,6 +633,26 @@ function DelegateChildItem({ child, isActive, onClick }: {
 }) {
   const { t } = useTranslation('common');
   const childStreaming = useSessionStreaming(child.id);
+  const [aborting, setAborting] = useState(false);
+
+  const handleAbort = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    // The row's own onClick opens the child session; the abort button must
+    // not trigger it.
+    e.stopPropagation();
+    if (aborting) return;
+    setAborting(true);
+    try {
+      await api<{ ok: boolean; aborted: boolean; child_session_id: string }>(
+        `/api/sessions/${encodeURIComponent(child.id)}/abort`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    } catch {
+      // Aborting is best effort: the child may have just finished.  Stay
+      // silent — no error toast.
+    } finally {
+      setAborting(false);
+    }
+  };
 
   return (
     <div
@@ -645,6 +668,18 @@ function DelegateChildItem({ child, isActive, onClick }: {
           <span className="sidebar-item-title">
             {t('sessions.subagent')}
           </span>
+          {child.streaming && (
+            <button
+              type="button"
+              className="sidebar-item-child-abort"
+              aria-label={t('sessions.abort_subagent')}
+              title={t('sessions.abort_subagent_tooltip')}
+              onClick={handleAbort}
+              disabled={aborting}
+            >
+              <Icon name="cancel" size={16} />
+            </button>
+          )}
         </div>
       </div>
     </div>

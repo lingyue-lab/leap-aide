@@ -90,6 +90,8 @@
     "subagent_count": "{{count}} 个子代理",
     "subagent_session": "子代理会话",
     "subagent_title": "子agent · {{time}}",
+    "abort_subagent": "中止子代理",
+    "abort_subagent_tooltip": "中止这个子代理",
     "clear_delegates_failed": "清除子代理失败：{{error}}",
     "cleanup_title": "清理会话",
     "cleanup_desc": "删除已结束的、超过选定时间的会话。已固定的会话不会被删除。",

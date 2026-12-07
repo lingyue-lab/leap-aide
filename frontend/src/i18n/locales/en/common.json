@@ -90,6 +90,8 @@
     "subagent_count": "{{count}} subagent(s)",
     "subagent_session": "Subagent session",
     "subagent_title": "Subagent · {{time}}",
+    "abort_subagent": "Abort subagent",
+    "abort_subagent_tooltip": "Stop this subagent",
     "clear_delegates_failed": "Clear subagents failed: {{error}}",
     "cleanup_title": "Clean Up Sessions",
     "cleanup_desc": "Delete ended sessions older than the selected period. Pinned sessions are never deleted.",
