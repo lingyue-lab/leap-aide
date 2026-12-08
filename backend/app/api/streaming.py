@@ -35,6 +35,7 @@ from app.api.subagent_status import (
     delegate_result_is_error,
     effective_subagent_status,
     fix_completion_status,
+    note_user_cancelled,
 )
 
 # Global lock for os.environ writes. Per-session locks (_agent_lock) prevent
@@ -1075,6 +1076,11 @@ def _drain_process_notifications_for_session(session, session_id):
         # the mislabeled status tokens (anchored to the SDK's exact label
         # shapes) before the message is injected into the parent turn (#94).
         synthetic_message = fix_completion_status(synthetic_message, event)
+        # The SDK's message invites a re-dispatch and renders an interrupted
+        # child as "interrupted before completing", so the parent re-spawns the
+        # child the user just stopped. Say plainly that the stop was the user's
+        # decision (issue #121 follow-up).
+        synthetic_message = note_user_cancelled(synthetic_message, event)
         logger.debug(
             "[drain] event type=%s child=%s session=%s",
             event.get("type", "?"),

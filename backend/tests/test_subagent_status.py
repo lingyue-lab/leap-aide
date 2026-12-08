@@ -9,10 +9,12 @@ status labeling:
 import json
 
 from app.api.subagent_status import (
+    _USER_CANCELLED_NOTE,
     delegate_result_is_error,
     effective_subagent_status,
     fix_completion_status,
     is_failure_summary,
+    note_user_cancelled,
 )
 
 RETRY_SUMMARY = (
@@ -249,3 +251,88 @@ class TestFixCompletionStatus:
         assert fix_completion_status(None, BATCH_EVENT) is None
         assert fix_completion_status(BATCH_MSG, None) == BATCH_MSG
         assert fix_completion_status("", SINGLE_EVENT) == ""
+
+
+class TestNoteUserCancelled:
+    """The parent must not re-dispatch a child the user stopped (issue #121).
+
+    The SDK's completion message invites a re-dispatch and renders an
+    interrupted child as "interrupted before completing", which a model reads
+    as an incomplete task worth retrying. Only ``interrupted`` — produced
+    solely by an explicit interrupt request — gets the note; timeout, stall,
+    crash and exhausted retries keep their own statuses and still invite a
+    retry.
+    """
+
+    INTERRUPTED_SINGLE = SINGLE_MSG.replace(
+        "Status: completed", "Status: interrupted"
+    )
+    SINGLE_INTERRUPTED_EVENT = {
+        "type": "async_delegation",
+        "status": "interrupted",
+        "summary": "Partial work before the user stopped it.",
+    }
+
+    BATCH_INTERRUPTED_EVENT = {
+        "type": "async_delegation",
+        "status": "completed",  # stays completed when only SOME were stopped
+        "results": [
+            {"task_index": 0, "status": "completed", "summary": "Spec ok"},
+            {"task_index": 1, "status": "interrupted", "summary": "partial"},
+        ],
+    }
+
+    BATCH_ALL_INTERRUPTED_EVENT = {
+        "type": "async_delegation",
+        "status": "interrupted",
+        "results": [
+            {"task_index": 0, "status": "interrupted", "summary": "partial"},
+            {"task_index": 1, "status": "interrupted", "summary": "partial"},
+        ],
+    }
+
+    def test_single_interrupted_child_gets_the_note(self):
+        out = note_user_cancelled(self.INTERRUPTED_SINGLE, self.SINGLE_INTERRUPTED_EVENT)
+        assert _USER_CANCELLED_NOTE in out
+        assert "do NOT retry" in out
+
+    def test_note_is_appended_not_substituted(self):
+        # The original message survives verbatim; only the tail is added.
+        out = note_user_cancelled(self.INTERRUPTED_SINGLE, self.SINGLE_INTERRUPTED_EVENT)
+        assert out.startswith(self.INTERRUPTED_SINGLE.rstrip())
+        assert out.endswith(_USER_CANCELLED_NOTE)
+
+    def test_batch_with_one_interrupted_child_gets_the_note(self):
+        # The batch label is still "completed" here — the results must be
+        # inspected individually, or a half-cancelled fan-out stays silent.
+        out = note_user_cancelled(BATCH_MSG, self.BATCH_INTERRUPTED_EVENT)
+        assert _USER_CANCELLED_NOTE in out
+
+    def test_batch_with_all_children_interrupted_gets_the_note(self):
+        out = note_user_cancelled(BATCH_MSG, self.BATCH_ALL_INTERRUPTED_EVENT)
+        assert _USER_CANCELLED_NOTE in out
+
+    def test_batch_with_no_interrupted_child_is_untouched(self):
+        # BATCH_EVENT's results are both "completed".
+        assert note_user_cancelled(BATCH_MSG, BATCH_EVENT) == BATCH_MSG
+
+    def test_genuine_failures_still_invite_a_retry(self):
+        # timeout / stalled / failed / error are NOT user cancellations.
+        for status in ("timeout", "stalled", "failed", "error"):
+            event = {"type": "async_delegation", "status": status,
+                     "summary": RETRY_SUMMARY}
+            assert note_user_cancelled(SINGLE_MSG, event) == SINGLE_MSG, status
+
+    def test_top_level_interrupted_is_detected(self):
+        event = {"status": "interrupted"}
+        assert _USER_CANCELLED_NOTE in note_user_cancelled(SINGLE_MSG, event)
+
+    def test_bad_inputs_are_safe(self):
+        assert note_user_cancelled(None, SINGLE_EVENT) is None
+        assert note_user_cancelled(BATCH_MSG, None) == BATCH_MSG
+        assert note_user_cancelled("", SINGLE_EVENT) == ""
+        assert note_user_cancelled("   ", SINGLE_EVENT) == "   "
+
+    def test_empty_results_list_does_not_trigger(self):
+        event = {"status": "completed", "results": []}
+        assert note_user_cancelled(BATCH_MSG, event) == BATCH_MSG
