@@ -39,7 +39,9 @@ export interface SessionStreamState {
   error: string | null;
   /** Estimated reasoning tokens generated so far (live). */
   reasoningTokens: number;
-  /** Number of messages before the current stream started (used to identify new messages for timestamp POST) */
+  /** Number of leading messages that form the replay baseline (history before
+   *  the current turn). A replay restarts the stream from its first event, so
+   *  `replay_start` truncates back to this count. */
   initialMessageCount: number;
 }
 
@@ -357,7 +359,9 @@ export async function reconnectStream(
     error: null,
     // Reconnect: all existing messages are already in the backend.
     reasoningTokens: 0,
-    initialMessageCount: existingMessages.length,
+    // The baseline must include the pending user bubble: replay events only
+    // rebuild the assistant side of the turn on top of it.
+    initialMessageCount: seedMessages.length,
   });
 
   // Use WebSocket replay
@@ -530,11 +534,13 @@ export function isSessionStreaming(sessionId: string): boolean {
 
 /** Replace the message list for a session in the internal buffer.
  *  Used after compression to keep _sessionStates in sync with Zustand
- *  so subsequent WebSocket events don't push stale pre-compression data back. */
+ *  so subsequent WebSocket events don't push stale pre-compression data back.
+ *  The replacement list becomes the replay baseline: compression rewrites the
+ *  history mid-turn, so a later replay must rebuild on the new boundary. */
 export function replaceSessionMessages(sessionId: string, messages: Message[]): void {
   const s = _sessionStates.get(sessionId);
   if (s) {
-    _sessionStates.set(sessionId, { ...s, messages });
+    _sessionStates.set(sessionId, { ...s, messages, initialMessageCount: messages.length });
   }
 }
 
@@ -578,12 +584,16 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
   switch (event) {
     case 'replay_start':
-      // Reset messages to baseline before replay
-      // Keep the existing seed messages (from reconnectStream or startSessionStream)
-      // instead of fetching from useChatStore which may be stale during page refresh
+      // The backend replays the stream from the turn's first event. Drop any
+      // output already accumulated in the buffer — live events received before
+      // a WebSocket reconnect would otherwise be appended a second time by the
+      // replay. Truncating to the seed baseline keeps history before this turn
+      // (reconnectStream / startSessionStream) without re-appending the turn.
       _sessionStates.set(sessionId, {
         ...s,
+        messages: s.messages.slice(0, s.initialMessageCount),
         toolCalls: [],
+        reasoningTokens: 0,
       });
       _notifyImmediate(sessionId);
       break;
@@ -766,7 +776,10 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       // loadSession ensures the UI has the complete persisted history.
       const currentSid = useSessionStore.getState().currentSessionId;
       if (currentSid === sessionId) {
-        useSessionStore.getState().loadSession(sessionId).then(() => {
+        useSessionStore.getState().loadSession(sessionId).then((ok) => {
+          // A failed reload must not replace the live buffer with a stale or
+          // stub snapshot; keep what the replay produced.
+          if (!ok) return;
           if (useSessionStore.getState().currentSessionId !== sessionId) return;
           const session = useSessionStore.getState().currentSession;
           if (session?.messages) {
