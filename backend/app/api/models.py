@@ -1075,7 +1075,9 @@ class Session:
 # from the session view after a refresh (issue #130). Each read compares a
 # cheap state.db watermark with the one stamped when the object was loaded and
 # reloads only when the child has written something.
-_DELEGATED_DB_UNAVAILABLE = object()
+
+# Sentinel: the state.db watermark itself could not be read.
+_DB_VERSION_UNAVAILABLE = object()
 
 _DELEGATED_DB_VERSION_SQL = (
     "SELECT COALESCE(s.message_count, 0), s.ended_at, "
@@ -1186,7 +1188,7 @@ def get_session(sid, metadata_only=False):
     if cached is not None:
         db = _get_session_db()
         if db is None:
-            db_version = _DELEGATED_DB_UNAVAILABLE
+            db_version = _DB_VERSION_UNAVAILABLE
         else:
             try:
                 db_version = _read_delegated_db_version(db, sid)
@@ -1195,9 +1197,9 @@ def get_session(sid, metadata_only=False):
                     "delegated session version read failed for %s", sid,
                     exc_info=True,
                 )
-                db_version = _DELEGATED_DB_UNAVAILABLE
+                db_version = _DB_VERSION_UNAVAILABLE
 
-        if db_version is _DELEGATED_DB_UNAVAILABLE:
+        if db_version is _DB_VERSION_UNAVAILABLE:
             # state.db unreadable: fail open to the cached known-good object
             # rather than turning a transient read failure into a 404.
             with LOCK:
