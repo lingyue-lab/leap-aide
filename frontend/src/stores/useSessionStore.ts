@@ -30,7 +30,7 @@ interface SessionState {
   loadSessions: () => Promise<void>;
   createSession: (workspace?: string) => Promise<Session>;
   selectSession: (id: string | null, matchMessageId?: number | null) => void;
-  loadSession: (id: string) => Promise<void>;
+  loadSession: (id: string) => Promise<boolean>;
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   pinSession: (id: string, pinned: boolean) => Promise<void>;
@@ -304,37 +304,65 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   loadSession: async (id) => {
-    set({ loading: true, error: null });
-    try {
-      const response = await fetch(`/api/session?session_id=${encodeURIComponent(id)}`, {
-        credentials: 'include',
-      });
-      if (!response.ok) throw new Error('Failed to load session');
-      const { session } = await response.json();
-      // Only update currentSessionId if it still matches what we loaded.
-      // This prevents a race where the user switched away while the request
-      // was in-flight, and the late response would snap back to the old session.
-      set((state) => ({
-        // Guard currentSession the same way as currentSessionId: a late response
-        // for a session the user already navigated away from must not overwrite
-        // the currently-displayed session (this was the root cause of stale
-        // messages/date-separators leaking across sessions on rapid switching).
-        currentSession: state.currentSessionId === id ? session : state.currentSession,
-        currentSessionId: state.currentSessionId === id ? id : state.currentSessionId,
-        loading: false,
-      }));
-      // Sync the loaded title into the sidebar list so the sidebar and
-      // topbar never diverge (especially after async LLM title generation).
-      if (session?.title) {
+    // A full read is the only path that gives the message area its history.
+    // Two attempts absorb a transient network/parse failure. Returning false
+    // (instead of resolving silently after swallowing the error) lets the
+    // session-switch path retry and report the failure; previously it ran the
+    // refresh against the optimistic stub from selectSession (messages: []),
+    // which left the chat permanently blank with no spinner and no error.
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      set({ loading: true, error: null });
+      try {
+        const response = await fetch(`/api/session?session_id=${encodeURIComponent(id)}`, {
+          credentials: 'include',
+        });
+        if (!response.ok) throw new Error('Failed to load session');
+        const { session } = await response.json();
+        if (!session || typeof session !== 'object') {
+          throw new Error('Malformed session payload');
+        }
+        // A full read must carry the history it declares. A degraded read
+        // (e.g., a state.db failure) can return an empty list with a non-zero
+        // message_count; treating that as success left the chat blank because
+        // nothing else retried.
+        const declared = Number((session as { message_count?: unknown }).message_count);
+        const messages = (session as { messages?: unknown }).messages;
+        const loaded = Array.isArray(messages) ? messages.length : 0;
+        if (Number.isFinite(declared) && declared > 0 && loaded === 0) {
+          throw new Error('Session payload is missing its message history');
+        }
+        // Only update currentSessionId if it still matches what we loaded.
+        // This prevents a race where the user switched away while the request
+        // was in-flight, and the late response would snap back to the old session.
         set((state) => ({
-          sessions: state.sessions.map((s) =>
-            s.session_id === id ? { ...s, title: session.title } : s
-          ),
+          // Guard currentSession the same way as currentSessionId: a late response
+          // for a session the user already navigated away from must not overwrite
+          // the currently-displayed session (this was the root cause of stale
+          // messages/date-separators leaking across sessions on rapid switching).
+          currentSession: state.currentSessionId === id ? session : state.currentSession,
+          currentSessionId: state.currentSessionId === id ? id : state.currentSessionId,
+          loading: false,
         }));
+        // Sync the loaded title into the sidebar list so the sidebar and
+        // topbar never diverge (especially after async LLM title generation).
+        if (session?.title) {
+          set((state) => ({
+            sessions: state.sessions.map((s) =>
+              s.session_id === id ? { ...s, title: session.title } : s
+            ),
+          }));
+        }
+        return true;
+      } catch (err) {
+        lastError = err as Error;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
       }
-    } catch (err) {
-      set({ error: (err as Error).message, loading: false });
     }
+    set({ error: lastError?.message ?? 'Failed to load session', loading: false });
+    return false;
   },
 
   renameSession: async (id, title) => {

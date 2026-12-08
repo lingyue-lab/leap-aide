@@ -141,7 +141,11 @@ export function useChatStream() {
               _postedCompletions.current.add(_completionKey);
 
               const doPostAndLoad = async () => {
-                await loadSession(sessionId);
+                const loaded = await loadSession(sessionId);
+                // Keep the live buffer rather than replacing it with the stub
+                // or a partial snapshot when the reload failed (loadSession
+                // retries internally and reports false).
+                if (!loaded) return;
 
                 if (useSessionStore.getState().currentSessionId !== sessionId) return;
                 const session = useSessionStore.getState().currentSession;
