@@ -121,6 +121,18 @@ function renderedMessages() {
     .map((el) => el.textContent);
 }
 
+/** Record the message-area loading overlay state emitted by ChatInterface. */
+function trackLoading() {
+  const events: boolean[] = [];
+  const handler = (e: Event) => events.push(Boolean((e as CustomEvent).detail));
+  window.addEventListener('hermes:session-loading', handler);
+  return {
+    events,
+    last: () => events[events.length - 1],
+    stop: () => window.removeEventListener('hermes:session-loading', handler),
+  };
+}
+
 describe('ChatInterface — switching away during a session load', () => {
   beforeEach(() => {
     installFetchMock();
@@ -139,6 +151,7 @@ describe('ChatInterface — switching away during a session load', () => {
   });
 
   it('still loads the session when returning after the first load was interrupted', async () => {
+    const loading = trackLoading();
     render(<Harness />);
 
     // 1. Switch to A; the load hangs (main area shows the spinner).
@@ -167,6 +180,9 @@ describe('ChatInterface — switching away during a session load', () => {
       useSessionStore.getState().selectSession(A);
     });
     expect(countPending(A)).toBe(2);
+    // The empty cache must not dismiss the spinner: it has to stay up until
+    // refreshFromBackend applies the loaded history.
+    expect(loading.last()).toBe(true);
 
     await act(async () => {
       getPending(A)!.resolve({ session_id: A, title: 'Session A', messages: A_MSGS });
@@ -175,6 +191,8 @@ describe('ChatInterface — switching away during a session load', () => {
     await waitFor(() => {
       expect(renderedMessages()).toContain('answer-a');
     });
+    expect(loading.last()).toBe(false);
+    loading.stop();
   });
 
   it('retries the returning load and shows the history when the retry succeeds', async () => {
@@ -251,5 +269,35 @@ describe('ChatInterface — switching away during a session load', () => {
       );
     }, { timeout: 4000 });
     expect(renderedMessages()).toEqual([]);
+  });
+
+  it('dismisses the switch overlay immediately when the restored cache has history', async () => {
+    const loading = trackLoading();
+    render(<Harness />);
+
+    await act(async () => {
+      useSessionStore.getState().selectSession(C);
+    });
+    await act(async () => {
+      getPending(C)!.resolve({ session_id: C, title: 'Session C', messages: C_MSGS });
+    });
+    await waitFor(() => {
+      expect(renderedMessages()).toContain('answer-c');
+    });
+
+    // Leave C for A (A's load stays pending), then return to C.
+    await act(async () => {
+      useSessionStore.getState().selectSession(A);
+    });
+    await act(async () => {
+      useSessionStore.getState().selectSession(C);
+    });
+
+    await waitFor(() => {
+      expect(renderedMessages()).toContain('answer-c');
+    });
+    // Cached history is on screen instantly, so the overlay comes off at once.
+    expect(loading.last()).toBe(false);
+    loading.stop();
   });
 });

@@ -313,7 +313,14 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
         activeStreamId: bgState.streaming ? bgState.streamId : null,
         ...(queuedMessages !== undefined ? { queuedMessages } : {}),
       });
-      window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
+      // Dismiss the switch overlay as soon as there is something to show.
+      // A live stream renders its own thinking indicator, so it can dismiss
+      // it too. An empty, non-streaming buffer keeps spinning until
+      // refreshFromBackend applies the loaded history — otherwise the switch
+      // looks dead for the whole duration of the request.
+      if (messages.length > 0 || bgState.streaming) {
+        window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
+      }
       // Load session from backend. When the stream is no longer actively
       // streaming (done/completed), also refresh messages from state.db —
       // the SSE replay may not include the final assistant message (e.g.
@@ -330,7 +337,13 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
     // 2. Try restoring from cache for instant display, then refresh from backend.
     const cached = useChatStore.getState().restoreFromCache(sessionId);
     if (cached) {
-      window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
+      // Only dismiss the overlay when the cache actually has history to show.
+      // An empty cached slice (left behind by an interrupted first load) must
+      // keep spinning until refreshFromBackend applies the loaded messages;
+      // otherwise the switch-back looks dead for the length of the request.
+      if (cached.messages.length > 0) {
+        window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
+      }
       loadAndRefresh(sessionId);
       return;
     }
