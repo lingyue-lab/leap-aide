@@ -776,7 +776,10 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       // loadSession ensures the UI has the complete persisted history.
       const currentSid = useSessionStore.getState().currentSessionId;
       if (currentSid === sessionId) {
-        useSessionStore.getState().loadSession(sessionId).then(() => {
+        useSessionStore.getState().loadSession(sessionId).then((ok) => {
+          // A failed reload must not replace the live buffer with a stale or
+          // stub snapshot; keep what the replay produced.
+          if (!ok) return;
           if (useSessionStore.getState().currentSessionId !== sessionId) return;
           const session = useSessionStore.getState().currentSession;
           if (session?.messages) {

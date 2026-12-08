@@ -15,7 +15,7 @@ import GoalStatusBar from './GoalStatusBar';
 import ApprovalCard, { setApprovalCardCurrentSessionId } from '@/components/dialogs/ApprovalCard';
 import ClarifyCard, { setClarifyCardCurrentSessionId } from '@/components/dialogs/ClarifyCard';
 import BackgroundTaskCard, { setBgTaskCardCurrentSessionId } from '@/components/dialogs/BackgroundTaskCard';
-import InfoCard, { setInfoCardCurrentSessionId, onInfoCardVisibleChange } from '@/components/dialogs/InfoCard';
+import InfoCard, { setInfoCardCurrentSessionId, onInfoCardVisibleChange, showInfoCard } from '@/components/dialogs/InfoCard';
 import { onApprovalCardVisibleChange } from '@/components/dialogs/ApprovalCard';
 import { onClarifyCardVisibleChange } from '@/components/dialogs/ClarifyCard';
 import { onBackgroundTaskCardVisibleChange } from '@/components/dialogs/BackgroundTaskCard';
@@ -265,6 +265,27 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
       }
     };
 
+    // ── Helper: load a session, then refresh its view ──────────────────────
+    // loadSession() reports failure instead of resolving silently. Without
+    // this guard the refresh ran against the optimistic stub from
+    // selectSession (messages: []), and because refreshFromBackend skips
+    // empty payloads the message area stayed permanently blank with no
+    // spinner and no error.
+    const loadAndRefresh = async (sid: string) => {
+      const ok = await loadSession(sid);
+      if (useSessionStore.getState().currentSessionId !== sid) return;
+      if (ok) {
+        await refreshFromBackend(sid);
+        return;
+      }
+      // Both attempts failed: tell the user instead of leaving a blank area.
+      window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
+      showInfoCard(
+        sid,
+        'Failed to load this session. Check the connection and select the session again.',
+      );
+    };
+
     // ── Switching TO sessionId ──────────────────────────────────────────────
 
     // 1. Check if there is a live background stream for this session.
@@ -298,9 +319,10 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
       // the SSE replay may not include the final assistant message (e.g.
       // subagent.complete closes the stream before the last message is sent).
       if (bgState.streaming) {
-        loadSession(sessionId);
+        // Live replay is already on screen; the load only refreshes metadata.
+        void loadSession(sessionId);
       } else {
-        loadSession(sessionId).then(() => refreshFromBackend(sessionId));
+        loadAndRefresh(sessionId);
       }
       return;
     }
@@ -309,13 +331,13 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
     const cached = useChatStore.getState().restoreFromCache(sessionId);
     if (cached) {
       window.dispatchEvent(new CustomEvent('hermes:session-loading', { detail: false }));
-      loadSession(sessionId).then(() => refreshFromBackend(sessionId));
+      loadAndRefresh(sessionId);
       return;
     }
 
     // 3. No cache at all — clean load from backend.
     useChatStore.getState().reset();
-    loadSession(sessionId).then(() => refreshFromBackend(sessionId));
+    loadAndRefresh(sessionId);
   }, [sessionId, loadSession, setMessages, setToolCalls]);
 
   // ── Mode loading ────────────────────────────────────────────────────────────
