@@ -746,29 +746,72 @@ class Session:
 
         # ── Backfill __webui columns ──────────────────────────────────
         # The SDK's append_message does not write webui-only columns.
-        # Use rowid-positional matching (instead of content matching)
-        # to reliably UPDATE the exact row that corresponds to each
-        # in-memory message.
+        # Match each in-memory message to its DB row by identity where
+        # possible: DB-loaded messages carry their row ``id``, and agent-result
+        # messages carry the durable ``timestamp`` the SDK persisted.  Pure
+        # positional matching is only safe when both lists have the same
+        # length.  A sanitized agent history (consecutive user rows merged,
+        # orphaned tool rows dropped) is shorter than the DB transcript, and
+        # matching by index would then write every later __webui value onto
+        # the wrong row (issue #135).
         try:
-            rowids = [r[0] for r in db._conn.execute(
-                "SELECT rowid FROM messages "
+            _rows = db._conn.execute(
+                "SELECT rowid, role, timestamp FROM messages "
                 "WHERE session_id = ? AND active = 1 ORDER BY id",
                 (sid,),
-            ).fetchall()]
+            ).fetchall()
         except Exception:
-            rowids = []
+            _rows = []
+        _rowids = [_r[0] for _r in _rows]
+        _rowid_set = set(_rowids)
+        _rowids_by_ts = {}
+        for _rowid, _role, _row_ts in _rows:
+            if _row_ts is None:
+                continue
+            try:
+                _row_ts_key = float(_row_ts)
+            except (TypeError, ValueError):
+                continue
+            _rowids_by_ts.setdefault((_role, _row_ts_key), []).append(_rowid)
+        _positional_ok = len(self.messages) == len(_rowids)
+        _used_rowids = set()
         for i, _m in enumerate(self.messages):
-            if i >= len(rowids):
-                break
-            _rowid = rowids[i]
+            if not isinstance(_m, dict):
+                continue
+            _rowid = None
+            _msg_id = _m.get("id")
+            if (isinstance(_msg_id, int) and _msg_id in _rowid_set
+                    and _msg_id not in _used_rowids):
+                _rowid = _msg_id
+            _msg_ts = _m.get("timestamp")
+            if _rowid is None and _msg_ts is not None:
+                try:
+                    _msg_ts_key = float(_msg_ts)
+                except (TypeError, ValueError):
+                    _msg_ts_key = None
+                if _msg_ts_key is not None:
+                    _candidates = [
+                        _r for _r in _rowids_by_ts.get(
+                            (_m.get("role"), _msg_ts_key), (),
+                        )
+                        if _r not in _used_rowids
+                    ]
+                    if len(_candidates) == 1:
+                        _rowid = _candidates[0]
+            if (_rowid is None and _positional_ok
+                    and i < len(_rowids) and _rowids[i] not in _used_rowids):
+                _rowid = _rowids[i]
+            if _rowid is None:
+                continue
+            _used_rowids.add(_rowid)
 
             # original_content__webui
-            _oc = _m.get("original_content__webui") if isinstance(_m, dict) else None
+            _oc = _m.get("original_content__webui")
             if _oc and _m.get("role") == "user":
                 _upsert_webui_col(db, _rowid, sid, "original_content__webui", _oc)
 
             # timestamp__webui
-            _ts = _m.get("timestamp__webui") if isinstance(_m, dict) else None
+            _ts = _m.get("timestamp__webui")
             if _ts is not None:
                 _upsert_webui_col(db, _rowid, sid, "timestamp__webui", _ts)
 
