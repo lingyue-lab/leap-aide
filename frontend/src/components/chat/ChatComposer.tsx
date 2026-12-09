@@ -1053,12 +1053,15 @@ export default function ChatComposer({ onSend, onCancel, cardVisible: cardVisibl
           <div className="composer-right">
             {/* Streaming with no input text: show cancel button instead of send.
                 As soon as the user starts typing, switch back to send so they can
-                queue/steer/interrupt while the agent is running. */}
+                queue/steer/interrupt while the agent is running.
+                The tooltip states the button's scope: it interrupts the turn
+                only — subagents keep running. Stopping everything lives in
+                the session actions dropdown. */}
             {busy && !input.trim() ? (
               <button
                 className="cancel-btn"
                 onClick={onCancel}
-                title={t('composer.stop')}
+                title={t('sessions.stop_turn_tooltip', { ns: 'common' })}
                 aria-label={t('composer.stop')}
               >
                 <Icon name="stop" size={14} fill={1} />

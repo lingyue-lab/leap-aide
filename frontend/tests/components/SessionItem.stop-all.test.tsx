@@ -1,0 +1,209 @@
+/**
+ * The session actions dropdown gains "Stop everything now", and every stop
+ * control must state its scope in its tooltip (issue #121 rework).
+ *
+ * Without visible scope labels, pressing Stop still reads as "stop this
+ * whole session" and issue #121 comes back as a reopened bug. The three
+ * operations are orthogonal:
+ *   - Stop (composer)       → main turn only; subagents keep running,
+ *   - sidebar abort button  → that one subagent only (must stay unchanged),
+ *   - stop-all (dropdown)   → this turn and every running subagent.
+ *
+ * The real locale files are loaded (via @/i18n/config) so both the English
+ * and the zh-CN copy are asserted from the shipped resources.
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, fireEvent, screen } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import SessionItem from '@/components/sidebar/SessionItem';
+import { useSessionStore } from '@/stores/useSessionStore';
+import i18n from '@/i18n/config';
+import type { SessionListItem, DelegateChildSession } from '@/types';
+
+// useSessionStreaming reads notify/WebSocket state that does not exist in
+// jsdom; stub it so SessionItem's import chain resolves without crashing.
+vi.mock('@/hooks/useSessionStreaming', () => ({
+  useSessionStreaming: () => false,
+}));
+
+const fakeSession = (overrides: Partial<SessionListItem> = {}): SessionListItem => ({
+  session_id: 's1',
+  title: 'normal title',
+  created_at: 0,
+  ...overrides,
+} as SessionListItem);
+
+const fakeChild = (overrides: Partial<DelegateChildSession> = {}): DelegateChildSession => ({
+  id: 'child-1',
+  title: 'Subagent Task',
+  started_at: 0,
+  ...overrides,
+} as DelegateChildSession);
+
+beforeEach(() => {
+  useSessionStore.setState({
+    sessions: [],
+    currentSessionId: null,
+    currentSession: null,
+  });
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+afterEach(async () => {
+  await i18n.changeLanguage('en');
+});
+
+const renderSession = (session: SessionListItem = fakeSession()) =>
+  render(<SessionItem session={session} isActive={false} onClick={() => {}} />);
+
+/** Open the sidebar-item-actions-trigger dropdown. */
+const openMenu = () => {
+  const trigger = document.querySelector('.sidebar-item-actions-trigger') as HTMLElement;
+  fireEvent.click(trigger);
+};
+
+/** The dropdown row that carries the given label text. */
+const menuOpt = (label: string) => screen.getByText(label).closest('button') as HTMLButtonElement;
+
+describe('SessionItem — stop-everything dropdown action', () => {
+  it('shows the stop-everything item with its scope tooltip (en)', () => {
+    renderSession();
+    openMenu();
+
+    const item = menuOpt('Stop everything now');
+    expect(item).toHaveClass('sidebar-item-action-opt');
+    expect(item).toHaveAttribute(
+      'title',
+      'Stop this turn and every running subagent',
+    );
+  });
+
+  it('shows the stop-everything item with its scope tooltip (zh-CN)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    renderSession();
+    openMenu();
+
+    const item = menuOpt('立刻停止所有');
+    expect(item).toHaveClass('sidebar-item-action-opt');
+    expect(item).toHaveAttribute(
+      'title',
+      '停止当前回合及所有正在运行的子任务',
+    );
+  });
+
+  it('posts to the session stop-all endpoint and closes the menu', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      // main: false is a normal outcome (main already ended) — the UI must
+      // not treat it as a failure.
+      json: async () => ({ ok: true, main: false, children: 2 }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSession();
+    openMenu();
+    fireEvent.click(screen.getByText('Stop everything now'));
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalled();
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/api/sessions/s1/stop-all');
+    expect(init?.method).toBe('POST');
+    expect(init?.credentials).toBe('include');
+    // The menu closes after the action is triggered.
+    expect(screen.queryByText('Stop everything now')).toBeNull();
+  });
+
+  it('ignores a failed stop-all silently — no dialog, no crash', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('network down'));
+    vi.stubGlobal('fetch', fetchMock);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => false);
+
+    renderSession();
+    openMenu();
+    fireEvent.click(screen.getByText('Stop everything now'));
+
+    // The click handler must swallow the rejection (an escaped one fails
+    // the run as an unhandled rejection) and show no error UI.
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalled();
+    });
+    await vi.waitFor(() => {
+      expect(screen.queryByText('Stop everything now')).toBeNull();
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the per-subagent abort button tooltip unchanged (en)', () => {
+    render(
+      <SessionItem
+        session={fakeSession({ _has_delegate_children: true, _delegate_children_count: 1 })}
+        isActive={false}
+        onClick={() => {}}
+        delegateChildren={[fakeChild({ streaming: true })]}
+      />
+    );
+    fireEvent.click(document.querySelector('.sidebar-item-delegate-badge') as HTMLElement);
+
+    expect(document.querySelector('.sidebar-item-child-abort')).toHaveAttribute(
+      'title',
+      'Stop this subagent',
+    );
+  });
+
+  it('keeps the per-subagent abort button tooltip unchanged (zh-CN)', async () => {
+    await i18n.changeLanguage('zh-CN');
+    render(
+      <SessionItem
+        session={fakeSession({ _has_delegate_children: true, _delegate_children_count: 1 })}
+        isActive={false}
+        onClick={() => {}}
+        delegateChildren={[fakeChild({ streaming: true })]}
+      />
+    );
+    fireEvent.click(document.querySelector('.sidebar-item-delegate-badge') as HTMLElement);
+
+    expect(document.querySelector('.sidebar-item-child-abort')).toHaveAttribute(
+      'title',
+      '中止这个子代理',
+    );
+  });
+});
+
+describe('stop-scope i18n contract (en + zh-CN must stay in sync)', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const readSessions = (lng: string) =>
+    JSON.parse(
+      readFileSync(
+        path.resolve(here, '../../src/i18n/locales', lng, 'common.json'),
+        'utf8',
+      ),
+    ).sessions as Record<string, unknown>;
+
+  it('ships the exact stop-scope copy in both locales', () => {
+    const expected: Record<string, Record<string, string>> = {
+      en: {
+        stop_all: 'Stop everything now',
+        stop_all_tooltip: 'Stop this turn and every running subagent',
+        stop_turn_tooltip: 'Stop this turn (subagents keep running)',
+      },
+      'zh-CN': {
+        stop_all: '立刻停止所有',
+        stop_all_tooltip: '停止当前回合及所有正在运行的子任务',
+        stop_turn_tooltip: '停止当前回合（子任务继续运行）',
+      },
+    };
+    for (const [lng, keys] of Object.entries(expected)) {
+      const sessions = readSessions(lng);
+      for (const [key, value] of Object.entries(keys)) {
+        expect(sessions[key], `${lng} sessions.${key}`).toBe(value);
+      }
+    }
+  });
+});

@@ -245,6 +245,22 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
     await pinSession(session.session_id, !session.pinned);
   };
 
+  // Stop everything: interrupt the main turn AND every running subagent
+  // (issue #121 rework).  Session-scoped endpoint — the plain Stop button
+  // only cancels the turn.  Best effort and silent on failure, matching
+  // the per-subagent abort button: no dialog, no error toast.
+  const handleStopAll = async () => {
+    setMenuOpen(false);
+    try {
+      await api<{ ok: boolean; main: boolean; children: number }>(
+        `/api/sessions/${encodeURIComponent(session.session_id)}/stop-all`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    } catch {
+      // The session may have already stopped — stay silent.
+    }
+  };
+
   // Compact relative time: "5d", "3h", "12m", "just now"
   const relativeTime = (() => {
     const diffMs = Date.now() - session.created_at * 1000;
@@ -403,6 +419,19 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
           >
             {!session.is_cli_session && (
               <>
+                {/* Stop-everything sits first: it is the time-sensitive
+                    action, and its tooltip states the scope so it cannot be
+                    confused with the turn-only Stop button. */}
+                <button
+                  className="sidebar-item-action-opt"
+                  onClick={handleStopAll}
+                  title={t('sessions.stop_all_tooltip')}
+                >
+                  <span className="ws-opt-action">
+                    <Icon name="stop" size={16} className="ws-opt-icon" />
+                    <span className="ws-opt-name">{t('sessions.stop_all')}</span>
+                  </span>
+                </button>
                 <button className="sidebar-item-action-opt" onClick={handleStartEdit}>
                   <span className="ws-opt-action">
                     <Icon name="edit" size={16} className="ws-opt-icon" />
