@@ -94,6 +94,7 @@
     "abort_subagent_tooltip": "中止这个子代理",
     "stop_all": "立刻停止所有",
     "stop_all_tooltip": "停止当前回合及所有正在运行的子代理",
+    "stop_all_empty": "没有正在运行的回合或子代理可停止",
     "stop_turn_tooltip": "停止当前回合（子代理继续运行）",
     "clear_delegates_failed": "清除子代理失败：{{error}}",
     "cleanup_title": "清理会话",

@@ -59,6 +59,14 @@ afterEach(async () => {
 const renderSession = (session: SessionListItem = fakeSession()) =>
   render(<SessionItem session={session} isActive={false} onClick={() => {}} />);
 
+/**
+ * Render with the main turn streaming so the stop-everything gate is open.
+ * The turn-running state is signalled by active_stream_id on a background
+ * session (SessionItem line: isActive ? chatActiveStreamId : active_stream_id).
+ */
+const renderStreamingSession = () =>
+  renderSession(fakeSession({ active_stream_id: 'stream-1' }));
+
 /** Open the sidebar-item-actions-trigger dropdown. */
 const openMenu = () => {
   const trigger = document.querySelector('.sidebar-item-actions-trigger') as HTMLElement;
@@ -70,7 +78,7 @@ const menuOpt = (label: string) => screen.getByText(label).closest('button') as 
 
 describe('SessionItem — stop-everything dropdown action', () => {
   it('shows the stop-everything item with its scope tooltip (en)', () => {
-    renderSession();
+    renderStreamingSession();
     openMenu();
 
     const item = menuOpt('Stop everything now');
@@ -83,7 +91,7 @@ describe('SessionItem — stop-everything dropdown action', () => {
 
   it('shows the stop-everything item with its scope tooltip (zh-CN)', async () => {
     await i18n.changeLanguage('zh-CN');
-    renderSession();
+    renderStreamingSession();
     openMenu();
 
     const item = menuOpt('立刻停止所有');
@@ -103,7 +111,7 @@ describe('SessionItem — stop-everything dropdown action', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    renderSession();
+    renderStreamingSession();
     openMenu();
     fireEvent.click(screen.getByText('Stop everything now'));
 
@@ -124,7 +132,7 @@ describe('SessionItem — stop-everything dropdown action', () => {
     const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
     const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => false);
 
-    renderSession();
+    renderStreamingSession();
     openMenu();
     fireEvent.click(screen.getByText('Stop everything now'));
 
@@ -176,6 +184,73 @@ describe('SessionItem — stop-everything dropdown action', () => {
   });
 });
 
+describe('stop-everything gate and placement', () => {
+  /** Every rendered dropdown row, in visual order. */
+  const menuOptions = () =>
+    Array.from(
+      document.querySelectorAll('.sidebar-item-action-menu .sidebar-item-action-opt'),
+    ) as HTMLButtonElement[];
+
+  it('is gray and inert when nothing is running (en)', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSession(); // idle: no active stream, no delegate children
+    openMenu();
+
+    const item = menuOpt('Stop everything now');
+    expect(item).toHaveClass('sidebar-item-action-opt', 'disabled');
+    expect(item).toHaveAttribute(
+      'data-tooltip',
+      'No running turn or subagent to stop',
+    );
+    expect(item).not.toHaveAttribute('title');
+
+    fireEvent.click(item);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('is enabled while the main turn is streaming', () => {
+    renderStreamingSession();
+    openMenu();
+
+    const item = menuOpt('Stop everything now');
+    expect(item).not.toHaveClass('disabled');
+    expect(item).not.toHaveAttribute('data-tooltip');
+    expect(item).toHaveAttribute('title', 'Stop this turn and every running subagent');
+  });
+
+  it('is enabled while a delegate child is streaming', () => {
+    render(
+      <SessionItem
+        session={fakeSession()}
+        isActive={false}
+        onClick={() => {}}
+        delegateChildren={[fakeChild({ streaming: true })]}
+      />,
+    );
+    openMenu();
+
+    const item = menuOpt('Stop everything now');
+    expect(item).not.toHaveClass('disabled');
+    expect(item).not.toHaveAttribute('data-tooltip');
+  });
+
+  it('sits immediately before Delete, never first in the menu', () => {
+    renderStreamingSession();
+    openMenu();
+
+    const labels = menuOptions().map((b) => b.textContent ?? '');
+    expect(labels[labels.length - 1]).toContain('Delete');
+    expect(labels[labels.length - 2]).toContain('Stop everything now');
+    // Grouped with the destructive actions, not leading the menu.
+    expect(labels[0]).not.toContain('Stop everything now');
+    // It is destructive-adjacent, not irreversible: no danger styling.
+    const stopItem = menuOptions()[labels.length - 2];
+    expect(stopItem).not.toHaveClass('danger');
+  });
+});
+
 describe('stop-scope i18n contract (en + zh-CN must stay in sync)', () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const readSessions = (lng: string) =>
@@ -191,11 +266,13 @@ describe('stop-scope i18n contract (en + zh-CN must stay in sync)', () => {
       en: {
         stop_all: 'Stop everything now',
         stop_all_tooltip: 'Stop this turn and every running subagent',
+        stop_all_empty: 'No running turn or subagent to stop',
         stop_turn_tooltip: 'Stop this turn (subagents keep running)',
       },
       'zh-CN': {
         stop_all: '立刻停止所有',
         stop_all_tooltip: '停止当前回合及所有正在运行的子代理',
+        stop_all_empty: '没有正在运行的回合或子代理可停止',
         stop_turn_tooltip: '停止当前回合（子代理继续运行）',
       },
     };

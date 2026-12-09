@@ -419,19 +419,6 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
           >
             {!session.is_cli_session && (
               <>
-                {/* Stop-everything sits first: it is the time-sensitive
-                    action, and its tooltip states the scope so it cannot be
-                    confused with the turn-only Stop button. */}
-                <button
-                  className="sidebar-item-action-opt"
-                  onClick={handleStopAll}
-                  title={t('sessions.stop_all_tooltip')}
-                >
-                  <span className="ws-opt-action">
-                    <Icon name="stop" size={16} className="ws-opt-icon" />
-                    <span className="ws-opt-name">{t('sessions.stop_all')}</span>
-                  </span>
-                </button>
                 <button className="sidebar-item-action-opt" onClick={handleStartEdit}>
                   <span className="ws-opt-action">
                     <Icon name="edit" size={16} className="ws-opt-icon" />
@@ -514,6 +501,30 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
                 })()}
               </>
             )}
+            {/* Stop-everything is grouped with the destructive actions just
+                above Delete: it drops pending subagent results, so it must
+                not lead the menu. When enabled the title states the scope
+                (this turn and every running subagent) so it cannot be
+                confused with the turn-only Stop button; when disabled the
+                tooltip explains why there is nothing to stop. */}
+            {!session.is_cli_session && (() => {
+              const canStopAll =
+                isStreaming || (delegateChildren?.some((c) => c.streaming) ?? false);
+              return (
+                <button
+                  className={`sidebar-item-action-opt${!canStopAll ? ' disabled' : ''}`}
+                  onClick={() => { if (canStopAll) handleStopAll(); }}
+                  {...(!canStopAll
+                    ? { 'data-tooltip': t('sessions.stop_all_empty') }
+                    : { title: t('sessions.stop_all_tooltip') })}
+                >
+                  <span className="ws-opt-action">
+                    <Icon name="stop" size={16} className="ws-opt-icon" />
+                    <span className="ws-opt-name">{t('sessions.stop_all')}</span>
+                  </span>
+                </button>
+              );
+            })()}
             {!session.is_cli_session && (
               <button
                 className={`sidebar-item-action-opt danger${session.pinned ? ' disabled' : ''}`}

@@ -94,6 +94,7 @@
     "abort_subagent_tooltip": "Stop this subagent",
     "stop_all": "Stop everything now",
     "stop_all_tooltip": "Stop this turn and every running subagent",
+    "stop_all_empty": "No running turn or subagent to stop",
     "stop_turn_tooltip": "Stop this turn (subagents keep running)",
     "clear_delegates_failed": "Clear subagents failed: {{error}}",
     "cleanup_title": "Clean Up Sessions",
