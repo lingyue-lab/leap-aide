@@ -213,6 +213,41 @@ def test_stop_all_endpoint_requires_session_id(stop_env):
     assert stop_env.interrupt_calls == []
 
 
+def test_stop_all_endpoint_body_session_id_takes_priority(stop_env):
+    """A session_id in the body wins over the path segment."""
+    from app.api import routes
+
+    handler = _Handler({"session_id": SESSION_ID})
+    routes.handle_post(handler, _Parsed("/api/sessions/path-only-session/stop-all"))
+
+    assert handler.status == 200
+    payload = handler.payload()
+    assert payload["ok"] is True
+    # The body's session was stopped; the path's session was not touched.
+    assert streaming.session_is_stopped(SESSION_ID) is True
+    assert streaming.session_is_stopped("path-only-session") is False
+    assert stop_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
+
+
+def test_stop_all_endpoint_reports_internal_errors(stop_env, monkeypatch, caplog):
+    """A raising stop_session_everything -> 500 + {ok: False, error}, logged."""
+    from app.api import routes
+
+    def _boom(_session_id):
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(routes, "stop_session_everything", _boom)
+    handler = _Handler()
+    with caplog.at_level("WARNING"):
+        routes.handle_post(handler, _Parsed(f"/api/sessions/{SESSION_ID}/stop-all"))
+
+    assert handler.status == 500
+    payload = handler.payload()
+    assert payload["ok"] is False
+    assert "error" in payload
+    assert any("[stop-all]" in r.getMessage() for r in caplog.records)
+
+
 # ── /api/chat/cancel: turn-only scope ─────────────────────────────────────
 
 def test_chat_cancel_keeps_children_and_delivery(stop_env):

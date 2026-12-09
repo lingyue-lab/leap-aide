@@ -1,8 +1,11 @@
 """Unit tests for dropping the completions of a session the user stopped (#121).
 
-The user pressed Stop on session A while a delegated child was still
-running.  The child finishes afterwards and its completion must NOT be
-delivered to A any more -- A would light up again and start a new turn.
+The user pressed "Stop everything now" (POST /api/sessions/<id>/stop-all)
+on session A while a delegated child was still running.  The child
+finishes afterwards and its completion must NOT be delivered to A any
+more -- A would light up again and start a new turn.  The turn-only Stop
+button (/api/chat/cancel) does none of this: children keep running and
+their results are still delivered.
 
 No server fixture: the registry, the queue, the delegation claim helpers,
 the stream manager and threading are all faked so a single drain tick can
@@ -180,10 +183,10 @@ def _event(delegation_id=DELEGATION_ID, origin_session=SESSION_ID):
     }
 
 
-# -- Acceptance 1 / 2: a child event arriving after Stop is dropped --------
+# -- Acceptance 1 / 2: a child event arriving after stop-all is dropped ----
 
 def test_stopped_session_drops_completion(harness):
-    """A child result arriving after Stop is dropped: no delivery, no thread."""
+    """A child result arriving after stop-all is dropped: no delivery, no thread."""
     streaming.mark_session_stopped(SESSION_ID)
     harness.registry.completion_queue.put(_event())
     harness.calls.clear()
@@ -230,7 +233,7 @@ def test_session_not_stopped_delivers_normally(harness):
     assert len(harness.th.created) == 1
 
 
-# -- Acceptance 4: Stop only affects its own session -----------------------
+# -- Acceptance 4: the stop marker only affects its own session ------------
 
 def test_stopped_session_does_not_affect_other_sessions(harness):
     """Stopping session A does not affect session C: C still gets its event."""
@@ -327,7 +330,7 @@ def test_empty_session_id_is_a_no_op(harness):
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── Cancel path: only a user Stop interrupts children and drops deliveries ─
+# ── Stop-everything path: only stop-all interrupts children and marks ─────
 
 class FakeClock:
     """Fake clock whose sleep() jumps the deadline forward.
@@ -400,12 +403,13 @@ def cancel_env(monkeypatch):
     streaming.clear_session_stopped(SESSION_ID)
 
 
-# ── Acceptance case 6: a user Stop interrupts this session's children ─────
+# ── Acceptance case 6: stop-everything interrupts this session's children ─
 
-def test_user_stop_interrupts_the_session_children(cancel_env):
-    """Stop interrupts this session's children (origin_ui_session_id)."""
-    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+def test_stop_everything_interrupts_the_session_children(cancel_env):
+    """stop_session_everything interrupts the children and marks the session."""
+    outcome = streaming.stop_session_everything(SESSION_ID)
 
+    assert outcome == {"main": True, "children": 1}
     assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
     assert streaming.session_is_stopped(SESSION_ID) is True
 
@@ -420,48 +424,57 @@ def test_default_cancel_keeps_child_deliveries(cancel_env):
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── Acceptance case 8: an interrupt that raises does not block the cancel ─
+# ── Acceptance case 8: an interrupt that raises does not block stop-all ───
 
-def test_interrupt_failure_does_not_block_the_cancel(cancel_env):
-    """A failed interrupt does not block the cancel; the stop marker is still written."""
+def test_interrupt_failure_does_not_block_stop_everything(cancel_env):
+    """A failed child interrupt does not block stop-everything: the marker
+    is still written first and the main turn is still torn down."""
     cancel_env.knobs["interrupt_error"] = RuntimeError("registry unavailable")
 
-    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+    outcome = streaming.stop_session_everything(SESSION_ID)
 
+    assert outcome == {"main": True, "children": 0}
+    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
     assert streaming.session_is_stopped(SESSION_ID) is True
 
 
 # ── Acceptance case 9: idempotence (an unknown stream) ────────────────────
 
 def test_cancel_of_unknown_stream_marks_nothing(cancel_env):
-    """Cancelling an unknown stream: no marker, no child interrupt, returns False."""
+    """Cancelling an unknown stream: no marker, no child interrupt, returns False.
+
+    This stream-scoped dead end is why stop_session_everything takes a
+    session id: main may already have ended while children keep running.
+    """
     assert streaming.cancel_stream("no-such-stream", discard_completions=True) is False
 
     assert cancel_env.interrupt_calls == []
     assert streaming.session_is_stopped(SESSION_ID) is False
 
 
-# ── Acceptance case 10: a Stop with no live children ──────────────────────
+# ── Acceptance case 10: stop-everything with no live children ─────────────
 
-def test_stop_without_live_children_still_marks(cancel_env):
-    """interrupt_for_session returns 0 (no live child): the cancel still succeeds and marks."""
+def test_stop_everything_without_live_children_still_marks(cancel_env):
+    """interrupt_for_session returns 0 (no live child): the stop still succeeds and marks."""
     cancel_env.knobs["interrupt_count"] = 0
 
-    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+    outcome = streaming.stop_session_everything(SESSION_ID)
 
+    assert outcome == {"main": True, "children": 0}
     assert streaming.session_is_stopped(SESSION_ID) is True
 
 
 # ── Acceptance case 13: the marker is written before the agent registers ──
 
-def test_stop_marks_the_session_before_the_agent_registers(cancel_env):
-    """The marker is written even before the agent registers (stream_id -> session_id)."""
+def test_stop_everything_marks_before_the_agent_registers(cancel_env):
+    """The marker is written first, even before the agent registers."""
     from app.api.config import AGENT_INSTANCES
 
     assert cancel_env.stream_id not in AGENT_INSTANCES
 
-    assert streaming.cancel_stream(cancel_env.stream_id, discard_completions=True) is True
+    outcome = streaming.stop_session_everything(SESSION_ID)
 
+    assert outcome["main"] is True
     assert streaming.session_is_stopped(SESSION_ID) is True
     assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
 
@@ -478,61 +491,51 @@ def test_cancel_stream_default_keeps_deliveries(cancel_env):
     assert param.default is False
 
 
-# ── Production wiring: /api/chat/cancel must keep the user Stop semantics ─
+# ── Production wiring: each route must carry the right stop scope ─────────
 
-def test_chat_cancel_route_stops_the_session_children(cancel_env):
-    """/api/chat/cancel really interrupts the children and marks the session.
+def test_stop_all_route_stops_the_session_children(cancel_env):
+    """POST /api/sessions/<id>/stop-all really marks and interrupts children.
 
-    The cases above call cancel_stream() directly, so they cannot catch the
-    "forgot discard_completions=True" regression -- that would silently break
-    the fix in production (issue #121).  This case drives the real route.
+    The cases above call stop_session_everything() directly, so they cannot
+    catch a wiring regression in the route -- that would silently break the
+    fix in production (issue #121).  This case drives the real route.
     """
     from app.api import routes
 
-    class _Handler:
-        """Minimal stand-in for the BaseHTTPRequestHandler routes expect."""
+    handler = _FakeHandler()
+    routes.handle_post(handler, _Parsed(f"/api/sessions/{SESSION_ID}/stop-all"))
 
-        def __init__(self):
-            self.status = None
-            self.headers = {"Content-Length": "0"}
-            self._body = bytearray()
+    assert handler.status == 200
+    payload = handler.payload()
+    assert payload == {"ok": True, "main": True, "children": 1}
+    assert streaming.session_is_stopped(SESSION_ID) is True
+    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
 
-        def send_response(self, status):
-            self.status = status
 
-        def send_header(self, *args):
-            pass
+def test_chat_cancel_route_keeps_children_running(cancel_env):
+    """Stop (/api/chat/cancel) interrupts only the turn.
 
-        def end_headers(self):
-            pass
+    The reverse of the case above: the turn-only Stop must leave no stop
+    marker (child results keep being delivered) and interrupt no child
+    (children keep running).  This case drives the real route for the same
+    reason -- a re-binding of the route to the stop-everything scope would
+    silently break issue #121's split in production.
+    """
+    from app.api import routes
 
-        def write(self, data):
-            self._body.extend(data)
-
-        @property
-        def wfile(self):
-            return self
-
-    class _Parsed:
-        """Minimal stand-in for the parsed request object handle_get expects."""
-
-        def __init__(self, path, query):
-            self.path = path
-            self.query = query
-
-    handler = _Handler()
+    handler = _FakeHandler()
     routes.handle_get(
         handler,
         _Parsed("/api/chat/cancel", f"stream_id={cancel_env.stream_id}"),
     )
 
     assert handler.status == 200
-    payload = json.loads(bytes(handler._body).decode("utf-8"))
+    payload = handler.payload()
     assert payload == {
         "ok": True, "cancelled": True, "stream_id": cancel_env.stream_id,
     }
-    assert streaming.session_is_stopped(SESSION_ID) is True
-    assert cancel_env.interrupt_calls == [(SESSION_ID, "session cancelled")]
+    assert streaming.session_is_stopped(SESSION_ID) is False
+    assert cancel_env.interrupt_calls == []
 
 
 # -- A new turn revives the session; deleting it cleans the marker up ------
@@ -632,11 +635,11 @@ class _FakeHandler:
 
 
 class _Parsed:
-    """Minimal stand-in for the parsed request object handle_post expects."""
+    """Minimal stand-in for the parsed request object routes expect."""
 
-    def __init__(self, path):
+    def __init__(self, path, query=""):
         self.path = path
-        self.query = ""
+        self.query = query
 
 
 def test_session_delete_clears_the_stop_marker(monkeypatch, tmp_path):
