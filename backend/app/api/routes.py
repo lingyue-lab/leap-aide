@@ -500,7 +500,7 @@ from app.api.workspace import (
 from app.api.upload import handle_upload, handle_transcribe
 from app.api.streaming import (
     _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS,
-    clear_session_stopped, abort_subagent_session,
+    clear_session_stopped, abort_subagent_session, stop_session_everything,
 )
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
 from app.api.session_keys import sdk_session_key
@@ -1382,7 +1382,9 @@ def handle_get(handler, parsed) -> bool:
         stream_id = parse_qs(parsed.query).get("stream_id", [""])[0]
         if not stream_id:
             return bad(handler, "stream_id required")
-        cancelled = cancel_stream(stream_id, discard_completions=True)
+        # Scope: this turn only. Children keep running and their results are
+        # still delivered — stopping everything is POST /api/sessions/<id>/stop-all.
+        cancelled = cancel_stream(stream_id)
         if not cancelled:
             # Idempotent no-op: cancelling an unknown or already-ended stream is
             # not an error from the caller's perspective. Returning cancelled=false
@@ -1708,6 +1710,28 @@ def handle_post(handler, parsed) -> bool:
                 "aborted": bool(aborted),
                 "child_session_id": child_id,
             })
+
+    # /api/sessions/<id>/stop-all — mark the session stopped, interrupt the
+    # main turn if it is running, and interrupt every child (issue #121).
+    # Same segment count as /abort and /children, so the last literal is
+    # what distinguishes these routes.
+    if parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/stop-all"):
+        parts = parsed.path.split("/")
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "stop-all":
+            # handle_post already enforced CSRF at entry and parsed the body
+            # tolerantly (read_body returns {} for malformed JSON), so reuse
+            # `body` instead of re-reading the consumed request stream.
+            payload = body if isinstance(body, dict) else {}
+            target = payload.get("session_id") or parts[3]
+            if not target:
+                return j(handler, {"ok": False, "error": "session_id required"}, 400)
+            try:
+                outcome = stop_session_everything(target)
+            except Exception as exc:
+                logger.warning("[stop-all] failed session=%s", target, exc_info=True)
+                return j(handler, {"ok": False, "error": str(exc)}, 500)
+            # main=False is a normal result: the main turn had already ended.
+            return j(handler, {"ok": True, **outcome})
 
     # ── Config file raw YAML (POST) ──
     if parsed.path == "/api/config/raw":

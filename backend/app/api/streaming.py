@@ -3985,25 +3985,29 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     return j(handler, result)
 
 
-def _interrupt_session_delegations(session_id: str) -> None:
+def _interrupt_session_delegations(session_id: str) -> int:
     """Stop the session's in-flight delegations (best effort, issue #121).
 
-    Only the user-initiated cancel calls this: in busy_input_mode=interrupt
-    the child must keep running and its result must still reach the
-    session's next turn.
+    Returns how many children were interrupted; 0 when the SDK delegation
+    API is unavailable or the interrupt fails.  Only the user-initiated
+    stop paths call this: in busy_input_mode=interrupt the child must keep
+    running and its result must still reach the session's next turn.
     """
     try:
         from tools.async_delegation import interrupt_for_session
     except ImportError:
         logger.debug("[cancel] SDK delegation API unavailable; children keep running")
-        return
+        return 0
     try:
-        interrupt_for_session(origin_ui_session_id=session_id, reason="session cancelled")
+        return interrupt_for_session(
+            origin_ui_session_id=session_id, reason="session cancelled",
+        )
     except Exception:
         logger.debug(
             "[cancel] interrupt_for_session failed for session=%s", session_id,
             exc_info=True,
         )
+        return 0
 
 
 def cancel_stream(stream_id: str, *, discard_completions: bool = False) -> bool:
@@ -4305,3 +4309,34 @@ def cancel_stream(stream_id: str, *, discard_completions: bool = False) -> bool:
 
     _dequeue_next(_cancel_session_id)
     return True
+
+
+def stop_session_everything(session_id: str) -> dict:
+    """Stop everything the user can see: main turn and every child (#121).
+
+    Entry point is the SESSION, not a stream: ``cancel_stream`` returns
+    immediately when main has no live stream (Step 1), which is exactly the
+    state this operation exists for — main already ended, children still
+    running.
+
+    Order matters. The stop marker is written first, before any lookup or
+    wait, so a child completing during teardown cannot slip into the
+    delivery path. Children are interrupted next (best-effort), and main is
+    torn down last through the normal ``cancel_stream`` path.
+
+    ``discard_completions=False`` is deliberate: the marker and the child
+    interrupts have already been handled here, and passing ``True`` would
+    only repeat them. The default path then performs main's full teardown
+    (wait for the agent thread, pop stream state, write the separator).
+
+    Returns ``{"main": bool, "children": int}``.
+    """
+    if not session_id:
+        return {"main": False, "children": 0}
+
+    mark_session_stopped(session_id)
+    children = _interrupt_session_delegations(session_id)
+
+    stream_id = stream_manager.get_stream_id(session_id)
+    main_stopped = bool(stream_id) and cancel_stream(stream_id)
+    return {"main": main_stopped, "children": children}
