@@ -140,8 +140,14 @@ export default function GateAuraDetail() {
             )}
           </div>
 
-          <div className="mt-5">
-            <div className="flex items-center justify-between gap-2 mb-2">
+          <div
+            className="mt-3 p-4 border border-[var(--border2)]"
+            style={{
+              borderRadius: 'var(--md-shape-md)',
+              background: 'var(--md-surface-container-low)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 mb-1">
               <div className="text-base font-medium text-[var(--muted)]">
                 {String(t('gateaura.recent_tool_calls'))}
               </div>
@@ -176,7 +182,7 @@ export default function GateAuraDetail() {
               calls.map((call) => (
                 <div
                   key={`${call.id}-${call.toolName}`}
-                  className="py-2 border-b border-[var(--md-outline-variant)]"
+                  className="py-2 border-b border-[var(--md-outline-variant)] last:border-b-0"
                 >
                   <div className="flex items-center justify-between gap-3">
                     <span
