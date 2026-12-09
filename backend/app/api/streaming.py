@@ -615,6 +615,49 @@ def _stamp_timestamps_forward_backward(messages, start_idx, all_message_ts):
                 break
 
 
+def _message_text(content):
+    """Flatten a message ``content`` value to plain text for matching."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for _part in content:
+            if isinstance(_part, dict):
+                _text = _part.get('text')
+                if isinstance(_text, str):
+                    parts.append(_text)
+            elif isinstance(_part, str):
+                parts.append(_part)
+        return '\n'.join(parts)
+    return '' if content is None else str(content)
+
+
+def _new_turn_start_index(messages, msg_text, fallback):
+    """Index of this turn's first message in the agent result list.
+
+    ``run_conversation()`` receives ``_sanitize_messages_for_api(s.messages)``
+    as its history, so the returned list can be shorter than ``s.messages``
+    (consecutive user rows are merged, orphaned tool rows are dropped).
+    Using ``len(s.messages)`` as the stamping boundary then starts past the
+    first new messages and shifts every collected timestamp onto the wrong
+    message.
+
+    Locate the turn's own user message instead: the newest user message whose
+    content contains *msg_text* (the SDK is called with
+    ``workspace_ctx + msg_text``).  A steer or other mid-turn user message is
+    newer but does not contain *msg_text*, so it is skipped.  Falls back to
+    *fallback* when the message cannot be found.
+    """
+    if msg_text:
+        for _idx in range(len(messages) - 1, -1, -1):
+            _m = messages[_idx]
+            if not isinstance(_m, dict) or _m.get('role') != 'user':
+                continue
+            if msg_text in _message_text(_m.get('content')):
+                return _idx
+    return fallback
+
+
 def _tag_attachments(messages, msg_text, attachments):
     """Tag the matching user message with attachment filenames."""
     if not attachments or not msg_text:
@@ -958,6 +1001,13 @@ def _drain_process_notifications_for_session(session, session_id):
             )
             _abandon_completion_delivery(event, claim)
             return
+
+        # This synthetic completion message is the turn's user message, so its
+        # display timestamp seed must be the delivery time.  The drain path
+        # bypasses _handle_chat_start, the only other writer of this field;
+        # leaving it stale makes the completion bubble (and anything stamped
+        # while the boundary is off) show the previous user turn's time.
+        session._pending_user_message_ts = time.time()
 
         try:
             # Normalize model — same logic as _handle_chat_start.
@@ -3104,9 +3154,21 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                 s._all_message_ts = _all_message_ts
 
                 # ── Step 1: post-process agent result ────────────────────
+                # The stamping boundary must be the turn's own user message in
+                # the returned list, not ``len(s.messages)``: the sanitized
+                # history the agent received can be shorter (consecutive user
+                # rows merged, orphaned tool rows dropped), so the pre-run
+                # length overshoots and shifts timestamps onto wrong messages.
+                # On cancel the list being post-processed is still the cached
+                # session list, so keep the positional boundary there.
+                _stamp_start_idx = _prev_msg_count
+                if not cancel_event.is_set():
+                    _stamp_start_idx = _new_turn_start_index(
+                        s.messages, msg_text, _prev_msg_count,
+                    )
                 _postprocess_messages(
                     s.messages,
-                    start_idx=_prev_msg_count,
+                    start_idx=_stamp_start_idx,
                     msg_text=msg_text,
                     attachments=attachments,
                     all_message_ts=_all_message_ts,
