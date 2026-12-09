@@ -1,0 +1,1341 @@
+"""GateAura panel backend.
+
+Read-only consumption of a GateAura service (MCP targets + probe events) plus
+local Hermes MCP install/uninstall.  GateAura is a management plane for
+agentgateway: its "install" writes agentgateway's target catalog, not Hermes
+config.  LeapAide therefore never calls GateAura's write endpoints; "install"
+means adding an entry to the active profile's ``mcp_servers`` map and reloading
+the local MCP runtime.
+
+The module owns:
+  * a small GateAura HTTP client (Admin Token -> UI session, or a direct token)
+  * a background poller and an in-memory snapshot pushed over the ``notify``
+    WebSocket channel
+  * a single-threaded action worker for install/uninstall
+  * a local JSONL audit of install/uninstall actions
+  * a read-only tool-call query against the active profile's ``state.db``
+
+All SDK imports are lazy: the backend pre-warms the SDK on its own schedule and
+concurrent imports are unsafe.
+
+See docs/architecture.md (ADR-001) for the read-only/install-into-Hermes
+decision this module implements.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import queue
+import re
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app.api.config import STATE_DIR
+from app.api.helpers import _sanitize_error, bad, j
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BASE_URL = "http://192.168.1.200:8790"
+DEFAULT_GATEWAY_PORT = 8788
+DEFAULT_GATEWAY_URL = "http://192.168.1.200:8788"
+TARGET_POLL_S = 5.0
+EVENT_POLL_S = 10.0
+HEALTH_PROBE_S = 5.0
+PUBLISH_S = 5.0
+MAX_BACKOFF_S = 30.0
+MAX_PROBE_EVENTS = 200
+MAX_ACTION_EVENTS = 200
+ACTION_EVENTS_PER_SERVER = 50
+ACTION_EVENT_LIMIT = 500
+AUDIT_MAX_BYTES = 1024 * 1024
+AUDIT_FILE = STATE_DIR / "gateaura_events.jsonl"
+GATEWAY_SERVER_NAME = "agent_bus"
+
+TARGET_ID_RE = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)*$")
+TRANSPORTS = ("mcp", "sse", "stdio", "openapi")
+TYPE_LABELS = {
+    "mcp": "Streamable HTTP",
+    "sse": "SSE",
+    "stdio": "stdio",
+    "openapi": "OpenAPI",
+    "unknown": "Unknown",
+}
+PROBE_SEVERITY = {
+    "threshold_reached": "warning",
+    "reaped": "warning",
+    "reap_failed": "error",
+}
+
+
+# ── Configuration ───────────────────────────────────────────────────────────
+
+
+def _env(name: str, default: str = "") -> str:
+    value = (os.getenv(name) or "").strip()
+    return value or default
+
+
+def base_url() -> str:
+    return _env("AGENT_BUS_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+
+
+def _token() -> str:
+    return _env("AGENT_BUS_TOKEN")
+
+
+def _direct_token() -> str:
+    token = _token()
+    return token if token.startswith(("lsb_", "uss_")) else ""
+
+
+def _admin_token() -> str:
+    token = _token()
+    return "" if token.startswith(("lsb_", "uss_")) else token
+
+
+def is_configured() -> bool:
+    return bool(_token())
+
+
+def _gateway_url() -> str:
+    raw = _env("AGENT_BUS_GATEWAY_BASE_URL")
+    if not raw:
+        # Default: same host as the Agent Bus API, gateway port 8788.
+        parts = urllib.parse.urlsplit(base_url())
+        host = parts.hostname
+        if host:
+            raw = f"{parts.scheme or 'http'}://{host}:{DEFAULT_GATEWAY_PORT}"
+        else:
+            raw = DEFAULT_GATEWAY_URL
+    raw = raw.rstrip("/")
+    if not raw.endswith("/mcp"):
+        raw = raw + "/mcp"
+    return raw
+
+
+def _gateway_host() -> str:
+    return _env("AGENT_BUS_GATEWAY_HOST")
+
+
+def gateway_entry() -> dict | None:
+    url = _gateway_url()
+    if not url:
+        return None
+    entry: dict = {"url": url}
+    host = _gateway_host()
+    if host:
+        entry["headers"] = {"Host": host}
+    return entry
+
+
+def _prepare_gateway_env() -> None:
+    """Make the Hermes MCP client bypass HTTP proxies for the gateway host.
+
+    The SDK's httpx client honours HTTP(S)_PROXY. A proxy in front of the LAN
+    gateway changes the source IP/Host and the gateway answers 401. NO_PROXY
+    must contain the exact host; httpx does not interpret CIDR entries.
+    """
+    url = _gateway_url()
+    if not url:
+        return
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        return
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key, "")
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if host not in parts:
+            parts.append(host)
+            os.environ[key] = ",".join(parts)
+
+
+def prepare() -> None:
+    _prepare_gateway_env()
+
+
+def _timeout() -> float:
+    try:
+        return max(1.0, float(os.getenv("AGENT_BUS_TIMEOUT_S", "5")))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def _now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _normalize_iso(value) -> str:
+    """Trim GPU-style nanosecond timestamps to millisecond precision.
+
+    GateAura emits RFC3339 timestamps with up to 9 fractional digits; JS Date
+    parsing is only specified for 3.  Non-timestamp input is returned as-is.
+    """
+    if value is None or value == "":
+        return ""
+    text = str(value).strip()
+    match = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?",
+        text,
+    )
+    if not match:
+        return text
+    frac = (match.group(2) or "")[:3].ljust(3, "0")
+    tz = match.group(3) or "Z"
+    return f"{match.group(1)}.{frac}{tz}"
+
+
+def _parse_iso_epoch(value) -> float:
+    if not value:
+        return 0.0
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Python's fromisoformat accepts at most 6 fractional digits.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+# ── GateAura HTTP client ────────────────────────────────────────────────────
+
+
+class GateAuraError(Exception):
+    """A GateAura request failed with a stable, UI-mappable code."""
+
+    def __init__(self, code: str, message: str = "", status: int | None = None):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+        self.status = status
+
+
+_auth_lock = threading.Lock()
+_session_token: str | None = None
+_session_expires_at: float = 0.0
+_login_block_until: float = 0.0
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    # The configured base URL is a LAN address; host proxy env vars must not
+    # intercept it (GateAura's own Go client deliberately ignores HTTP_PROXY).
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http_json(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    token: str | None = None,
+) -> dict:
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+        base_url() + path, data=data, headers=headers, method=method
+    )
+    try:
+        with _opener().open(request, timeout=_timeout()) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode("utf-8", "replace"))
+            error = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(error, dict):
+                detail = str(error.get("message") or error.get("code") or "")
+            elif isinstance(error, str):
+                detail = error
+        except Exception:
+            pass
+        if exc.code == 401:
+            raise GateAuraError("unauthorized", detail or "unauthorized", 401)
+        if exc.code == 429:
+            raise GateAuraError("rate_limited", detail or "rate limited", 429)
+        if exc.code == 404:
+            raise GateAuraError("not_found", detail or "not found", 404)
+        if exc.code in (502, 504) or 500 <= exc.code < 600:
+            raise GateAuraError("upstream", detail or f"upstream HTTP {exc.code}", exc.code)
+        raise GateAuraError("invalid_request", detail or f"HTTP {exc.code}", exc.code)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise GateAuraError("unreachable", str(reason))
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise GateAuraError("invalid_response", str(exc))
+    if not isinstance(parsed, dict):
+        raise GateAuraError("invalid_response", "expected a JSON object")
+    return parsed
+
+
+def _health_failure(exc: Exception) -> dict:
+    return {
+        "state": "failed",
+        "message": _sanitize_error(exc) or type(exc).__name__,
+        "checkedAt": _now_iso(),
+    }
+
+
+def _probe_endpoint(url: str) -> dict:
+    """HTTP-reachability probe for the Agent Bus and gateway URLs.
+
+    This deliberately stops at the HTTP layer.  The gateway's MCP endpoint
+    answers a plain GET with 4xx (no session / no session id), and an upstream
+    MCP target being down must not surface as a gateway failure; a failed
+    ``initialize`` is a target-level problem, not a URL-level one.
+    """
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json, text/event-stream"},
+            method="GET",
+        )
+    except Exception as exc:
+        return _health_failure(exc)
+    checked_at = _now_iso()
+    try:
+        with _opener().open(request, timeout=_timeout()) as response:
+            code = int(getattr(response, "status", 0) or 0)
+        if code >= 500:
+            return {"state": "failed", "message": f"HTTP {code}", "checkedAt": checked_at}
+        return {"state": "ok", "message": "", "checkedAt": checked_at}
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if exc.code >= 500:
+            return {
+                "state": "failed",
+                "message": f"HTTP {exc.code}",
+                "checkedAt": checked_at,
+            }
+        return {"state": "ok", "message": "", "checkedAt": checked_at}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return {
+            "state": "failed",
+            "message": str(reason) or type(exc).__name__,
+            "checkedAt": checked_at,
+        }
+    except Exception as exc:
+        # Protocol-level errors (bad status line, invalid URL pieces) must
+        # never kill the poller thread.
+        return _health_failure(exc)
+
+
+def _login_locked() -> str:
+    global _session_token, _session_expires_at, _login_block_until
+    now = time.time()
+    if now < _login_block_until:
+        raise GateAuraError("rate_limited", "login rate limited")
+    admin = _admin_token()
+    if not admin:
+        raise GateAuraError("not_configured", "AGENT_BUS_TOKEN is not set")
+    try:
+        data = _http_json("POST", "/api/v1/auth/login", {"token": admin})
+    except GateAuraError as exc:
+        if exc.code == "rate_limited":
+            _login_block_until = now + 60.0
+        raise
+    token = data.get("sessionToken")
+    if not token:
+        raise GateAuraError("invalid_response", "login response has no sessionToken")
+    _session_token = str(token)
+    _session_expires_at = _parse_iso_epoch(data.get("expiresAt"))
+    if _session_expires_at <= 0:
+        _session_expires_at = now + 3600.0
+    return _session_token
+
+
+def _auth_token() -> str:
+    direct = _direct_token()
+    if direct:
+        return direct
+    with _auth_lock:
+        now = time.time()
+        if _session_token and _session_expires_at - now > 300:
+            return _session_token
+        return _login_locked()
+
+
+def _drop_session() -> None:
+    global _session_token, _session_expires_at
+    with _auth_lock:
+        _session_token = None
+        _session_expires_at = 0.0
+
+
+def _api_json(method: str, path: str, payload: dict | None = None) -> dict:
+    token = _auth_token()
+    try:
+        return _http_json(method, path, payload, token=token)
+    except GateAuraError as exc:
+        if exc.code != "unauthorized" or _direct_token():
+            raise
+        # A UI session expired or was revoked; log in once and retry.
+        _drop_session()
+        token = _auth_token()
+        return _http_json(method, path, payload, token=token)
+
+
+# ── Target normalization ────────────────────────────────────────────────────
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _detect_transport(value: dict) -> str:
+    for transport in TRANSPORTS:
+        if transport in value:
+            return transport
+    return "unknown"
+
+
+def _transport_config(value: dict, transport: str) -> dict:
+    return _as_dict(value.get(transport))
+
+
+def _policies(value: dict) -> dict:
+    return _as_dict(value.get("policies"))
+
+
+def _header_set(value: dict) -> dict:
+    modifier = _as_dict(_policies(value).get("requestHeaderModifier"))
+    headers = modifier.get("set")
+    if not isinstance(headers, dict):
+        return {}
+    return {str(key): str(val) for key, val in headers.items()}
+
+
+def _build_url(value: dict, transport: str) -> str:
+    if transport not in ("mcp", "sse", "openapi"):
+        return ""
+    config = _transport_config(value, transport)
+    host = str(config.get("host") or "").strip()
+    if not host:
+        backend = config.get("backend")
+        return f"backend:{backend}" if backend else ""
+    raw = host if "://" in host else f"http://{host}"
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    netloc = parts.netloc
+    port = config.get("port")
+    if port not in (None, "", 0):
+        try:
+            has_port = parts.port is not None
+        except ValueError:
+            has_port = True
+        if not has_port:
+            netloc = f"{netloc}:{port}"
+    path = parts.path or ""
+    extra = str(config.get("path") or "").strip()
+    if extra:
+        path = (path.rstrip("/") if path.endswith("/") else path) + "/" + extra.lstrip("/")
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, path, parts.query, parts.fragment)
+    )
+
+
+def _display_endpoint(value: dict, transport: str) -> str:
+    if transport == "stdio":
+        return str(_transport_config(value, "stdio").get("cmd") or "")
+    if transport == "openapi":
+        return _build_url(value, transport) or str(
+            _transport_config(value, "openapi").get("schema") or ""
+        )
+    return _build_url(value, transport)
+
+
+def install_block_reason(value: dict, transport: str) -> str | None:
+    """Return a stable reason code when a target cannot be installed."""
+    if transport not in ("mcp", "sse"):
+        return "unsupported_type"
+    config = _transport_config(value, transport)
+    if not str(config.get("host") or "").strip():
+        return "backend_reference" if config.get("backend") else "no_url"
+    policies = _policies(value)
+    if policies.get("backendAuth") or policies.get("backendTLS"):
+        return "gateway_managed_auth"
+    return None
+
+
+def to_hermes_entry(value: dict, transport: str) -> dict:
+    """Translate a GateAura target value into a Hermes ``mcp_servers`` entry."""
+    entry: dict = {"url": _build_url(value, transport)}
+    if transport == "sse":
+        entry["transport"] = "sse"
+    headers = _header_set(value)
+    if headers:
+        entry["headers"] = headers
+    return entry
+
+
+def _normalize_server(item: dict) -> dict:
+    item = _as_dict(item)
+    value = _as_dict(item.get("value"))
+    server_id = str(item.get("id") or value.get("name") or "")
+    transport = _detect_transport(value)
+    probe = _as_dict(item.get("probe"))
+    return {
+        "id": server_id,
+        "type": transport,
+        "typeLabel": TYPE_LABELS.get(transport, "Unknown"),
+        "endpoint": _display_endpoint(value, transport),
+        "probe": {
+            "state": str(probe.get("state") or "unknown"),
+            "protocolEra": str(probe.get("protocolEra") or ""),
+            "lastCheckedAt": _normalize_iso(probe.get("lastCheckedAt")),
+            "consecutiveFailures": int(probe.get("consecutiveFailures") or 0),
+            "lastError": str(probe.get("lastError") or ""),
+            "reason": str(probe.get("reason") or ""),
+        },
+    }
+
+
+# ── Local state ─────────────────────────────────────────────────────────────
+
+_state_lock = threading.Lock()
+_targets: list = []
+_probe_events: list = []
+_targets_error: str | None = None
+_events_error: str | None = None
+_targets_fetched_at: str | None = None
+_events_fetched_at: str | None = None
+_last_snapshot_hash: str | None = None
+
+_gateway_lock = threading.Lock()
+_gateway_state: dict = {"state": "idle", "message": "", "ts": ""}
+_gateway_force_reload = False
+
+# URL-level health of the two configured endpoints.  Kept separate from the
+# gateway ensure state and from Hermes' MCP runtime status: an unreachable
+# upstream target behind the gateway is not a bus/gateway failure.
+_health_lock = threading.Lock()
+_health_state: dict = {
+    "bus": {"state": "unknown", "message": "", "checkedAt": ""},
+    "gateway": {"state": "unknown", "message": "", "checkedAt": ""},
+}
+
+_audit_lock = threading.Lock()
+_poller_thread: threading.Thread | None = None
+_poller_stop = threading.Event()
+_poller_wake = threading.Event()
+_action_thread: threading.Thread | None = None
+_action_queue: "queue.Queue[dict | None]" = queue.Queue()
+_action_stop = threading.Event()
+
+
+def _active_profile() -> str:
+    try:
+        from app.api.profiles import get_active_profile_name
+
+        return get_active_profile_name()
+    except Exception:
+        return "default"
+
+
+def _profile_entries() -> list[tuple[str, Path]]:
+    entries: list[tuple[str, Path]] = []
+    try:
+        from app.api.profiles import list_profiles_api
+
+        for profile in list_profiles_api():
+            path = profile.get("path")
+            if path:
+                entries.append((str(profile.get("name") or "default"), Path(str(path))))
+    except Exception:
+        pass
+    if not entries:
+        try:
+            from app.api.profiles import get_active_hermes_home
+
+            entries.append((_active_profile(), get_active_hermes_home()))
+        except Exception:
+            pass
+    return entries
+
+
+def _installed_names(home: Path) -> set[str]:
+    try:
+        import yaml
+
+        config_path = home / "config.yaml"
+        if not config_path.exists():
+            return set()
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return set()
+        servers = data.get("mcp_servers")
+        return set(servers.keys()) if isinstance(servers, dict) else set()
+    except Exception:
+        return set()
+
+
+def installed_by_profile() -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for name, home in _profile_entries():
+        result[name] = sorted(_installed_names(home))
+    return result
+
+
+def _hermes_status() -> dict[str, dict]:
+    try:
+        from tools.mcp_tool import get_mcp_status
+
+        rows = get_mcp_status() or []
+    except Exception:
+        return {}
+    status: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if not name:
+            continue
+        status[str(name)] = {
+            "status": str(row.get("status") or "unknown"),
+            "connected": bool(row.get("connected")),
+            "disabled": bool(row.get("disabled")),
+            "tools": int(row.get("tools") or 0),
+            "error": str(row.get("error") or ""),
+        }
+    return status
+
+
+# ── Action audit (JSONL) ────────────────────────────────────────────────────
+
+
+def _action_event(record: dict) -> dict:
+    action = str(record.get("action") or "")
+    phase = str(record.get("phase") or "")
+    if phase == "failed":
+        severity = "error"
+    elif phase == "succeeded":
+        severity = "success"
+    else:
+        severity = "info"
+    event_type = f"{action}_{phase}" if action and phase else (action or phase)
+    return {
+        "id": f"action:{record.get('id') or uuid.uuid4().hex}",
+        "serverId": str(record.get("serverId") or ""),
+        "source": "action",
+        "type": event_type,
+        "severity": severity,
+        "ts": _normalize_iso(record.get("ts")),
+        "detail": str(record.get("message") or ""),
+    }
+
+
+def _compact_audit_locked() -> None:
+    try:
+        if not AUDIT_FILE.exists() or AUDIT_FILE.stat().st_size <= AUDIT_MAX_BYTES:
+            return
+        lines = AUDIT_FILE.read_text(encoding="utf-8").splitlines()
+        keep = lines[-ACTION_EVENT_LIMIT:]
+        tmp = AUDIT_FILE.with_suffix(".jsonl.tmp")
+        tmp.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+        os.replace(tmp, AUDIT_FILE)
+    except Exception as exc:
+        logger.debug("gateaura audit compaction failed: %s", exc)
+
+
+def _append_audit(
+    server_id: str, profile: str, action: str, phase: str, message: str
+) -> None:
+    record = {
+        "id": uuid.uuid4().hex,
+        "ts": _now_iso(),
+        "serverId": server_id,
+        "profile": profile,
+        "action": action,
+        "phase": phase,
+        "message": message or "",
+    }
+    with _audit_lock:
+        try:
+            AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with AUDIT_FILE.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            _compact_audit_locked()
+        except Exception as exc:
+            logger.debug("gateaura audit write failed: %s", exc)
+
+
+def _read_audit_events() -> list[dict]:
+    with _audit_lock:
+        try:
+            if not AUDIT_FILE.exists():
+                return []
+            lines = AUDIT_FILE.read_text(encoding="utf-8").splitlines()[
+                -ACTION_EVENT_LIMIT:
+            ]
+        except Exception:
+            return []
+    records: list[dict] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    # Keep at most ACTION_EVENTS_PER_SERVER per server, newest first.
+    counts: dict[str, int] = {}
+    kept: list[dict] = []
+    for record in reversed(records):
+        server_id = str(record.get("serverId") or "")
+        if counts.get(server_id, 0) >= ACTION_EVENTS_PER_SERVER:
+            continue
+        counts[server_id] = counts.get(server_id, 0) + 1
+        kept.append(record)
+    kept.reverse()
+    return [_action_event(record) for record in kept]
+
+
+# ── Snapshot ────────────────────────────────────────────────────────────────
+
+
+def _probe_event(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    event_id = raw.get("id")
+    event_type = str(raw.get("type") or "")
+    return {
+        "id": f"probe:{event_id}" if event_id is not None else f"probe:{uuid.uuid4().hex}",
+        "serverId": str(raw.get("targetName") or ""),
+        "source": "probe",
+        "type": event_type,
+        "severity": PROBE_SEVERITY.get(event_type, "info"),
+        "ts": _normalize_iso(raw.get("createdAt")),
+        "detail": str(raw.get("detail") or ""),
+        "consecutiveFailures": int(raw.get("consecutiveFailures") or 0),
+    }
+
+
+def _refresh_health() -> None:
+    results: dict = {}
+    for name, resolve in (("bus", base_url), ("gateway", _gateway_url)):
+        try:
+            results[name] = _probe_endpoint(resolve())
+        except Exception as exc:
+            results[name] = _health_failure(exc)
+    with _health_lock:
+        _health_state.update(results)
+
+
+def _health_snapshot() -> dict:
+    with _health_lock:
+        snapshot = {
+            name: dict(value) for name, value in _health_state.items()
+        }
+    snapshot["bus"]["url"] = base_url()
+    snapshot["gateway"]["url"] = _gateway_url()
+    return snapshot
+
+
+def _gateway_snapshot() -> dict:
+    installed = installed_by_profile()
+    with _gateway_lock:
+        state = dict(_gateway_state)
+    status = _hermes_status().get(GATEWAY_SERVER_NAME)
+    url = _gateway_url()
+    return {
+        "configured": bool(url),
+        "serverName": GATEWAY_SERVER_NAME,
+        "url": url,
+        "host": _gateway_host(),
+        "installed": False,
+        "installedByProfile": {
+            name: GATEWAY_SERVER_NAME in names
+            for name, names in installed.items()
+        },
+        "state": str(state.get("state") or "idle"),
+        "message": str(state.get("message") or ""),
+        "hermesStatus": status,
+    }
+
+
+def _base_snapshot() -> dict:
+    with _state_lock:
+        targets = list(_targets)
+        probe_raw = list(_probe_events)
+        targets_error = _targets_error
+        events_error = _events_error
+        targets_fetched_at = _targets_fetched_at
+        events_fetched_at = _events_fetched_at
+
+    configured = is_configured()
+    if not configured:
+        targets_error = targets_error or "not_configured"
+        events_error = events_error or "not_configured"
+
+    servers = [_normalize_server(item) for item in targets]
+    gateway = _gateway_snapshot()
+
+    probe_events = [
+        event for event in (_probe_event(raw) for raw in probe_raw) if event
+    ][:MAX_PROBE_EVENTS]
+    action_events = _read_audit_events()[:MAX_ACTION_EVENTS]
+    events = sorted(
+        probe_events + action_events,
+        key=lambda event: (event.get("ts") or "", event.get("id") or ""),
+        reverse=True,
+    )
+
+    fetched_at = targets_fetched_at or events_fetched_at or _now_iso()
+    return {
+        "configured": configured,
+        "baseUrl": base_url(),
+        "profile": None,
+        "servers": servers,
+        "gateway": gateway,
+        "health": _health_snapshot(),
+        "events": events,
+        "sourceErrors": {"targets": targets_error, "events": events_error},
+        "fetchedAt": fetched_at,
+        "loading": configured and targets_fetched_at is None and targets_error is None,
+    }
+
+
+def get_snapshot(profile: str) -> dict:
+    snapshot = _base_snapshot()
+    snapshot["profile"] = profile
+    gateway = snapshot["gateway"]
+    gateway["installed"] = bool(
+        gateway.get("installedByProfile", {}).get(profile, False)
+    )
+    return snapshot
+
+
+def _publish_snapshot(force: bool = False) -> None:
+    global _last_snapshot_hash
+    snapshot = _base_snapshot()
+    digest = hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    with _state_lock:
+        if not force and digest == _last_snapshot_hash:
+            return
+        _last_snapshot_hash = digest
+    try:
+        from app.api.notify_stream import notify_stream
+
+        notify_stream.put("gateaura_snapshot", snapshot)
+    except Exception as exc:
+        logger.debug("gateaura snapshot publish failed: %s", exc)
+
+
+# ── Poller ──────────────────────────────────────────────────────────────────
+
+
+def wake_poller() -> None:
+    _poller_wake.set()
+
+
+def _fetch_targets() -> bool:
+    global _targets, _targets_error, _targets_fetched_at
+    try:
+        data = _api_json("GET", "/api/v1/mcp-targets")
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise GateAuraError("invalid_response", "missing items")
+        with _state_lock:
+            _targets = items
+            _targets_error = None
+            _targets_fetched_at = _now_iso()
+        return True
+    except GateAuraError as exc:
+        with _state_lock:
+            _targets_error = exc.code
+            _targets_fetched_at = _now_iso()
+        logger.debug("gateaura targets fetch failed: %s", exc.code)
+        return False
+
+
+def _fetch_events() -> bool:
+    global _probe_events, _events_error, _events_fetched_at
+    try:
+        data = _api_json("GET", "/api/v1/events?limit=200")
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise GateAuraError("invalid_response", "missing items")
+        with _state_lock:
+            _probe_events = items
+            _events_error = None
+            _events_fetched_at = _now_iso()
+        return True
+    except GateAuraError as exc:
+        with _state_lock:
+            _events_error = exc.code
+            _events_fetched_at = _now_iso()
+        logger.debug("gateaura events fetch failed: %s", exc.code)
+        return False
+
+
+def _poller_loop() -> None:
+    global _targets_error, _events_error, _targets_fetched_at
+
+    next_targets = 0.0
+    next_events = 0.0
+    next_health = 0.0
+    next_publish = 0.0
+    target_backoff = 0.0
+    event_backoff = 0.0
+    while not _poller_stop.is_set():
+        if _poller_wake.is_set():
+            _poller_wake.clear()
+            next_targets = 0.0
+            next_events = 0.0
+            next_health = 0.0
+        now = time.monotonic()
+
+        # URL health is independent of the token: the two endpoints can be
+        # reachable even before the panel is configured.
+        if now >= next_health:
+            _refresh_health()
+            next_health = time.monotonic() + HEALTH_PROBE_S
+            next_publish = 0.0
+
+        if not is_configured():
+            with _state_lock:
+                _targets_error = "not_configured"
+                _events_error = "not_configured"
+                _targets_fetched_at = _targets_fetched_at or _now_iso()
+            if now >= next_publish:
+                _publish_snapshot()
+                next_publish = now + PUBLISH_S
+            _poller_stop.wait(2.0)
+            continue
+
+        if now >= next_targets:
+            ok = _fetch_targets()
+            if ok:
+                target_backoff = 0.0
+                next_targets = time.monotonic() + TARGET_POLL_S
+            else:
+                target_backoff = min(
+                    MAX_BACKOFF_S,
+                    target_backoff * 2 if target_backoff else TARGET_POLL_S,
+                )
+                next_targets = time.monotonic() + target_backoff
+            next_publish = 0.0
+
+        if now >= next_events:
+            ok = _fetch_events()
+            if ok:
+                event_backoff = 0.0
+                next_events = time.monotonic() + EVENT_POLL_S
+            else:
+                event_backoff = min(
+                    MAX_BACKOFF_S,
+                    event_backoff * 2 if event_backoff else EVENT_POLL_S,
+                )
+                next_events = time.monotonic() + event_backoff
+            next_publish = 0.0
+
+        if time.monotonic() >= next_publish:
+            _publish_snapshot()
+            next_publish = time.monotonic() + PUBLISH_S
+
+        _poller_stop.wait(0.5)
+
+
+# ── Action worker ───────────────────────────────────────────────────────────
+
+
+def _set_gateway_state(state: str, message: str = "") -> None:
+    with _gateway_lock:
+        _gateway_state.update(
+            {"state": state, "message": message or "", "ts": _now_iso()}
+        )
+
+
+def _gateway_state_copy() -> dict:
+    with _gateway_lock:
+        return dict(_gateway_state)
+
+
+def _read_gateway_entry(home: Path) -> dict | None:
+    try:
+        import yaml
+
+        config_path = home / "config.yaml"
+        if not config_path.exists():
+            return None
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        servers = data.get("mcp_servers")
+        if not isinstance(servers, dict):
+            return None
+        entry = servers.get(GATEWAY_SERVER_NAME)
+        return entry if isinstance(entry, dict) else None
+    except Exception:
+        return None
+
+
+def _maybe_ensure_gateway(profile: str) -> None:
+    global _gateway_force_reload
+    entry = gateway_entry()
+    if entry is None:
+        return
+    force = _gateway_force_reload
+    _gateway_force_reload = False
+    state = _gateway_state_copy()
+    if state.get("state") in ("queued", "running"):
+        return
+    try:
+        from app.api.profiles import get_hermes_home_for_profile
+
+        home = get_hermes_home_for_profile(profile)
+    except Exception:
+        return
+    if _read_gateway_entry(home) == entry and not force:
+        if state.get("state") != "succeeded":
+            _set_gateway_state("succeeded", "already ensured")
+        return
+    if state.get("state") == "failed" and not force:
+        failed_at = _parse_iso_epoch(state.get("ts"))
+        if time.time() - failed_at < 30.0:
+            return
+    _set_gateway_state("queued", "")
+    _action_queue.put(
+        {
+            "kind": "ensure_gateway",
+            "profile": profile,
+            "home": str(home),
+            "force": force,
+        }
+    )
+
+
+def _evict_all_agents() -> None:
+    try:
+        from app.api.config import (
+            SESSION_AGENT_CACHE,
+            SESSION_AGENT_CACHE_LOCK,
+            _evict_session_agent,
+        )
+
+        with SESSION_AGENT_CACHE_LOCK:
+            session_ids = list(SESSION_AGENT_CACHE.keys())
+        for session_id in session_ids:
+            _evict_session_agent(session_id)
+    except Exception as exc:
+        logger.debug("gateaura agent eviction failed: %s", exc)
+
+
+def _reload_mcp_runtime() -> None:
+    from tools.mcp_tool import discover_mcp_tools, shutdown_mcp_servers
+
+    shutdown_mcp_servers()
+    discover_mcp_tools()
+
+
+def _run_ensure(job: dict) -> None:
+    profile = job["profile"]
+    home = Path(job["home"])
+    force = bool(job.get("force"))
+    _set_gateway_state("running", "")
+    try:
+        from app.api.profiles import clear_request_profile, set_request_profile
+
+        set_request_profile(profile)
+        try:
+            from hermes_constants import (
+                reset_hermes_home_override,
+                set_hermes_home_override,
+            )
+
+            token = set_hermes_home_override(home)
+            try:
+                entry = gateway_entry()
+                if entry is None:
+                    raise RuntimeError("AGENT_BUS_GATEWAY_BASE_URL is not set")
+                from hermes_cli.config import load_config
+                from hermes_cli.mcp_config import _replace_mcp_servers
+
+                config = load_config() or {}
+                current = config.get("mcp_servers") if isinstance(config, dict) else None
+                servers = dict(current) if isinstance(current, dict) else {}
+                matches = servers.get(GATEWAY_SERVER_NAME) == entry
+                if matches and not force:
+                    result = "already ensured"
+                else:
+                    if not matches:
+                        servers[GATEWAY_SERVER_NAME] = entry
+                        ok, issues = _replace_mcp_servers(servers)
+                        if not ok:
+                            raise RuntimeError(
+                                "; ".join(str(issue) for issue in issues[:3])
+                                or "validation failed"
+                            )
+                    from app.api.config import reload_config
+
+                    reload_config()
+                    _prepare_gateway_env()
+                    try:
+                        # The boot prewarm owns the MCP discovery flock;
+                        # shutting down mid-discovery cancels it and leaves
+                        # the SDK's server state stuck in "connecting".
+                        from app.api.prewarm import wait_for_mcp_discovery
+
+                        wait_for_mcp_discovery(120.0)
+                        _reload_mcp_runtime()
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"ensured, but MCP reload failed: {_sanitize_error(exc)}"
+                        )
+                    _evict_all_agents()
+                    result = "reloaded" if matches else "ensured"
+            finally:
+                reset_hermes_home_override(token)
+        finally:
+            clear_request_profile()
+        _set_gateway_state("succeeded", result)
+        _append_audit(
+            GATEWAY_SERVER_NAME, profile, "ensure", "succeeded", result
+        )
+    except Exception as exc:
+        message = _sanitize_error(exc) or type(exc).__name__
+        logger.warning("agent bus gateway ensure failed: %s", message)
+        _set_gateway_state("failed", message)
+        _append_audit(
+            GATEWAY_SERVER_NAME, profile, "ensure", "failed", message
+        )
+    finally:
+        _publish_snapshot(force=True)
+
+
+def _action_loop() -> None:
+    while not _action_stop.is_set():
+        try:
+            job = _action_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if job is None:
+            break
+        if job.get("kind") == "ensure_gateway":
+            _run_ensure(job)
+
+
+# ── Tool calls ──────────────────────────────────────────────────────────────
+
+
+def _tool_call_items(server_id: str, limit: int) -> list[dict]:
+    """Return recent tool calls for one target from the single agent_bus entry.
+
+    agentgateway multiplexes targets into one MCP server. When more than one
+    target is configured it prefixes tool names with "<target>_"; a single
+    target is usually unprefixed, so every gateway call belongs to it.
+    """
+    try:
+        from app.api.profiles import get_active_hermes_home
+
+        db_path = get_active_hermes_home() / "state.db"
+    except Exception:
+        return []
+    if not db_path.exists():
+        return []
+
+    with _state_lock:
+        target_count = len(_targets)
+    single_target = target_count <= 1
+
+    try:
+        from tools.mcp_tool import sanitize_mcp_name_component
+
+        safe_target = sanitize_mcp_name_component(server_id)
+    except Exception:
+        safe_target = re.sub(r"[^A-Za-z0-9_]", "_", server_id)
+
+    exact_owner: dict[str, str] = {}
+    try:
+        import tools.mcp_tool as mcp_tool
+
+        with mcp_tool._lock:
+            exact_owner = dict(getattr(mcp_tool, "_mcp_tool_server_names", {}) or {})
+    except Exception:
+        exact_owner = {}
+
+    try:
+        limit = max(1, min(int(limit), 100))
+    except (TypeError, ValueError):
+        limit = 30
+    fetch_limit = limit if single_target else min(200, limit * 4)
+
+    try:
+        connection = sqlite3.connect(
+            f"file:{db_path}?mode=ro", uri=True, timeout=2.0
+        )
+    except Exception:
+        return []
+    try:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT id, session_id, tool_name, substr(content, 1, 600) AS content, "
+            "timestamp FROM messages "
+            "WHERE active = 1 AND tool_name GLOB ? "
+            "ORDER BY timestamp DESC LIMIT ?",
+            (f"mcp__{GATEWAY_SERVER_NAME}__*", fetch_limit),
+        ).fetchall()
+    except Exception:
+        rows = []
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+    gateway_prefix = f"mcp__{GATEWAY_SERVER_NAME}__"
+    target_prefixes = (f"{server_id}_", f"{safe_target}_")
+    items: list[dict] = []
+    for row in rows:
+        tool_name = str(row["tool_name"] or "")
+        owner = exact_owner.get(tool_name)
+        if owner is not None and owner != GATEWAY_SERVER_NAME:
+            continue
+        if not single_target:
+            suffix = (
+                tool_name[len(gateway_prefix):]
+                if tool_name.startswith(gateway_prefix)
+                else tool_name
+            )
+            if not any(suffix.startswith(prefix) for prefix in target_prefixes):
+                continue
+        content = row["content"] or ""
+        preview = re.sub(r"\s+", " ", str(content)).strip()[:160]
+        items.append(
+            {
+                "id": int(row["id"]),
+                "sessionId": str(row["session_id"] or ""),
+                "toolName": tool_name,
+                "ts": float(row["timestamp"] or 0),
+                "preview": preview,
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
+# ── Lifecycle ───────────────────────────────────────────────────────────────
+
+
+def start() -> None:
+    global _poller_thread, _action_thread
+    _prepare_gateway_env()
+    # Drop a stale sentinel left by a previous stop() in the same process.
+    while True:
+        try:
+            _action_queue.get_nowait()
+        except queue.Empty:
+            break
+    if _poller_thread is None or not _poller_thread.is_alive():
+        _poller_stop.clear()
+        _poller_thread = threading.Thread(
+            target=_poller_loop, name="gateaura-poller", daemon=True
+        )
+        _poller_thread.start()
+    if _action_thread is None or not _action_thread.is_alive():
+        _action_stop.clear()
+        _action_thread = threading.Thread(
+            target=_action_loop, name="gateaura-actions", daemon=True
+        )
+        _action_thread.start()
+
+
+def stop() -> None:
+    _poller_stop.set()
+    _poller_wake.set()
+    poller = _poller_thread
+    if poller is not None:
+        poller.join(timeout=5)
+    _action_stop.set()
+    _action_queue.put(None)
+    worker = _action_thread
+    if worker is not None:
+        worker.join(timeout=5)
+
+
+# ── HTTP routes ─────────────────────────────────────────────────────────────
+
+_TOOL_CALLS_RE = re.compile(r"^/api/gateaura/servers/([^/]+)/tool-calls$")
+
+
+def handle_get(handler, parsed) -> bool:
+    path = parsed.path
+    if path == "/api/gateaura/snapshot":
+        profile = _active_profile()
+        _maybe_ensure_gateway(profile)
+        snapshot = get_snapshot(profile)
+        if snapshot.get("loading") and is_configured():
+            wake_poller()
+        return j(handler, snapshot)
+
+    match = _TOOL_CALLS_RE.fullmatch(path)
+    if match:
+        server_id = urllib.parse.unquote(match.group(1))
+        if not TARGET_ID_RE.fullmatch(server_id):
+            return bad(handler, "invalid server id")
+        query = urllib.parse.parse_qs(parsed.query or "")
+        try:
+            limit = int((query.get("limit") or ["30"])[0])
+        except (TypeError, ValueError):
+            limit = 30
+        profile = _active_profile()
+        installed = GATEWAY_SERVER_NAME in set(
+            installed_by_profile().get(profile, [])
+        )
+        return j(
+            handler,
+            {
+                "serverId": server_id,
+                "installed": installed,
+                "items": _tool_call_items(server_id, limit) if installed else [],
+            },
+        )
+
+    if path.startswith("/api/gateaura/"):
+        return bad(handler, "not found", 404)
+    return False
+
+
+def handle_post(handler, parsed) -> bool:
+    global _gateway_force_reload
+    path = parsed.path
+    if path == "/api/gateaura/refresh":
+        _gateway_force_reload = True
+        _set_gateway_state("idle", "")
+        wake_poller()
+        return j(handler, {"status": "accepted"}, status=202)
+
+    if path.startswith("/api/gateaura/"):
+        return j(handler, {"error": "not found"}, status=404)
+    return False

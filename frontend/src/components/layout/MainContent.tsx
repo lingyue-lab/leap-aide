@@ -9,10 +9,13 @@ import { useMemoryStore } from '@/stores/useMemoryStore';
 import { useTerminalStore } from '@/stores/useTerminalStore';
 import { useBrowserDesktopStore } from '@/stores/useBrowserDesktopStore';
 import { useSettingsTabStore } from '@/stores/useSettingsTabStore';
+import { useGateAuraStore } from '@/stores/useGateAuraStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useModelsStore } from '@/stores/useModelsStore';
 import SkillDetail from '@/components/skills/SkillDetail';
 import SkillForm from '@/components/skills/SkillForm';
+import GateAuraDetail from '@/components/gateaura/GateAuraDetail';
+import GateAuraOverview from '@/components/gateaura/GateAuraOverview';
 import TaskDetail from '@/components/tasks/TaskDetail';
 import TaskForm from '@/components/tasks/TaskForm';
 import MemoryDetail from '@/components/memory/MemoryDetail';
@@ -224,6 +227,9 @@ function NonTerminalContent({
   const setShowNewSkillForm = useSkillStore((s) => s.setShowNewSkillForm);
   const skillsTabActive = useSkillStore((s) => s.skillsTabActive);
 
+  const gateauraTabActive = useGateAuraStore((s) => s.gateauraTabActive);
+  const selectedGateAuraServerId = useGateAuraStore((s) => s.selectedServerId);
+
   const tasksTabActive = useCronStore((s) => s.tasksTabActive);
   const selectedJob = useCronStore((s) => s.selectedJob);
   const showNewJobForm = useCronStore((s) => s.showNewJobForm);
@@ -256,6 +262,7 @@ function NonTerminalContent({
     const isChatView =
       !settingsTabActive &&
       !skillsTabActive &&
+      !gateauraTabActive &&
       !memoryTabActive &&
       !workspacesTabActive;
     const isTasksView = tasksTabActive;
@@ -277,6 +284,7 @@ function NonTerminalContent({
   }, [
     settingsTabActive,
     skillsTabActive,
+    gateauraTabActive,
     memoryTabActive,
     workspacesTabActive,
     tasksTabActive,
@@ -329,6 +337,9 @@ function NonTerminalContent({
   if (workspacesTabActive && currentWorkspace) {
     return <WorkspaceDetail />;
   }
+  if (gateauraTabActive && selectedGateAuraServerId) {
+    return <GateAuraDetail />;
+  }
   if (settingsTabActive) {
     return <SettingsDetail />;
   }
@@ -345,6 +356,9 @@ function NonTerminalContent({
   }
   if (workspacesTabActive) {
     return <EmptyState hintsKey="empty.workspaces_hints">{WORKSPACE_ICON}</EmptyState>;
+  }
+  if (gateauraTabActive) {
+    return <GateAuraOverview />;
   }
 
   // ── Welcome state: pendingNewSession is a local-only placeholder; no topbar,

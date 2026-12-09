@@ -60,6 +60,6 @@
 /leapaide-architecture-guide/architecture-decision-records-adr:
   en: 32e7c9eb31529388
   zh: 8576cef337afced8
-/leapaide-architecture-guide/architecture-decision-records-adr/adr-001-example:
-  en: f0c1cb4e934b88c8
-  zh: c06e01c75a52c04a
+/leapaide-architecture-guide/architecture-decision-records-adr/adr-001-agent-bus-panel-read-only-catalog-over-a-single-agentgateway-connection:
+  en: 846148b20e4b0f9d
+  zh: 6b0210b64e908846

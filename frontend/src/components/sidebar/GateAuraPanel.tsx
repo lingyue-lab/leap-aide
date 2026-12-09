@@ -1,0 +1,137 @@
+import { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import CustomScrollbar from '@/components/common/CustomScrollbar';
+import { Icon } from '@/components/common/Icons';
+import LoadingSpinner from '@/components/common/LoadingSpinner';
+import {
+  probeLabelKey,
+  probeTone,
+  toneColor,
+} from '@/components/gateaura/GateAuraBadges';
+import { useGateAuraStore } from '@/stores/useGateAuraStore';
+import type { GateAuraServer } from '@/types';
+
+function ServerProbeStatus({ server }: { server: GateAuraServer }) {
+  const { t } = useTranslation('common');
+  const tone = probeTone(server.probe.state);
+  const color = toneColor(tone);
+  const label = String(
+    t(probeLabelKey(server.probe.state), { defaultValue: server.probe.state }),
+  );
+  return (
+    <span
+      className="flex items-center gap-1 flex-none text-sm"
+      style={{ color }}
+      title={server.probe.lastError || label}
+    >
+      <span
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: '50%',
+          background: color,
+          flex: 'none',
+        }}
+      />
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
+/**
+ * Sidebar target catalog only.
+ *
+ * Agent Bus overall status (the two URLs and the local gateway entry) lives
+ * in the main-area overview; per-target probe health is the status column
+ * here, next to each target.
+ */
+export default function GateAuraPanel() {
+  const { t } = useTranslation('common');
+  const servers = useGateAuraStore((s) => s.servers);
+  const selectedServerId = useGateAuraStore((s) => s.selectedServerId);
+  const selectServer = useGateAuraStore((s) => s.selectServer);
+  const loading = useGateAuraStore((s) => s.loading);
+  const refresh = useGateAuraStore((s) => s.refresh);
+
+  const [expanded, setExpanded] = useState({ mcp: true, a2a: false });
+
+  const sortedServers = useMemo(
+    () => [...servers].sort((a, b) => a.id.localeCompare(b.id)),
+    [servers],
+  );
+
+  return (
+    <div className="flex flex-col flex-1 overflow-hidden">
+      <div className="sidebar-header">
+        <span className="sidebar-header-title">{t('tabs.gateaura')}</span>
+        <div className="sidebar-header-actions">
+          <button
+            className="icon-btn"
+            onClick={() => void refresh()}
+            title={String(t('gateaura.refresh'))}
+          >
+            <Icon name="refresh" size={18} />
+          </button>
+        </div>
+      </div>
+
+      <CustomScrollbar className="flex-1">
+        {loading && servers.length === 0 && (
+          <div className="flex items-center justify-center py-6">
+            <LoadingSpinner mode="inline" />
+          </div>
+        )}
+
+        <div
+          className={`sidebar-items-group-header${expanded.mcp ? '' : ' collapsed'}`}
+          onClick={() => setExpanded((state) => ({ ...state, mcp: !state.mcp }))}
+        >
+          <Icon name="keyboard_arrow_down" size={14} className="sidebar-items-group-caret" />
+          <span className="sidebar-items-group-label">MCP</span>
+          <span className="sidebar-items-group-count">{servers.length}</span>
+        </div>
+
+        {expanded.mcp && sortedServers.map((server) => (
+          <div
+            key={server.id}
+            className={`sidebar-item${selectedServerId === server.id ? ' active' : ''}`}
+            onClick={() => selectServer(server.id)}
+          >
+            <div className="sidebar-item-text">
+              <div className="sidebar-item-title-row">
+                <span className="sidebar-item-title">{server.id}</span>
+              </div>
+              <div className="text-sm text-[var(--muted)] mt-0.5 truncate">
+                {server.typeLabel}
+              </div>
+            </div>
+            <ServerProbeStatus server={server} />
+          </div>
+        ))}
+
+        {expanded.mcp && !loading && servers.length === 0 && (
+          <div className="p-3 text-sm text-[var(--muted)] text-center italic">
+            {String(t('gateaura.no_servers'))}
+          </div>
+        )}
+
+        <div
+          className={`sidebar-items-group-header${expanded.a2a ? '' : ' collapsed'}`}
+          onClick={() => setExpanded((state) => ({ ...state, a2a: !state.a2a }))}
+        >
+          <Icon name="keyboard_arrow_down" size={14} className="sidebar-items-group-caret" />
+          <span className="sidebar-items-group-label">
+            {String(t('gateaura.a2a_agents'))}
+          </span>
+          <span className="sidebar-items-group-count">0</span>
+        </div>
+
+        {expanded.a2a && (
+          <div className="p-3 text-sm text-[var(--muted)] text-center italic">
+            {String(t('gateaura.a2a_empty'))}
+          </div>
+        )}
+      </CustomScrollbar>
+    </div>
+  );
+}

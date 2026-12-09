@@ -49,6 +49,12 @@ services:
       # outputs. 600s matches the SDK's own reasoning-model floor.
       - HERMES_API_CALL_STALE_TIMEOUT=600
       - HERMES_WEBUI_PASSWORD=lingyue-lab
+      # Agent Bus (GateAura) integration. Leave empty to disable.
+      - AGENT_BUS_BASE_URL=${AGENT_BUS_BASE_URL:-}
+      - AGENT_BUS_TOKEN=${AGENT_BUS_TOKEN:-}
+      - AGENT_BUS_GATEWAY_BASE_URL=${AGENT_BUS_GATEWAY_BASE_URL:-}
+      - AGENT_BUS_GATEWAY_HOST=${AGENT_BUS_GATEWAY_HOST:-}
+      - AGENT_BUS_TIMEOUT_S=${AGENT_BUS_TIMEOUT_S:-}
       - HERMES_WEBUI_DEFAULT_WORKSPACE=/workspaces
       # GitHub CLI token for the `gh` binary shipped in the image. Empty =
       # the agent falls back to the credentials written by `gh auth login`

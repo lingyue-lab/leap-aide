@@ -303,7 +303,7 @@ WebUI 展示的每个模型都以 `@provider:model` 标识。provider 段按**�
 
 每条记录一个历史决策及其当前状态。
 
-### ADR-001：示例
-- **决策：** 待补充
-- **理由：** 待补充
-- **状态：** 待补充
+### ADR-001：Agent Bus 面板：单 agentgateway 连接上的只读目录
+- **决策：** Agent Bus 面板（由 GateAura 支撑）通过 LeapAide 后端代理读取 GateAura REST API 的 MCP target 与探测状态，并探测 Agent Bus API 与网关 `/mcp` 的 URL 可达性。网关 URL 默认取 Agent Bus API 主机的 `8788` 端口，可用 `AGENT_BUS_GATEWAY_BASE_URL` 覆盖。LeapAide 幂等确保当前 Hermes profile 的 `mcp_servers` 中存在唯一的 `agent_bus` 条目，指向 agentgateway 的 `/mcp` 端点，然后重新加载本地 MCP 运行时。可选的 `AGENT_BUS_GATEWAY_HOST` 为不会按 target 重写 Host 的 gateway 提供固定 Host 头。Target 是只读目录条目，不提供 per-target 安装或卸载。LeapAide 从不调用 GateAura 的 target 写接口。面板的网关状态只报告 `AGENT_BUS_BASE_URL` 与网关 URL 的 HTTP 可达性；单个 target 的 MCP 健康来自 GateAura 的探测状态并显示在 target 列表中，因此某个上游 target 不可用不会把 BUS 或 GATEWAY 本身标记为失败。
+- **理由：** agentgateway 把多个 target 多路复用在一个 MCP 端点之后，per-target 的 Hermes 条目要么绕过网关，要么重复同一套聚合工具。单一受管网关条目把上游凭据与策略留在网关，让 Hermes 看到全部目录 target，并让面板保持只读。该 entry 在首次激活面板时幂等 ensure，且不会自动移除。
+- **状态：** 已接受（2026-12-04）。

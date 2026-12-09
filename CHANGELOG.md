@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Agent Bus panel** — a new sidebar destination lists the MCP targets registered in a GateAura service, shows each target's probe status and recent local tool calls, and connects Hermes to agentgateway through one auto-ensured `agent_bus` MCP entry. The main area reports the Agent Bus API and gateway URL health together with the managed gateway entry. GateAura is read-only: the gateway entry is written to the local `mcp_servers` configuration and the MCP runtime is reloaded once on the first panel activation, so every catalog target becomes usable through the gateway without editing `config.yaml` by hand.
 - **Live token count on collapsed chat cards** — while a reply is streaming, the reasoning card now shows a live token count ("`42 toks`") next to the chevron, so you can tell the agent is still working without expanding the card. The number is counted in the browser from the reasoning text as it arrives, so it moves in step with what you see, and it disappears the moment the reasoning ends — when the answer starts or a tool is called — rather than lingering. It belongs to the message it describes, so it never appears on another message. Tool cards deliberately show no number: tool output arrives in one shot, so there is nothing to watch grow. It is an approximation, not the provider's exact usage: the provider only reports exact token counts on the final chunk of a stream. The count also disappears as soon as the reply is done.
 
 ### Changed

@@ -556,9 +556,21 @@ def main() -> None:
 
         # ── Pre-warm imports (sync) + expensive caches (background) ──
         if not _shutdown_requested.is_set():
+            try:
+                from app.api.gateaura import prepare as prepare_gateaura
+                prepare_gateaura()
+            except Exception as e:
+                logger.warning('Agent Bus env preparation failed: %s', e)
             _prewarm()
             from app.api.prewarm import mark_server_ready
             mark_server_ready()
+            # Start after readiness so a slow Agent Bus import or poll can
+            # never delay the /health gate or the test server's boot.
+            try:
+                from app.api.gateaura import start as start_gateaura
+                start_gateaura()
+            except Exception as e:
+                logger.warning('Agent Bus panel disabled: %s', e)
             total_time = round(time.monotonic() - _t0, 2)
             logger.info('Startup:   %ss', total_time)
             logger.info('Log level: %s', _log_level)
@@ -600,14 +612,21 @@ def main() -> None:
         except Exception:
             pass
 
-        # 4. Shutdown MCP server connections
+        # 4. Stop the GateAura poller and action worker before MCP shutdown
+        try:
+            from app.api.gateaura import stop as stop_gateaura
+            stop_gateaura()
+        except Exception:
+            pass
+
+        # 5. Shutdown MCP server connections
         try:
             from tools.mcp_tool import shutdown_mcp_servers
             shutdown_mcp_servers()
         except Exception:
             pass
 
-        # 5. Clear agent cache
+        # 6. Clear agent cache
         try:
             from app.api.streaming import SESSION_AGENT_CACHE, SESSION_AGENT_LOCKS
             SESSION_AGENT_CACHE.clear()
@@ -615,7 +634,7 @@ def main() -> None:
         except Exception:
             pass
 
-        # 6. Close SessionDB connection
+        # 7. Close SessionDB connection
         try:
             from app.api.models import _close_session_db
             _close_session_db()
