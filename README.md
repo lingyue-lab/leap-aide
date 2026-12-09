@@ -65,6 +65,7 @@ As everyone knows, production IT systems depend on a great deal of infrastructur
 - Create and browse Workspaces; if a Workspace is a git directory, recent git history can be shown.
 - Web Shell support.
 - Dark/Light appearance switching.
+- **Agent Bus panel:** browse the MCP targets managed by a GateAura service, inspect each target's probe status and recent local tool calls, and connect Hermes to agentgateway through one auto-ensured `agent_bus` MCP entry. The main area shows the Agent Bus API and gateway URL health and the managed gateway entry; targets are read-only catalog entries. Configure it with `AGENT_BUS_BASE_URL` and `AGENT_BUS_TOKEN` (a GateAura Admin Token, or a direct Management/UI session token such as `lsb_...`/`uss_...`). The gateway URL defaults to the same host on port `8788`; override it with `AGENT_BUS_GATEWAY_BASE_URL` if needed. `AGENT_BUS_GATEWAY_HOST` is an optional fixed-Host fallback for gateways that do not rewrite the Host per target; `AGENT_BUS_TIMEOUT_S` is optional.
 
 ---
 

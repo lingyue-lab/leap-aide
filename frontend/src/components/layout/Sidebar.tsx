@@ -2,6 +2,7 @@ import NavTabs from '@/components/sidebar/NavTabs';
 import SessionList from '@/components/sidebar/SessionList';
 import TasksPanel from '@/components/sidebar/TasksPanel';
 import SkillsPanel from '@/components/sidebar/SkillsPanel';
+import GateAuraPanel from '@/components/sidebar/GateAuraPanel';
 import MemoryPanel from '@/components/sidebar/MemoryPanel';
 import WorkspacesPanel from '@/components/sidebar/WorkspacesPanel';
 import TerminalPanel from '@/components/sidebar/TerminalPanel';
@@ -74,6 +75,10 @@ export default function Sidebar({ width = 300, onResizeStart }: SidebarProps) {
 
             <div className={`panel-view ${activePanel === 'skills' ? 'active' : ''}`} id="panelSkills">
               <SkillsPanel isActive={activePanel === 'skills'} />
+            </div>
+
+            <div className={`panel-view ${activePanel === 'gateaura' ? 'active' : ''}`} id="panelGateAura">
+              <GateAuraPanel />
             </div>
 
             <div className={`panel-view ${activePanel === 'memory' ? 'active' : ''}`} id="panelMemory">

@@ -130,6 +130,14 @@ CI 在每个触及双语配对的 PR 上运行 `--check-all`、`--check-tree doc
 - **终端面板**: 打开终端面板，跑一条简单命令（`echo hi`）。
 - **主题与语言**: 在设置里切换主题（system / dark / light）与语言（English / 简体中文）, 刷新后两者都应保持。
 
+### Agent Bus 面板
+
+- **导航与分组**: Agent Bus tab 位于技能之后。侧边栏显示 `MCP` 分组（默认展开，带数量）、每个 target 的探测状态，以及 `A2A agents` 分组（默认折叠，数量 0）；展开 A2A 显示“即将支持”。Agent Bus 的整体状态在主区域 Overview 中，不在侧边栏。
+- **Overview 与健康**: 未选择 target 时，主区域展示整体状态、Agent Bus API URL 健康、网关 `/mcp` URL 健康、受管的 `agent_bus` 条目状态、当前 profile，以及失败时的 Retry。
+- **网关连接**: 设置 `AGENT_BUS_BASE_URL` 与 `AGENT_BUS_TOKEN` 后，打开面板会幂等 ensure 当前 Hermes profile 中唯一的 `agent_bus` 条目，指向 gateway 的 `/mcp`；网关 URL 默认取同一主机的 `8788` 端口，可用 `AGENT_BUS_GATEWAY_BASE_URL` 覆盖。`AGENT_BUS_GATEWAY_HOST` 只是固定 Host 回退项，仅当 gateway 不会按 target 重写 Host 时需要。面板没有 per-target 的安装/卸载按钮。
+- **只读详情**: 选择 target 后以卡片展示名称、类型、上游端点、网关端点、探测状态、协议代际、最近检查、失败次数与错误/原因；任一 URL 失败时显示健康提示。最近工具调用从唯一的 `agent_bus` 条目中按 target 的工具名前缀过滤，并以可折叠卡片展示（已解开 untrusted-result 包装）。展开后分为输入参数与输出两栏；不再有最近事件区块。
+- **错误态**: 未设置 GateAura token 时 Overview 显示未配置提示；GateAura 不可达时保留上次快照并提供重试；token 无效时显示未授权消息，而不是跳转到浏览器登录页。URL 或网关设置失败时在 Overview/健康提示中展示并提供重试。
+
 ### 设置
 
 - **设置持久化**: 改一个设置，刷新，确认保留。

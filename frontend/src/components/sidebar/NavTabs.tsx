@@ -6,6 +6,7 @@ import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { useTerminalStore } from '@/stores/useTerminalStore';
 import { getBrowserDesktopStatus, useBrowserDesktopStore } from '@/stores/useBrowserDesktopStore';
 import { useSettingsTabStore } from '@/stores/useSettingsTabStore';
+import { useGateAuraStore } from '@/stores/useGateAuraStore';
 import { useSessionStore } from '@/stores/useSessionStore';
 import { markSessionSeen } from '@/utils/sessionSeen';
 import { gateProviders } from '@/utils/providersGate';
@@ -40,6 +41,7 @@ export default function NavTabs({ activePanel, onPanelChange }: NavTabsProps) {
   const setBrowserDesktopActive = useBrowserDesktopStore((s) => s.setBrowserDesktopActive);
   const desktopInfo = useBrowserDesktopStore((s) => s.info);
   const setSettingsTabActive = useSettingsTabStore((s) => s.setSettingsTabActive);
+  const setGateAuraTabActive = useGateAuraStore((s) => s.setGateAuraTabActive);
 
   // M3 badge on the Desktop destination: surface degraded/stopped desktops
   // even while another panel is open (BrowserDesktopView polls the store).
@@ -78,6 +80,12 @@ export default function NavTabs({ activePanel, onPanelChange }: NavTabsProps) {
       labelKey: 'tabs.skills',
       titleKey: 'tabs.skills_title',
       icon: 'layers',
+    },
+    {
+      panel: 'gateaura',
+      labelKey: 'tabs.gateaura',
+      titleKey: 'tabs.gateaura_title',
+      icon: 'hub',
     },
     {
       panel: 'memory',
@@ -127,6 +135,8 @@ export default function NavTabs({ activePanel, onPanelChange }: NavTabsProps) {
       setSkillsTabActive(true);
     } else if (panel === 'tasks') {
       setTasksTabActive(true);
+    } else if (panel === 'gateaura') {
+      setGateAuraTabActive(true);
     } else if (panel === 'memory') {
       setMemoryTabActive(true);
     } else if (panel === 'workspaces') {

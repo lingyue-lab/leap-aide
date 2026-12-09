@@ -18,6 +18,7 @@ title: 更新日志
 
 ### Added
 
+- **Agent Bus 面板** —— 侧边栏新增入口，列出 GateAura 服务中注册的 MCP target，展示每个 target 的探测状态与本地最近工具调用，并通过自动 ensure 的 `agent_bus` MCP 条目把 Hermes 连接到 agentgateway。主区域展示 Agent Bus API 与网关 URL 的健康状态以及受管网关条目。GateAura 侧只读：网关条目写入本地 `mcp_servers` 配置，并在首次激活面板时重新加载一次 MCP 运行时，因此全部目录 target 无需手动编辑 `config.yaml` 即可经由网关使用。
 - **折叠卡片上的实时 Token 计数** —— 回复流式生成期间，reasoning 卡片会在 chevron 旁边显示实时 token 数（"`42 toks`"），不用展开卡片也能看出 agent 还在干活。这个数字由浏览器按实时收到的 reasoning 文本统计，因此与所见同步，并且在 reasoning 一结束就立刻消失——正文开始或模型调用工具时——而不是一直挂着。它属于它所描述的那条消息，因此不会显示到别的消息上。tool 卡片则有意不显示任何数字：工具输出是一次性到达的，没有可观察的增长过程。它是近似值，不是服务商侧的精确用量：服务商只在一轮流的最后一个 chunk 上给出精确 token 数。回复一结束，数字也会消失。
 
 ### Changed

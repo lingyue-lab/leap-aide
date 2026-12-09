@@ -107,7 +107,7 @@ export interface MaterialIconProps extends IconProps {
 // consistent: filled Material Symbols Rounded glyphs sized via `font-size`,
 // with the FILL axis driven by the `fill` prop (0 = outlined, 1 = filled).
 //
-// The font is subsetted to just these 9 ligatures (~240 KB vs ~5 MB
+// The font is subsetted to just these 10 ligatures (~300 KB vs ~5 MB
 // upstream) — see frontend/scripts/subset-material-icons.sh. Keep this set and the
 // LIGATURES list in that script in sync.
 
@@ -152,6 +152,7 @@ const MATERIAL_FONT_ICONS = new Set([
   'psychology',
   'calendar_month',
   'layers',
+  'hub',
   'folder_open',
   'terminal_2',
   'desktop_windows',
@@ -244,6 +245,7 @@ const KNOWN_ICONS: Record<string, React.ComponentType<any>> = {
   // Marker / state
   keep: Pin,
   layers: makeMaterialIcon('layers'),
+  hub: makeMaterialIcon('hub'),
   lightbulb: Lightbulb,
 
   // Misc fallbacks for future LLM-injected names

@@ -3,17 +3,19 @@
 @tailwind utilities;
 
 /* ── Material Symbols Rounded (subset font for sidebar nav icons) ──
-   The full font is ~5 MB; we ship only the 9 ligatures used by the
-   sidebar nav (Chat, Memory, Tasks, Skills, Workspaces, Terminal,
+   The full font is ~5 MB; we ship only the 10 ligatures used by the
+   sidebar nav (Chat, Memory, Tasks, Skills, GateAura, Workspaces, Terminal,
    Browser Desktop).
    Regenerate via `bash frontend/scripts/subset-material-icons.sh` if the icon
-   set changes. See Icons.tsx `MATERIAL_FONT_ICONS` for the active list. */
+   set changes. Bump the ?v= query below whenever the ligature set changes so
+   browsers discard the previous subset. See Icons.tsx `MATERIAL_FONT_ICONS`
+   for the active list. */
 @font-face {
   font-family: "Material Symbols Rounded";
   font-style: normal;
   font-weight: 100 700;
   font-display: swap;
-  src: url("/assets/material-symbols-rounded-subset.woff2") format("woff2");
+  src: url("/assets/material-symbols-rounded-subset.woff2?v=10") format("woff2");
 }
 
 /* Base class applied by <MaterialFontIcon>. The ligatures (e.g. "calendar_month")

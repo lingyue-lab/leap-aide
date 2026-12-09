@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regenerate the subsetted Material Symbols Rounded font used by the sidebar
-# nav icons. The full font is ~5 MB; we ship only the 9 ligatures used by
-# Chat / Memory / Tasks / Skills / Workspaces / Terminal / Browser Desktop,
-# yielding ~180 KB.
+# nav icons. The full font is ~5 MB; we ship only the 10 ligatures used by
+# Chat / Memory / Tasks / Skills / GateAura / Workspaces / Terminal /
+# Browser Desktop, yielding ~180 KB.
 #
 # Prereq: `pip install fonttools brotli` (the fontTools.subset module must be
 # importable by `python3`).
@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-LIGATURES="calendar_monthlayersfolder_openterminalsupport_agentpsychologysettingslogoutdesktop_windows"
+LIGATURES="calendar_monthlayersfolder_openterminalsupport_agentpsychologysettingslogoutdesktop_windowshub"
 
 # Resolve repo root (this script lives in <repo>/frontend/scripts/).
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
