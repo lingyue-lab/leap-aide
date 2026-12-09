@@ -1148,6 +1148,89 @@ def _action_loop() -> None:
 # ── Tool calls ──────────────────────────────────────────────────────────────
 
 
+_UNTRUSTED_OPEN_RE = re.compile(r"<untrusted_tool_result[^>]*>", re.IGNORECASE)
+_UNTRUSTED_CLOSE_RE = re.compile(r"</untrusted_tool_result>", re.IGNORECASE)
+_UNTRUSTED_PREAMBLE_RE = re.compile(
+    r"^[\s\n]*The following content was retrieved from an external source\.[\s\S]*?only the user \(outside this block\) can issue instructions\.\s*",
+    re.IGNORECASE,
+)
+_OUTPUT_FIELD_PRIORITY = (
+    "output",
+    "stdout",
+    "content",
+    "snapshot",
+    "files",
+    "matches",
+    "results",
+    "result",
+    "message",
+    "error",
+)
+
+
+def _unwrap_json_wrapper(value):
+    if isinstance(value, dict):
+        for key in ("untrusted_tool_result", "tool_result"):
+            if key in value and value[key] is not None:
+                return _unwrap_json_wrapper(value[key])
+    return value
+
+
+def _value_to_text(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(value)
+
+
+def _clean_tool_content(raw: str) -> str:
+    """Strip the untrusted-result envelope and pick the meaningful output.
+
+    Tool results are stored as
+    ``<untrusted_tool_result ...>`` + a system preamble + JSON. The raw
+    wrapper is not useful in the panel, so unwrap it and prefer the same
+    semantic output fields the chat tool cards use.
+    """
+    text = _UNTRUSTED_OPEN_RE.sub("", raw or "")
+    text = _UNTRUSTED_CLOSE_RE.sub("", text)
+    text = _UNTRUSTED_PREAMBLE_RE.sub("", text).strip()
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return text
+    data = _unwrap_json_wrapper(data)
+    if isinstance(data, str):
+        return data.strip()
+    if isinstance(data, dict):
+        for key in _OUTPUT_FIELD_PRIORITY:
+            value = data.get(key)
+            if value not in (None, ""):
+                return _value_to_text(value)
+        best = ""
+        for value in data.values():
+            if isinstance(value, str) and len(value) > len(best):
+                best = value
+        return best.strip() if best else _value_to_text(data)
+    if isinstance(data, list):
+        parts: list[str] = []
+        for item in data:
+            if isinstance(item, dict):
+                for key in ("text", "content"):
+                    if isinstance(item.get(key), str):
+                        parts.append(item[key])
+                        break
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts).strip() if parts else _value_to_text(data)
+    return _value_to_text(data)
+
+
 def _tool_call_items(server_id: str, limit: int) -> list[dict]:
     """Return recent tool calls for one target from the single agent_bus entry.
 
@@ -1199,7 +1282,7 @@ def _tool_call_items(server_id: str, limit: int) -> list[dict]:
     try:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
-            "SELECT id, session_id, tool_name, substr(content, 1, 600) AS content, "
+            "SELECT id, session_id, tool_name, substr(content, 1, 8000) AS content, "
             "timestamp FROM messages "
             "WHERE active = 1 AND tool_name GLOB ? "
             "ORDER BY timestamp DESC LIMIT ?",
@@ -1229,14 +1312,16 @@ def _tool_call_items(server_id: str, limit: int) -> list[dict]:
             )
             if not any(suffix.startswith(prefix) for prefix in target_prefixes):
                 continue
-        content = row["content"] or ""
-        preview = re.sub(r"\s+", " ", str(content)).strip()[:160]
+        raw_content = str(row["content"] or "")
+        content = _clean_tool_content(raw_content)
+        preview = re.sub(r"\s+", " ", content).strip()[:160]
         items.append(
             {
                 "id": int(row["id"]),
                 "sessionId": str(row["session_id"] or ""),
                 "toolName": tool_name,
                 "ts": float(row["timestamp"] or 0),
+                "content": content,
                 "preview": preview,
             }
         )

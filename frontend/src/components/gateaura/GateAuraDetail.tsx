@@ -1,13 +1,13 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Icon } from '@/components/common/Icons';
+import { ChevronRightIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import {
   StatusChip,
   probeLabelKey,
   probeTone,
 } from '@/components/gateaura/GateAuraBadges';
-import { InfoCard } from '@/components/gateaura/GateAuraCards';
+import { InfoCard, SHAPE_MD } from '@/components/gateaura/GateAuraCards';
 import GateAuraHealthNotice from '@/components/gateaura/GateAuraHealthNotice';
 import { useGateAuraStore } from '@/stores/useGateAuraStore';
 
@@ -40,11 +40,17 @@ export default function GateAuraDetail() {
 
   const server = servers.find((item) => item.id === selectedServerId) ?? null;
 
+  const [expandedCalls, setExpandedCalls] = useState<Set<number>>(new Set());
+
   useEffect(() => {
     if (server && gateway.installed) {
       void loadToolCalls(server.id);
     }
   }, [server?.id, gateway.installed, loadToolCalls]);
+
+  useEffect(() => {
+    setExpandedCalls(new Set());
+  }, [server?.id]);
 
   if (!server) return null;
 
@@ -52,6 +58,15 @@ export default function GateAuraDetail() {
     t(probeLabelKey(server.probe.state), { defaultValue: server.probe.state }),
   );
   const calls = toolCalls[server.id] ?? [];
+
+  const toggleCall = (callId: number) => {
+    setExpandedCalls((previous) => {
+      const next = new Set(previous);
+      if (next.has(callId)) next.delete(callId);
+      else next.add(callId);
+      return next;
+    });
+  };
 
   return (
     <div className="task-detail flex-1 flex flex-col overflow-hidden h-full">
@@ -140,14 +155,8 @@ export default function GateAuraDetail() {
             )}
           </div>
 
-          <div
-            className="mt-3 p-4 border border-[var(--border2)]"
-            style={{
-              borderRadius: 'var(--md-shape-md)',
-              background: 'var(--md-surface-container-low)',
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-1">
+          <div className="mt-5">
+            <div className="flex items-center justify-between gap-2 mb-2">
               <div className="text-base font-medium text-[var(--muted)]">
                 {String(t('gateaura.recent_tool_calls'))}
               </div>
@@ -179,29 +188,78 @@ export default function GateAuraDetail() {
                 {String(t('gateaura.no_tool_calls'))}
               </div>
             ) : (
-              calls.map((call) => (
-                <div
-                  key={`${call.id}-${call.toolName}`}
-                  className="py-2 border-b border-[var(--md-outline-variant)] last:border-b-0"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <span
-                      className="text-sm text-[var(--text)] break-all"
-                      style={{ fontFamily: 'monospace' }}
+              calls.map((call) => {
+                const isExpanded = expandedCalls.has(call.id);
+                return (
+                  <div
+                    key={`${call.id}-${call.toolName}`}
+                    className="mb-2 border border-[var(--border2)] overflow-hidden"
+                    style={{ borderRadius: SHAPE_MD }}
+                  >
+                    <button
+                      className="w-full flex items-center justify-between px-3 text-left transition-colors"
+                      style={{
+                        minHeight: 48,
+                        borderRadius: SHAPE_MD,
+                        background: 'var(--md-surface-container-low)',
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.background = 'var(--md-state-hover)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.background = 'var(--md-surface-container-low)';
+                      }}
+                      onClick={() => toggleCall(call.id)}
                     >
-                      {call.toolName}
-                    </span>
-                    <span className="text-sm text-[var(--muted)] whitespace-nowrap">
-                      {formatUnix(call.ts)}
-                    </span>
-                  </div>
-                  {call.preview && (
-                    <div className="text-sm text-[var(--muted)] mt-0.5 break-words">
-                      {call.preview}
+                      <div className="flex-1 min-w-0 flex items-center gap-2">
+                        <span className="text-sm text-[var(--muted)] font-mono shrink-0">
+                          {call.toolName}
+                        </span>
+                        <span className="text-base text-[var(--text)] truncate">
+                          {call.preview || '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 ml-2">
+                        <span className="text-sm text-[var(--muted)] whitespace-nowrap">
+                          {formatUnix(call.ts)}
+                        </span>
+                        <ChevronRightIcon
+                          size={18}
+                          className={`text-[var(--muted)] transition-transform duration-200 shrink-0 ${isExpanded ? 'rotate-90' : ''}`}
+                        />
+                      </div>
+                    </button>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateRows: isExpanded ? '1fr' : '0fr',
+                        transition: 'grid-template-rows 0.2s ease',
+                      }}
+                    >
+                      <div style={{ overflow: 'hidden' }}>
+                        <div
+                          className="border-t border-[var(--border2)] px-4 py-3"
+                          style={{ background: 'var(--md-surface-container)' }}
+                        >
+                          <pre
+                            className="text-sm text-[var(--text)]"
+                            style={{
+                              margin: 0,
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                              fontFamily: 'monospace',
+                              maxHeight: 320,
+                              overflow: 'auto',
+                            }}
+                          >
+                            {call.content || call.preview || '—'}
+                          </pre>
+                        </div>
+                      </div>
                     </div>
-                  )}
-                </div>
-              ))
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

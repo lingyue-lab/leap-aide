@@ -531,6 +531,7 @@ export interface GateAuraToolCall {
   sessionId: string;
   toolName: string;
   ts: number;
+  content: string;
   preview: string;
 }
 
