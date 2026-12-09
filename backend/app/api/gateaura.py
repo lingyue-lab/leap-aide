@@ -1231,6 +1231,65 @@ def _clean_tool_content(raw: str) -> str:
     return _value_to_text(data)
 
 
+def _format_tool_input(raw_arguments) -> str:
+    if raw_arguments is None:
+        return ""
+    if isinstance(raw_arguments, str):
+        text = raw_arguments.strip()
+        if not text:
+            return ""
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return text
+    else:
+        parsed = raw_arguments
+    if isinstance(parsed, dict) and "arguments" in parsed and "name" in parsed:
+        # Hermes' gateway wraps MCP calls in a `tool_call` meta-tool:
+        # {"name": "mcp__...", "arguments": {...}}.
+        parsed = parsed["arguments"]
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                pass
+    try:
+        return json.dumps(parsed, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(parsed)
+
+
+def _tool_input(connection, session_id: str, tool_call_id: str) -> str:
+    if not tool_call_id:
+        return ""
+    try:
+        row = connection.execute(
+            "SELECT tool_calls FROM messages "
+            "WHERE session_id = ? AND role = 'assistant' AND active = 1 "
+            "AND tool_calls LIKE ? ORDER BY id DESC LIMIT 1",
+            (session_id, f"%{tool_call_id}%"),
+        ).fetchone()
+    except Exception:
+        return ""
+    if row is None:
+        return ""
+    try:
+        calls = json.loads(row["tool_calls"] or "[]")
+    except Exception:
+        return ""
+    if not isinstance(calls, list):
+        return ""
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        if call.get("id") == tool_call_id or call.get("call_id") == tool_call_id:
+            function = call.get("function")
+            if not isinstance(function, dict):
+                return ""
+            return _format_tool_input(function.get("arguments"))
+    return ""
+
+
 def _tool_call_items(server_id: str, limit: int) -> list[dict]:
     """Return recent tool calls for one target from the single agent_bus entry.
 
@@ -1279,15 +1338,25 @@ def _tool_call_items(server_id: str, limit: int) -> list[dict]:
         )
     except Exception:
         return []
+    input_by_call: dict[str, str] = {}
     try:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
-            "SELECT id, session_id, tool_name, substr(content, 1, 8000) AS content, "
+            "SELECT id, session_id, tool_name, tool_call_id, "
+            "substr(content, 1, 8000) AS content, "
             "timestamp FROM messages "
             "WHERE active = 1 AND tool_name GLOB ? "
             "ORDER BY timestamp DESC LIMIT ?",
             (f"mcp__{GATEWAY_SERVER_NAME}__*", fetch_limit),
         ).fetchall()
+        for row in rows:
+            tool_call_id = str(row["tool_call_id"] or "")
+            if tool_call_id and tool_call_id not in input_by_call:
+                input_by_call[tool_call_id] = _tool_input(
+                    connection,
+                    str(row["session_id"] or ""),
+                    tool_call_id,
+                )
     except Exception:
         rows = []
     finally:
@@ -1321,6 +1390,7 @@ def _tool_call_items(server_id: str, limit: int) -> list[dict]:
                 "sessionId": str(row["session_id"] or ""),
                 "toolName": tool_name,
                 "ts": float(row["timestamp"] or 0),
+                "input": input_by_call.get(str(row["tool_call_id"] or ""), ""),
                 "content": content,
                 "preview": preview,
             }

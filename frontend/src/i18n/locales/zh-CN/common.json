@@ -432,6 +432,8 @@
     "recent_events": "最近事件",
     "no_events": "暂无事件",
     "recent_tool_calls": "最近工具调用",
+    "tool_input": "输入参数",
+    "tool_output": "输出",
     "no_tool_calls": "暂无工具调用",
     "tool_calls_hint": "安装该 server 后可查看最近的工具调用。",
     "failures_count": "连续失败 {{count}} 次",

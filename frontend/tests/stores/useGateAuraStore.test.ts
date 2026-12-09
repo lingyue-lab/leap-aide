@@ -258,6 +258,7 @@ describe('useGateAuraStore', () => {
           sessionId: 's1',
           toolName: 'mcp__agent_bus__alpha_search',
           ts: 1,
+          input: '{"command":"ls"}',
           content: 'hello',
           preview: 'hello',
         },

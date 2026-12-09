@@ -238,17 +238,36 @@ export default function GateAuraDetail() {
                     >
                       <div style={{ overflow: 'hidden' }}>
                         <div
-                          className="border-t border-[var(--border2)] px-4 py-3"
+                          className="border-t border-[var(--border2)]"
                           style={{ background: 'var(--md-surface-container)' }}
                         >
+                          <div className="px-4 pt-3 pb-2 border-b border-[var(--border2)] text-base font-medium text-[var(--muted)]">
+                            {String(t('gateaura.tool_input'))}
+                          </div>
                           <pre
-                            className="text-sm text-[var(--text)]"
+                            className="px-4 pb-3 text-sm text-[var(--text)]"
                             style={{
                               margin: 0,
                               whiteSpace: 'pre-wrap',
                               wordBreak: 'break-word',
                               fontFamily: 'monospace',
-                              maxHeight: 320,
+                              maxHeight: 240,
+                              overflow: 'auto',
+                            }}
+                          >
+                            {call.input || '—'}
+                          </pre>
+                          <div className="px-4 pt-3 pb-2 border-t border-b border-[var(--border2)] text-base font-medium text-[var(--muted)]">
+                            {String(t('gateaura.tool_output'))}
+                          </div>
+                          <pre
+                            className="px-4 pb-3 text-sm text-[var(--text)]"
+                            style={{
+                              margin: 0,
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                              fontFamily: 'monospace',
+                              maxHeight: 240,
                               overflow: 'auto',
                             }}
                           >

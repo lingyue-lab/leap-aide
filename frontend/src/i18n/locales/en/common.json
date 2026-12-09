@@ -432,6 +432,8 @@
     "recent_events": "Recent events",
     "no_events": "No events",
     "recent_tool_calls": "Recent tool calls",
+    "tool_input": "Input parameters",
+    "tool_output": "Output",
     "no_tool_calls": "No tool calls recorded",
     "tool_calls_hint": "Install this server to see recent tool calls.",
     "failures_count": "{{count}} consecutive failure(s)",
