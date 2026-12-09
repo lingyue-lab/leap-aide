@@ -508,8 +508,15 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
                 confused with the turn-only Stop button; when disabled the
                 tooltip explains why there is nothing to stop. */}
             {!session.is_cli_session && (() => {
+              // Three freshness regimes, one clause each: `isStreaming`
+              // covers the active turn, `delegateRunningCount` comes from the
+              // list payload (fresh even when the children list was never
+              // expanded or has been collapsed), and `delegateChildren.some`
+              // covers the per-child streaming flags only while expanded.
               const canStopAll =
-                isStreaming || (delegateChildren?.some((c) => c.streaming) ?? false);
+                isStreaming ||
+                delegateRunningCount > 0 ||
+                (delegateChildren?.some((c) => c.streaming) ?? false);
               return (
                 <button
                   className={`sidebar-item-action-opt${!canStopAll ? ' disabled' : ''}`}

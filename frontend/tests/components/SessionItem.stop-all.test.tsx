@@ -236,6 +236,33 @@ describe('stop-everything gate and placement', () => {
     expect(item).not.toHaveAttribute('data-tooltip');
   });
 
+  // Blind spot: `delegateChildren` is only populated after the user expands
+  // the children list (useDelegateChildren fetches on setExpanded(true) and
+  // only re-polls expanded parents). A parent that was never expanded has no
+  // prop at all, yet the badge on the item is already showing "N running"
+  // from `session._delegate_running_count` — the gate must agree with it,
+  // or the item reads "nothing to stop" while the badge counts running
+  // subagents (the exact scenario issue #121 serves).
+  it('is enabled from the list running count when children were never expanded', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderSession(
+      fakeSession({
+        _has_delegate_children: true,
+        _delegate_children_count: 2,
+        _delegate_running_count: 2,
+        // Main turn already over: no active stream, no delegateChildren prop.
+      }),
+    );
+    openMenu();
+
+    const item = menuOpt('Stop everything now');
+    expect(item).not.toHaveClass('disabled');
+    expect(item).not.toHaveAttribute('data-tooltip');
+    expect(item).toHaveAttribute('title', 'Stop this turn and every running subagent');
+  });
+
   it('sits immediately before Delete, never first in the menu', () => {
     renderStreamingSession();
     openMenu();
