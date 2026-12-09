@@ -90,7 +90,7 @@ describe('SessionItem — stop-everything dropdown action', () => {
     expect(item).toHaveClass('sidebar-item-action-opt');
     expect(item).toHaveAttribute(
       'title',
-      '停止当前回合及所有正在运行的子任务',
+      '停止当前回合及所有正在运行的子代理',
     );
   });
 
@@ -195,8 +195,8 @@ describe('stop-scope i18n contract (en + zh-CN must stay in sync)', () => {
       },
       'zh-CN': {
         stop_all: '立刻停止所有',
-        stop_all_tooltip: '停止当前回合及所有正在运行的子任务',
-        stop_turn_tooltip: '停止当前回合（子任务继续运行）',
+        stop_all_tooltip: '停止当前回合及所有正在运行的子代理',
+        stop_turn_tooltip: '停止当前回合（子代理继续运行）',
       },
     };
     for (const [lng, keys] of Object.entries(expected)) {

@@ -88,7 +88,7 @@ describe('ChatComposer — stop button scope tooltip', () => {
     await i18n.changeLanguage('zh-CN');
     render(<ChatComposer onSend={() => {}} onCancel={() => {}} />);
 
-    const stop = await screen.findByTitle('停止当前回合（子任务继续运行）');
+    const stop = await screen.findByTitle('停止当前回合（子代理继续运行）');
     expect(stop).toHaveClass('cancel-btn');
   });
 });
