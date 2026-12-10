@@ -27,7 +27,14 @@ class WsManager {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  // Timestamp of the last inbound message (any frame, pong included).
+  // Seeded on every connection open so the staleness check never runs
+  // against the epoch value 0.
   private lastMessageTime = 0;
+  // True after a staleness probe ping went out and before any inbound
+  // message answered it. The connection is only closed once a probe has
+  // gone unanswered for a full heartbeat interval.
+  private probePending = false;
 
   // Subscriptions
   private notifyListeners: Set<NotifyHandler> = new Set();
@@ -200,12 +207,20 @@ class WsManager {
       console.log('[WsManager] Connected');
       this._connected = true;
       this.reconnectAttempts = 0;
+      // Start the staleness clock at connect time: a connection that has
+      // not received anything yet is not stale until HEARTBEAT_INTERVAL * 2
+      // has elapsed since it opened.
+      this.lastMessageTime = Date.now();
+      this.probePending = false;
       this._startHeartbeat();
       this._resubscribeAll();
     };
 
     this.ws.onmessage = (event) => {
       this.lastMessageTime = Date.now();
+      // Any inbound frame (pong or data) proves the connection is alive,
+      // so it also answers any outstanding staleness probe.
+      this.probePending = false;
       this._handleMessage(event.data);
     };
 
@@ -308,14 +323,24 @@ class WsManager {
   private _startHeartbeat(): void {
     this._stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      // Check if we've received any message recently
       const now = Date.now();
       if (now - this.lastMessageTime > HEARTBEAT_INTERVAL * 2) {
-        console.warn('[WsManager] No messages received, connection may be stale');
+        if (!this.probePending) {
+          // First sign of staleness: probe with a ping before tearing the
+          // connection down. The backend answers with pong; any inbound
+          // message clears the probe via onmessage.
+          this.probePending = true;
+          console.warn('[WsManager] No messages received, probing with ping');
+          this._send({ type: 'ping' });
+          return;
+        }
+        // A probe went out on a previous tick and nothing came back: the
+        // connection is stale. Close it so reconnect + resubscribe run.
+        console.warn('[WsManager] Heartbeat probe unanswered, closing stale connection');
         this.ws?.close();
         return;
       }
-      // Send ping
+      // Healthy: keep the regular ping cadence.
       this._send({ type: 'ping' });
     }, HEARTBEAT_INTERVAL);
   }
