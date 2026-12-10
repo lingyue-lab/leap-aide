@@ -30,6 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The image no longer ships the Playwright headless shell, 218 of the 220 Chromium language bundles (only `en-US` and `zh-CN` remain), the Widevine DRM plugin, the electron download cache and 573 unused Google API discovery documents. `ffmpeg` is installed without its optional extras, and the unused font sets are gone.
 - The daily and release image workflows now publish a per-layer size report in the job summary, so a size regression is visible without rebuilding locally.
 - The backend CI suite now runs with `--batch-size=20`: the 136 test files become 7 pytest batches, so the session-scoped testing server starts and stops ~7 times instead of ~136. Local runs keep the default batch size of 1.
+- The default workspace moved into the single mounted home: `docker-compose.yml` and the image entrypoint now default `HERMES_WEBUI_DEFAULT_WORKSPACE` to `/home/leap-aide/default-workspace`, so the workspace persists in `~/.leap-aide-home` and is reachable from the host without a second volume mount. The README no longer describes the old `~/.hermes` + `~/.hermes_workspaces` mount pair.
 
 ### Fixed
 
@@ -41,6 +42,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Approval prompts reach the chat again: every approval lookup used the bare WebUI session id while the agent SDK keys its approval state by the prefixed `agent:main:webui:dm:<session_id>`, so the SDK answered `pending_approval` without ever emitting a stream event and no card appeared. Registration and every reader now use that one key.
 - YOLO mode now survives a service restart: a session's persisted approval mode is re-applied to the agent runtime when the session loads, so a conversation that still shows YOLO in the UI no longer falls back to smart approvals and raises approval cards after the server restarts.
 - A subagent session no longer loses its newest messages when you open it: delegated child sessions stay in the in-memory cache, but every read now validates a cheap `state.db` watermark and reloads only when the child has written something, while a session refresh can no longer replace the live transcript with a shorter backend snapshot. Resuming an ended session now clears its ended state, so cleanup and status no longer treat it as finished. This is what made the last terminal tool card disappear from a running subagent's session view after `refreshFromBackend: checking stream`.
+- `scripts/ctl.sh start-docker` verifies ownership on `/home/leap-aide`, the path `docker-compose.yml` actually mounts: the postflight probe used to touch `/workspaces/.uid_probe` inside the container and stat `~/.hermes_workspaces/.uid_probe` on the host, and neither path is a bind mount any more, so on Linux the check always timed out after 30s and the start failed.
 
 ## [0.1.0] - 2026-11-09
 
