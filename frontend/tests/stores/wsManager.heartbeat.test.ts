@@ -51,15 +51,18 @@ class FakeWebSocket {
     this.sent.push({ at: Date.now(), msg: JSON.parse(data) });
   }
 
-  // Mirrors the browser: client close() completes the handshake with the
-  // code/reason the caller passed (defaults 1000/''), reports wasClean
-  // true, and is a no-op on an already-closed socket.
+  // Mirrors the browser: a local close() completes the handshake with the
+  // code/reason the caller passed (defaults 1000/'') — recorded in
+  // closeHistory — reports wasClean true, and is a no-op on an
+  // already-closed socket. Crucially, onclose does NOT echo back the
+  // reason this side sent: event.reason carries the reason RECEIVED from
+  // the peer, which is empty when we initiate the close.
   close(code = 1000, reason = ''): void {
     if (this.readyState === FakeWebSocket.CLOSED) return;
     this.readyState = FakeWebSocket.CLOSED;
     this.closeCalls += 1;
     this.closeHistory.push({ code, reason });
-    this.onclose?.({ code, reason, wasClean: true });
+    this.onclose?.({ code, reason: '', wasClean: true });
   }
 
   /** Server-initiated / abnormal drop (e.g. half-open TCP): the close
@@ -245,10 +248,12 @@ describe('wsManager close diagnostics — close reason markers', () => {
     ]);
     const lines = consoleLines();
     expect(lines).toContain('[WsManager] closing: reason=replacing socket during connect');
-    const disconnected = lines.find(
-      (l) => l.includes('Disconnected') && l.includes('replacing socket')
-    );
+    // event.reason carries the reason RECEIVED from the peer; for a
+    // locally initiated close this backend replies with an empty reason,
+    // so the call site is named by the closing: line asserted above.
+    const disconnected = lines.find((l) => l.includes('Disconnected'));
     expect(disconnected).toContain('code=1000');
+    expect(disconnected).toContain('reason=(none)');
     expect(disconnected).toContain('wasClean=true');
   });
 
@@ -269,7 +274,7 @@ describe('wsManager close diagnostics — close reason markers', () => {
     const lines = consoleLines();
     expect(lines).toContain('[WsManager] closing: reason=heartbeat probe unanswered');
     const disconnected = lines.find((l) => l.includes('Disconnected'));
-    expect(disconnected).toContain('reason=heartbeat probe unanswered');
+    expect(disconnected).toContain('reason=(none)');
     expect(disconnected).toContain('wasClean=true');
   });
 
@@ -286,8 +291,35 @@ describe('wsManager close diagnostics — close reason markers', () => {
     const lines = consoleLines();
     expect(lines).toContain('[WsManager] closing: reason=page unload');
     const disconnected = lines.find((l) => l.includes('Disconnected'));
-    expect(disconnected).toContain('reason=page unload');
+    expect(disconnected).toContain('reason=(none)');
     expect(disconnected).toContain('wasClean=true');
+  });
+
+  it('does not log closing when a reconnect replaces a socket already closed by a drop', () => {
+    wsManager.connect();
+    const first = FakeWebSocket.instances[0];
+    first.simulateOpen();
+    first.drop(1006);
+
+    // Reconnect after backoff: the old socket is already CLOSED, so its
+    // close() is a no-op and must not print a closing: line that has no
+    // matching Disconnected line.
+    vi.advanceTimersByTime(3000); // RECONNECT_DELAYS[0]
+    expect(FakeWebSocket.instances.length).toBe(2);
+    const lines = consoleLines();
+    expect(lines.some((l) => l.includes('closing:'))).toBe(false);
+    expect(lines.some((l) => l.includes('Disconnected'))).toBe(true);
+  });
+
+  it('does not log closing when disconnect() meets a socket already closed by a drop', () => {
+    wsManager.connect();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+    ws.drop(1006);
+
+    wsManager.disconnect();
+
+    expect(consoleLines().some((l) => l.includes('closing:'))).toBe(false);
   });
 
   it('uses a distinct reason marker for each ws.close() call site', () => {

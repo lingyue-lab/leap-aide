@@ -23,8 +23,14 @@ const HEARTBEAT_INTERVAL = 30000; // 30s
 const MESSAGE_MAX_SIZE = 65536; // 64KB
 
 // One close-reason marker per ws.close() call site. The marker travels in
-// the close-frame reason, so the onclose log shows which site initiated
-// the close. Keep them distinct; browsers cap close reasons at 123 bytes.
+// the close-frame reason so the peer can identify which site closed the
+// connection (this backend does not read it yet, but a future one can).
+// Our own onclose never echoes it back: event.reason carries the reason
+// RECEIVED from the peer, and this backend always replies with an empty
+// one, so the local Disconnected line shows reason=(none) for every
+// locally initiated close. The call site is named instead by the
+// `[WsManager] closing:` line logged right before each close(). Keep
+// markers distinct; browsers cap close reasons at 123 bytes.
 const CLOSE_REASON_REPLACE = 'replacing socket during connect';
 const CLOSE_REASON_HEARTBEAT = 'heartbeat probe unanswered';
 const CLOSE_REASON_PAGE_UNLOAD = 'page unload';
@@ -199,8 +205,13 @@ class WsManager {
 
   private _doConnect(): void {
     if (this.ws) {
-      // Diagnostic: identifies this close() site in the onclose log.
-      console.log(`[WsManager] closing: reason=${CLOSE_REASON_REPLACE}`);
+      // Diagnostic: names this close() site. Logged only while the socket
+      // can still close — close() on a CLOSED socket is a no-op, and an
+      // unconditional log would print a "closing" line with no matching
+      // Disconnected line (e.g. an abnormal drop left this socket behind).
+      if (this.ws.readyState !== WebSocket.CLOSED) {
+        console.log(`[WsManager] closing: reason=${CLOSE_REASON_REPLACE}`);
+      }
       this.ws.close(1000, CLOSE_REASON_REPLACE);
     }
 
@@ -234,9 +245,13 @@ class WsManager {
     };
 
     this.ws.onclose = (event) => {
-      // code + reason + wasClean together distinguish a clean client
-      // close (the reason marker names the call site) from an abnormal
-      // network drop (code 1006, wasClean false).
+      // code + reason + wasClean together distinguish a clean close
+      // (code 1000, wasClean true) from an abnormal network drop
+      // (code 1006, wasClean false). `reason` is the reason RECEIVED from
+      // the peer — never the reason this client sent — so locally
+      // initiated closes log reason=(none) against this backend. Pair
+      // this line with the `closing:` line logged right before each
+      // close() to tell which call site closed the socket.
       console.log(
         `[WsManager] Disconnected: code=${event.code} reason=${event.reason || '(none)'} wasClean=${event.wasClean}`
       );
@@ -351,7 +366,11 @@ class WsManager {
         // A probe went out on a previous tick and nothing came back: the
         // connection is stale. Close it so reconnect + resubscribe run.
         console.warn('[WsManager] Heartbeat probe unanswered, closing stale connection');
-        console.log(`[WsManager] closing: reason=${CLOSE_REASON_HEARTBEAT}`);
+        // Same guard as _doConnect: a CLOSED socket makes close() a
+        // no-op, so skip the closing: line rather than log a phantom.
+        if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
+          console.log(`[WsManager] closing: reason=${CLOSE_REASON_HEARTBEAT}`);
+        }
         this.ws?.close(1000, CLOSE_REASON_HEARTBEAT);
         return;
       }
@@ -376,7 +395,11 @@ class WsManager {
     if (this.ws) {
       // Diagnostic: production reaches this teardown only through
       // closeAllStreams() on page unload (beforeunload/pagehide).
-      console.log(`[WsManager] closing: reason=${CLOSE_REASON_PAGE_UNLOAD}`);
+      // Skip the log when the socket is already CLOSED (left behind by a
+      // drop): close() would be a no-op with no matching Disconnected.
+      if (this.ws.readyState !== WebSocket.CLOSED) {
+        console.log(`[WsManager] closing: reason=${CLOSE_REASON_PAGE_UNLOAD}`);
+      }
       this.ws.close(1000, CLOSE_REASON_PAGE_UNLOAD);
       this.ws = null;
     }
