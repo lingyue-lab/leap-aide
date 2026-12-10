@@ -238,6 +238,138 @@ def _get_or_stub_session(session_id: str):
         return types.SimpleNamespace(session_id=session_id)
 
 
+# ── Deferred end_stream for subagent completion ──
+# When a subagent completes, the child agent may still be writing
+# final messages to state.db. We defer end_stream until ended_at
+# is set (meaning the agent's close() has run and all messages are
+# persisted). This prevents the frontend from loading incomplete data.
+# Module scope (was nested in _run_agent_streaming) so the deferred
+# close path can be unit-tested without spinning up an agent run.
+def _deferred_end_stream(child_session_id: str):
+    """Poll state.db until the child session's ended_at is set, then close the stream."""
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+
+    def _close_child_stream():
+        # end_stream fires the models cache-invalidation
+        # callback, which reloads the child's persisted state.
+        # Reads also self-validate against state.db, so no
+        # placeholder upgrade is needed here (the old branch
+        # referenced an unbound _Session on this path).
+        child_session = _get_or_stub_session(child_session_id)
+        # 'done' must be pushed BEFORE end_stream(): close() clears the
+        # subscriber queues and makes put() a no-op, and the WS drain loop
+        # drops the bare close sentinel without forwarding anything.
+        # ReplayableStream.close() documents 'done' as the sole completion
+        # signal, so without this event the frontend never learns the child
+        # ended and keeps streaming=true forever (switching to the finished
+        # child then renders the stale StreamManager buffer).
+        _push_child_done(child_session_id, child_session)
+        stream_manager.end_stream(child_session)
+        # The child is done: drop the pairing so a later
+        # child that reuses the session id cannot inherit
+        # a stale subagent id.
+        forget_child_subagent(child_session_id)
+
+    def _poll():
+        try:
+            from app.api.profiles import get_active_hermes_home
+            _hermes_home = _Path(get_active_hermes_home()).expanduser().resolve()
+        except Exception:
+            _hermes_home = _Path(os.environ.get("HERMES_HOME", str(_Path.home() / ".hermes"))).expanduser().resolve()
+        _db_path = _hermes_home / "state.db"
+        if not _db_path.exists():
+            # No state.db — fall back to immediate close
+            _close_child_stream()
+            return
+
+        logger.info("[deferred_end_stream] Polling started for child %s", child_session_id[:12])
+        for _i in range(60):  # max 60s (60 * 1s)
+            time.sleep(1)
+            try:
+                conn = _sqlite3.connect(str(_db_path), timeout=5)
+                row = conn.execute(
+                    "SELECT ended_at FROM sessions WHERE id = ?",
+                    (child_session_id,)
+                ).fetchone()
+                conn.close()
+                if row and row[0] is not None:
+                    # ended_at is set — agent has finished, messages are persisted.
+                    # end_stream triggers the cache eviction callback registered
+                    # in models.py (_setup_stream_cache_invalidation).
+                    logger.info("[deferred_end_stream] ended_at detected for child %s after %ds, closing stream", child_session_id[:12], _i + 1)
+                    _close_child_stream()
+                    return
+            except Exception:
+                pass  # retry on next tick
+
+        # Timeout — force close anyway to avoid leaking streams
+        logger.warning("[deferred_end_stream] Timeout for child %s after 60s", child_session_id[:12])
+        _close_child_stream()
+
+    threading.Thread(target=_poll, daemon=True).start()
+
+
+def _child_done_payload(child_session_id: str, child_session) -> dict:
+    """Build the terminal 'done' payload for a child session's close.
+
+    Mirrors the main-session done built in _run_agent_streaming —
+    put('done', {'session': ..., 'usage': ...}) — so the frontend's
+    case 'done' sees the same shape it handles for main sessions. The
+    session snapshot is reloaded from state.db the same way the main
+    path reloads before its done (all messages are persisted by the
+    time ended_at is set); if that read fails, the in-memory session
+    is used, and a bare stub still yields a valid minimal payload.
+    The deferred close runs outside any agent run, so it has no token
+    counts to report — zero usage, like the ephemeral-mode done.
+    """
+    src = child_session
+    try:
+        from app.api.models import Session as _SessionCls
+        fresh = _SessionCls.load(child_session_id)
+        if fresh is not None:
+            src = fresh
+    except Exception:
+        pass  # fall back to the in-memory session below
+    try:
+        raw_session = src.compact() | {
+            'messages': getattr(src, 'messages', None) or [],
+            'tool_calls': getattr(src, 'tool_calls', None) or [],
+        }
+    except Exception:
+        # _get_or_stub_session can return a bare stub for a session the
+        # WebUI has never seen; carry its id so the payload stays valid.
+        raw_session = {'session_id': child_session_id}
+    return {
+        'session': redact_session_data(raw_session),
+        'usage': {'input_tokens': 0, 'output_tokens': 0, 'estimated_cost': 0},
+    }
+
+
+def _push_child_done(child_session_id: str, child_session) -> None:
+    """Emit the terminal 'done' event on a child session's replay stream.
+
+    Must run BEFORE stream_manager.end_stream(): end_stream() closes the
+    ReplayableStream, after which put() silently drops the event and the
+    subscriber queues are gone. Pushing unconditionally (rather than
+    checking is_done()) is deliberate — subagent.complete may already
+    have put a 'done' on this stream that never reached the client, and
+    a second terminal event is idempotent for the frontend state machine.
+    A failure here must never block the close itself.
+    """
+    stream = stream_manager.get_stream(child_session_id)
+    if stream is None:
+        return
+    try:
+        stream.put('done', _child_done_payload(child_session_id, child_session))
+    except Exception:
+        logger.warning(
+            "[deferred_end_stream] failed to push done for child %s",
+            child_session_id[:12],
+            exc_info=True,
+        )
+
+
 def _get_ai_agent():
     """Return AIAgent class, retrying the import if the initial attempt failed.
 
@@ -2292,67 +2424,6 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                         meter().record_reasoning(stream_id, len(_reasoning_text))
                         _emit_metering()
                     return
-
-                # ── Deferred end_stream for subagent completion ──
-                # When a subagent completes, the child agent may still be writing
-                # final messages to state.db. We defer end_stream until ended_at
-                # is set (meaning the agent's close() has run and all messages are
-                # persisted). This prevents the frontend from loading incomplete data.
-                def _deferred_end_stream(child_session_id: str):
-                    """Poll state.db until the child session's ended_at is set, then close the stream."""
-                    import sqlite3 as _sqlite3
-                    from pathlib import Path as _Path
-
-                    def _close_child_stream():
-                        # end_stream fires the models cache-invalidation
-                        # callback, which reloads the child's persisted state.
-                        # Reads also self-validate against state.db, so no
-                        # placeholder upgrade is needed here (the old branch
-                        # referenced an unbound _Session on this path).
-                        child_session = _get_or_stub_session(child_session_id)
-                        stream_manager.end_stream(child_session)
-                        # The child is done: drop the pairing so a later
-                        # child that reuses the session id cannot inherit
-                        # a stale subagent id.
-                        forget_child_subagent(child_session_id)
-
-                    def _poll():
-                        try:
-                            from app.api.profiles import get_active_hermes_home
-                            _hermes_home = _Path(get_active_hermes_home()).expanduser().resolve()
-                        except Exception:
-                            _hermes_home = _Path(os.environ.get("HERMES_HOME", str(_Path.home() / ".hermes"))).expanduser().resolve()
-                        _db_path = _hermes_home / "state.db"
-                        if not _db_path.exists():
-                            # No state.db — fall back to immediate close
-                            _close_child_stream()
-                            return
-
-                        logger.info("[deferred_end_stream] Polling started for child %s", child_session_id[:12])
-                        for _i in range(60):  # max 60s (60 * 1s)
-                            time.sleep(1)
-                            try:
-                                conn = _sqlite3.connect(str(_db_path), timeout=5)
-                                row = conn.execute(
-                                    "SELECT ended_at FROM sessions WHERE id = ?",
-                                    (child_session_id,)
-                                ).fetchone()
-                                conn.close()
-                                if row and row[0] is not None:
-                                    # ended_at is set — agent has finished, messages are persisted.
-                                    # end_stream triggers the cache eviction callback registered
-                                    # in models.py (_setup_stream_cache_invalidation).
-                                    logger.info("[deferred_end_stream] ended_at detected for child %s after %ds, closing stream", child_session_id[:12], _i + 1)
-                                    _close_child_stream()
-                                    return
-                            except Exception:
-                                pass  # retry on next tick
-
-                        # Timeout — force close anyway to avoid leaking streams
-                        logger.warning("[deferred_end_stream] Timeout for child %s after 60s", child_session_id[:12])
-                        _close_child_stream()
-
-                    threading.Thread(target=_poll, daemon=True).start()
 
                 # ── Subagent events: route to child agent's independent stream ──
                 # The delegate_tool relays child agent events to the parent's
