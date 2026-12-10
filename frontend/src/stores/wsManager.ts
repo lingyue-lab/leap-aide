@@ -22,6 +22,13 @@ const MAX_RECONNECT_ATTEMPTS = 10;
 const HEARTBEAT_INTERVAL = 30000; // 30s
 const MESSAGE_MAX_SIZE = 65536; // 64KB
 
+// One close-reason marker per ws.close() call site. The marker travels in
+// the close-frame reason, so the onclose log shows which site initiated
+// the close. Keep them distinct; browsers cap close reasons at 123 bytes.
+const CLOSE_REASON_REPLACE = 'replacing socket during connect';
+const CLOSE_REASON_HEARTBEAT = 'heartbeat probe unanswered';
+const CLOSE_REASON_PAGE_UNLOAD = 'page unload';
+
 class WsManager {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
@@ -192,7 +199,9 @@ class WsManager {
 
   private _doConnect(): void {
     if (this.ws) {
-      this.ws.close();
+      // Diagnostic: identifies this close() site in the onclose log.
+      console.log(`[WsManager] closing: reason=${CLOSE_REASON_REPLACE}`);
+      this.ws.close(1000, CLOSE_REASON_REPLACE);
     }
 
     try {
@@ -225,7 +234,12 @@ class WsManager {
     };
 
     this.ws.onclose = (event) => {
-      console.log('[WsManager] Disconnected:', event.code, event.reason);
+      // code + reason + wasClean together distinguish a clean client
+      // close (the reason marker names the call site) from an abnormal
+      // network drop (code 1006, wasClean false).
+      console.log(
+        `[WsManager] Disconnected: code=${event.code} reason=${event.reason || '(none)'} wasClean=${event.wasClean}`
+      );
       this._connected = false;
       this._stopHeartbeat();
 
@@ -337,7 +351,8 @@ class WsManager {
         // A probe went out on a previous tick and nothing came back: the
         // connection is stale. Close it so reconnect + resubscribe run.
         console.warn('[WsManager] Heartbeat probe unanswered, closing stale connection');
-        this.ws?.close();
+        console.log(`[WsManager] closing: reason=${CLOSE_REASON_HEARTBEAT}`);
+        this.ws?.close(1000, CLOSE_REASON_HEARTBEAT);
         return;
       }
       // Healthy: keep the regular ping cadence.
@@ -359,7 +374,10 @@ class WsManager {
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close(1000, 'Client disconnect');
+      // Diagnostic: production reaches this teardown only through
+      // closeAllStreams() on page unload (beforeunload/pagehide).
+      console.log(`[WsManager] closing: reason=${CLOSE_REASON_PAGE_UNLOAD}`);
+      this.ws.close(1000, CLOSE_REASON_PAGE_UNLOAD);
       this.ws = null;
     }
     this._connected = false;

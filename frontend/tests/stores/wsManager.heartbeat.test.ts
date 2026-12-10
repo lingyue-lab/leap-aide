@@ -35,9 +35,11 @@ class FakeWebSocket {
   /** Every frame sent, with the fake-clock time it went out. */
   readonly sent: Array<{ at: number; msg: Record<string, any> }> = [];
   closeCalls = 0;
+  /** Every effective close(), with the code/reason the caller passed. */
+  closeHistory: Array<{ code: number; reason: string }> = [];
   onopen: ((ev: unknown) => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
-  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
 
   constructor(url: string) {
@@ -49,20 +51,23 @@ class FakeWebSocket {
     this.sent.push({ at: Date.now(), msg: JSON.parse(data) });
   }
 
-  // Mirrors the browser: client close() completes the handshake with
-  // code 1000 and is a no-op on an already-closed socket.
-  close(): void {
+  // Mirrors the browser: client close() completes the handshake with the
+  // code/reason the caller passed (defaults 1000/''), reports wasClean
+  // true, and is a no-op on an already-closed socket.
+  close(code = 1000, reason = ''): void {
     if (this.readyState === FakeWebSocket.CLOSED) return;
     this.readyState = FakeWebSocket.CLOSED;
     this.closeCalls += 1;
-    this.onclose?.({ code: 1000, reason: '' });
+    this.closeHistory.push({ code, reason });
+    this.onclose?.({ code, reason, wasClean: true });
   }
 
-  /** Server-initiated / abnormal drop (e.g. half-open TCP). */
+  /** Server-initiated / abnormal drop (e.g. half-open TCP): the close
+   *  handshake never completes, so onclose reports wasClean false. */
   drop(code = 1006): void {
     if (this.readyState === FakeWebSocket.CLOSED) return;
     this.readyState = FakeWebSocket.CLOSED;
-    this.onclose?.({ code, reason: '' });
+    this.onclose?.({ code, reason: '', wasClean: false });
   }
 
   simulateOpen(): void {
@@ -201,5 +206,119 @@ describe('wsManager heartbeat — ping cadence', () => {
 
     expect(ws.pingCount).toBe(4);
     expect(ws.closeCalls).toBe(0);
+  });
+});
+
+/** Flattened console output captured by the spies set up in beforeEach. */
+function consoleLines(): string[] {
+  return [console.log, console.warn, console.error].flatMap((fn) =>
+    vi.mocked(fn).mock.calls.map((call) => call.map(String).join(' '))
+  );
+}
+
+describe('wsManager close diagnostics — onclose fields', () => {
+  it('logs code, reason and wasClean on an abnormal drop', () => {
+    wsManager.connect();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+    ws.drop(1006);
+
+    const line = consoleLines().find((l) => l.includes('Disconnected'));
+    expect(line).toBeDefined();
+    expect(line).toContain('code=1006');
+    expect(line).toContain('reason=(none)');
+    expect(line).toContain('wasClean=false');
+  });
+});
+
+describe('wsManager close diagnostics — close reason markers', () => {
+  it('marks the close issued when _doConnect replaces the existing socket', () => {
+    wsManager.connect();
+    const first = FakeWebSocket.instances[0];
+    first.simulateOpen();
+
+    // A second connect() while connected replaces the live socket.
+    wsManager.connect();
+
+    expect(first.closeHistory).toEqual([
+      { code: 1000, reason: 'replacing socket during connect' },
+    ]);
+    const lines = consoleLines();
+    expect(lines).toContain('[WsManager] closing: reason=replacing socket during connect');
+    const disconnected = lines.find(
+      (l) => l.includes('Disconnected') && l.includes('replacing socket')
+    );
+    expect(disconnected).toContain('code=1000');
+    expect(disconnected).toContain('wasClean=true');
+  });
+
+  it('marks the close issued by the unanswered heartbeat probe', () => {
+    wsManager.connect();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+    ws.simulateMessage({ channel: 'notify', event: 'heartbeat.seed', data: {} });
+
+    // First stale tick probes instead of closing; the next tick closes.
+    vi.advanceTimersByTime(3 * TICK);
+    expect(ws.closeCalls).toBe(0);
+    vi.advanceTimersByTime(TICK);
+
+    expect(ws.closeHistory).toEqual([
+      { code: 1000, reason: 'heartbeat probe unanswered' },
+    ]);
+    const lines = consoleLines();
+    expect(lines).toContain('[WsManager] closing: reason=heartbeat probe unanswered');
+    const disconnected = lines.find((l) => l.includes('Disconnected'));
+    expect(disconnected).toContain('reason=heartbeat probe unanswered');
+    expect(disconnected).toContain('wasClean=true');
+  });
+
+  it('marks the close issued on the page-unload path', () => {
+    wsManager.connect();
+    const ws = FakeWebSocket.instances[0];
+    ws.simulateOpen();
+
+    // closeAllStreams() (beforeunload/pagehide) reaches the socket only
+    // through wsManager.disconnect() -> _cleanup().
+    wsManager.disconnect();
+
+    expect(ws.closeHistory).toEqual([{ code: 1000, reason: 'page unload' }]);
+    const lines = consoleLines();
+    expect(lines).toContain('[WsManager] closing: reason=page unload');
+    const disconnected = lines.find((l) => l.includes('Disconnected'));
+    expect(disconnected).toContain('reason=page unload');
+    expect(disconnected).toContain('wasClean=true');
+  });
+
+  it('uses a distinct reason marker for each ws.close() call site', () => {
+    const observed: string[] = [];
+
+    // Site 1: _doConnect replaces the previous socket.
+    wsManager.connect();
+    const first = FakeWebSocket.instances[0];
+    first.simulateOpen();
+    wsManager.connect();
+    observed.push(first.closeHistory[0].reason);
+
+    // Site 3: disconnect() tears the current socket down.
+    const second = FakeWebSocket.instances[1];
+    second.simulateOpen();
+    wsManager.disconnect();
+    observed.push(second.closeHistory[0].reason);
+
+    // Site 2: the heartbeat closes a connection whose probe went unanswered.
+    wsManager.connect(); // re-enable after disconnect()
+    const third = FakeWebSocket.instances[2];
+    third.simulateOpen();
+    third.simulateMessage({ channel: 'notify', event: 'heartbeat.seed', data: {} });
+    vi.advanceTimersByTime(4 * TICK); // 3 cadence/probe ticks + 1 unanswered
+    observed.push(third.closeHistory[0].reason);
+
+    expect(observed).toEqual([
+      'replacing socket during connect',
+      'page unload',
+      'heartbeat probe unanswered',
+    ]);
+    expect(new Set(observed).size).toBe(3);
   });
 });
