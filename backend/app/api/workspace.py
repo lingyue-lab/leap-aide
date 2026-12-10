@@ -483,7 +483,7 @@ def list_workspace_suggestions(prefix: str = "", limit: int = 12) -> list[str]:
     restriction is dropped.
 
     Hidden directories (names starting with ".") are included: a workspace can
-    legitimately live in one (e.g. ``~/.hermes_workspaces``) and hiding them
+    legitimately live in one (e.g. ``~/.leap-aide-home``) and hiding them
     made those paths impossible to complete.  The typed prefix still filters
     them naturally (typing "." narrows to hidden entries).
 

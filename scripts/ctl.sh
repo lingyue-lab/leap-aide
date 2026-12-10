@@ -378,12 +378,32 @@ _engine_rootless() {
 # behaves the same no matter which directory the caller is in (project name,
 # .env lookup). We deliberately avoid `--project-directory`: podman-compose only
 # grew that flag in recent releases, while `cd` works everywhere.
+#
+# Pass "true" to skip the repository file: --no-default-docker-compose-file
+# makes the caller's -f files the complete file set. start and stop must use
+# the same set so both resolve the same compose project.
 _compose_files() {
-  printf '%s\n' "-f" "$PROJECT_ROOT/docker-compose.yml"
+  if [[ "${1:-false}" != "true" ]]; then
+    printf '%s\n' "-f" "$PROJECT_ROOT/docker-compose.yml"
+  fi
 }
 
 _compose_run() {
   ( cd "$PROJECT_ROOT" && "${_COMPOSE[@]}" "$@" )
+}
+
+# Compose derives the project name and the
+# com.docker.compose.project.working_dir label from the directory of the first
+# -f file (podman-compose and docker compose v2 agree). Relative paths resolve
+# against PROJECT_ROOT because _compose_run always starts there.
+_compose_project_dir() {
+  local first="$1" dir
+  case "$first" in
+    /*) ;;
+    *) first="$PROJECT_ROOT/$first" ;;
+  esac
+  dir=$(dirname "$first")
+  ( cd "$dir" 2>/dev/null && pwd -P ) || printf '%s\n' "$dir"
 }
 
 # Resolve the container compose just created. Compose labels are stable across
@@ -392,10 +412,11 @@ _compose_run() {
 # postflight check use `<engine> exec` directly instead of `compose exec`,
 # whose behaviour differs between providers.
 _container_id() {
+  local project_dir="${1:-$PROJECT_ROOT}"
   local cid=""
   cid=$("$_ENGINE" ps -q \
       --filter "label=com.docker.compose.service=leap-aide" \
-      --filter "label=com.docker.compose.project.working_dir=${PROJECT_ROOT}" \
+      --filter "label=com.docker.compose.project.working_dir=${project_dir}" \
       2>/dev/null | head -1 || true)
   if [[ -z "$cid" ]]; then
     cid=$("$_ENGINE" ps -q \
@@ -407,6 +428,24 @@ _container_id() {
 
 _container_running() {
   [[ "$("$_ENGINE" inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" == "true" ]]
+}
+
+# Host port the web UI is reachable on. The server listens on
+# HERMES_WEBUI_PORT inside the container (image default 8787), and compose may
+# publish it on a different host port (e.g. "8788:8787"). Probing the container
+# port on the host would miss the service — and with several LeapAide
+# containers on one host it could even hit a different one — so resolve the
+# published binding from the container itself. Fall back to the container port
+# (host networking) or to the caller-provided port when inspection fails.
+_host_webui_port() {
+  local cid="$1" fallback="$2" cport="" hport=""
+  cport=$("$_ENGINE" inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null \
+    | sed -n 's/^HERMES_WEBUI_PORT=//p' | head -1 || true)
+  cport="${cport:-$fallback}"
+  hport=$("$_ENGINE" inspect -f \
+    "{{range \$p, \$b := .NetworkSettings.Ports}}{{if eq \$p \"${cport}/tcp\"}}{{range \$b}}{{println .HostPort}}{{end}}{{end}}{{end}}" \
+    "$cid" 2>/dev/null | head -1 || true)
+  printf '%s\n' "${hport:-$cport}"
 }
 
 # Rootless podman maps container uid 0 to the invoking host user and everything
@@ -506,6 +545,7 @@ _resolve_service_user() {
 # ── Command: start-docker ──
 cmd_start_docker() {
   local image="" engine_opt="" service_user="" print_only=false pull=false follow=false
+  local no_default_file=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -526,6 +566,7 @@ cmd_start_docker() {
       --print)    print_only=true; shift ;;
       --pull)     pull=true; shift ;;
       --logs)     follow=true; shift ;;
+      --no-default-docker-compose-file) no_default_file=true; shift ;;
       -h|--help)
         cat <<'USAGE'
 Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
@@ -537,6 +578,9 @@ Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
   --print          print the resolved command instead of running it
   --pull           pull the image before starting
   --logs           follow the container log after start
+  --no-default-docker-compose-file
+                   use only the -f files given (skip the repository
+                   docker-compose.yml; requires at least one -f)
 USAGE
         return 0 ;;
       -*) die "start-docker: unknown option '$1'" ;;
@@ -546,6 +590,9 @@ USAGE
     esac
   done
 
+  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
+    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  fi
   _container_guard start-docker
   _detect_compose "$engine_opt"
 
@@ -574,7 +621,7 @@ USAGE
   fi
 
   local -a files
-  mapfile -t files < <(_compose_files)
+  mapfile -t files < <(_compose_files "$no_default_file")
   if [[ ${#extra_files[@]} -gt 0 ]]; then
     local ef
     for ef in "${extra_files[@]}"; do
@@ -592,6 +639,12 @@ USAGE
       die "rootless podman with '${_COMPOSE_KIND}' cannot express userns_mode=keep-id; install podman-compose or pass --engine docker"
     fi
   fi
+
+  # The first -f file fixes the compose project dir, and therefore the
+  # working_dir label that _container_id matches on. Without the default file
+  # that directory is the caller's, not PROJECT_ROOT.
+  local project_dir
+  project_dir=$(_compose_project_dir "${files[1]}")
 
   if [[ "$print_only" == "true" ]]; then
     printf 'WANTED_UID=%s WANTED_GID=%s' "$WANTED_UID" "$WANTED_GID"
@@ -616,14 +669,14 @@ USAGE
   # immediately — e.g. a uid collision). Write one file from inside the
   # container, check who owns it on the host, and bail out the moment the
   # container dies.
-  local probe="$HOME/.hermes_workspaces/.uid_probe"
+  local probe="$HOME/.leap-aide-home/.uid_probe"
   local expected="$WANTED_UID"
   local actual="" cid=""
 
   if [[ "$(uname -s)" != "Linux" ]]; then
     warn "postflight ownership check skipped on $(uname -s) (no stat -c)"
   else
-    cid=$(_container_id)
+    cid=$(_container_id "$project_dir")
     if [[ -z "$cid" ]]; then
       warn "postflight: no container found for service leap-aide"
       warn "  check: $_ENGINE ps -a --filter label=com.docker.compose.service=leap-aide"
@@ -634,9 +687,12 @@ USAGE
     while (( SECONDS < deadline )); do
       # Exec as WANTED_UID — the uid the service actually runs as — not the
       # image's default USER (leap-aide-init). The default user cannot write a
-      # 755 /workspaces owned by another uid, so the probe file never appears and
-      # the check times out even when the service itself runs fine.
-      if "$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /workspaces/.uid_probe' >/dev/null 2>&1; then
+      # 755 /home/leap-aide owned by another uid, so the probe file never
+      # appears and the check times out even when the service itself runs fine.
+      # The probe must land on the mounted home (compose maps it to
+      # $HOME/.leap-aide-home), never on an unmounted path: only the bind mount
+      # makes the host-side stat below see the file.
+      if "$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /home/leap-aide/.uid_probe' >/dev/null 2>&1; then
         actual=$(stat -c '%u' "$probe" 2>/dev/null || true)
         if [[ -n "$actual" ]]; then
           break
@@ -652,8 +708,9 @@ USAGE
     rm -f "$probe" 2>/dev/null || true
 
     if [[ -z "$actual" ]]; then
-      warn "postflight: could not verify /workspaces ownership within 30s (container ${cid})"
-      warn "  check: $_ENGINE exec ${cid} stat -c '%u' /workspaces"
+      warn "postflight: could not verify /home/leap-aide ownership within 30s (container ${cid})"
+      warn "  check: $_ENGINE exec ${cid} stat -c '%u' /home/leap-aide"
+      warn "  host probe path: $probe"
       exit 1
     elif [[ "$actual" != "$expected" ]]; then
       warn "ownership mismatch: container writes files as host uid ${actual}, expected ${expected}"
@@ -677,20 +734,30 @@ USAGE
     info "health wait skipped (CTL_HEALTH_WAIT_TIMEOUT=$health_timeout)"
   else
     local health_ok="false" health_t0=${SECONDS} scheme hcode
-    local cid=$(_container_id)
-    info "waiting for /health on localhost:${WEBUI_PORT} (503 until the server is ready)"
+    local cid=$(_container_id "$project_dir")
+    # Compose may publish the UI on any host port (e.g. "8788:8787"), so probe
+    # the binding the container actually has — WEBUI_PORT can belong to a
+    # different container on the same host.
+    local health_port="$WEBUI_PORT"
+    if [[ -n "$cid" ]]; then
+      health_port=$(_host_webui_port "$cid" "$WEBUI_PORT")
+    fi
+    info "waiting for /health on localhost:${health_port} (503 until the server is ready)"
     while (( SECONDS - health_t0 < health_timeout )); do
       for scheme in https http; do
         # --noproxy: host proxy env vars must not intercept localhost probes.
         hcode=$(curl -sk --noproxy '*' --max-time 3 -o /dev/null -w '%{http_code}' \
-                 "${scheme}://localhost:${WEBUI_PORT}/health" 2>/dev/null || echo 000)
+                 "${scheme}://localhost:${health_port}/health" 2>/dev/null || echo 000)
         if [[ "$hcode" == "200" ]]; then health_ok="true"; break; fi
       done
       [[ "$health_ok" == "true" ]] && break
       # A container that dies while we wait must fail fast instead of burning
       # the whole timeout. inspect by id (not ps -q) so a stopped container
       # stays visible; fall back to a fresh lookup if no id was found yet.
-      if [[ -z "$cid" ]]; then cid=$(_container_id); fi
+      if [[ -z "$cid" ]]; then
+        cid=$(_container_id "$project_dir")
+        if [[ -n "$cid" ]]; then health_port=$(_host_webui_port "$cid" "$WEBUI_PORT"); fi
+      fi
       if [[ -n "$cid" ]] && ! _container_running "$cid"; then
         warn "container exited during boot; check: $_ENGINE logs $cid"
         exit 1
@@ -712,6 +779,7 @@ USAGE
 # ── Command: stop-docker ──
 cmd_stop_docker() {
   local engine_opt=""
+  local no_default_file=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -722,15 +790,19 @@ cmd_stop_docker() {
       -f|--file)
         [[ -n "${2:-}" ]] || die "$1 needs a compose file argument"
         extra_files+=("$2"); shift 2 ;;
-      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] [-f file]"; return 0 ;;
+      --no-default-docker-compose-file) no_default_file=true; shift ;;
+      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] [-f file] [--no-default-docker-compose-file]"; return 0 ;;
       *) die "stop-docker: unknown option '$1'" ;;
     esac
   done
+  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
+    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  fi
   _container_guard stop-docker
   _detect_compose "$engine_opt"
 
   local -a files
-  mapfile -t files < <(_compose_files)
+  mapfile -t files < <(_compose_files "$no_default_file")
   if [[ ${#extra_files[@]} -gt 0 ]]; then
     local ef
     for ef in "${extra_files[@]}"; do
@@ -761,10 +833,14 @@ Server (inside the container / local dev):
 Container (host side, drives compose):
   start-docker [IMAGE] [--engine podman|docker] [--service-user NAME]
               [--print] [--pull] [--logs]
+              [-f FILE]... [--no-default-docker-compose-file]
               Start the container; podman is preferred over docker.
               --service-user runs the service as a host account (rootful
               engines only; the account is created when missing).
-  stop-docker [--engine podman|docker]
+              --no-default-docker-compose-file uses only the -f files given
+              instead of also loading the repository docker-compose.yml.
+  stop-docker [--engine podman|docker] [-f FILE]...
+              [--no-default-docker-compose-file]
               Stop and remove the container (compose down)
 
 For build operations, use: ./scripts/build.sh
