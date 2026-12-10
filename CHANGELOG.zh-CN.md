@@ -30,6 +30,7 @@ title: 更新日志
 - 镜像不再携带 Playwright 的 headless shell、220 个 Chromium 语言包中的 218 个（只保留 `en-US` 与 `zh-CN`）、Widevine DRM 插件、electron 下载缓存，以及 573 份用不到的 Google API discovery 文档。`ffmpeg` 以不安装可选依赖的方式装入，用不到的字体集也已移除。
 - 每日构建与发布构建的 workflow 现在会把逐层体积报告写进 job summary，不用在本地重新构建就能发现体积回退。
 - 后端 CI 套件现在以 `--batch-size=20` 运行：136 个测试文件合并为 7 个 pytest batch，会话级 testing server 因此只启停约 7 次而不是约 136 次。本地运行仍保持默认批大小 1。
+- 默认工作区移入唯一的挂载卷：`docker-compose.yml` 与镜像 entrypoint 现在把 `HERMES_WEBUI_DEFAULT_WORKSPACE` 默认为 `/home/leap-aide/default-workspace`，工作区因此持久化在 `~/.leap-aide-home` 中，宿主机无需第二个挂载卷即可访问。README 也不再描述旧的 `~/.hermes` + `~/.hermes_workspaces` 双挂载。
 
 ### Fixed
 
@@ -41,6 +42,7 @@ title: 更新日志
 - 审批提示重新回到聊天里：此前每次审批查询用的都是裸的 WebUI 会话 id，而 Agent SDK 以带前缀的 `agent:main:webui:dm:<session_id>` 作为审批状态的键，SDK 于是只返回 `pending_approval` 而从不推送流事件，卡片也就不会出现。现在注册与所有读取方都使用这同一个键。
 - YOLO 模式在服务重启后继续生效：加载会话时会把持久化的审批模式重新应用到 Agent 运行时，重启后仍显示 YOLO 的会话不再退回智能审批、弹出审批卡片。
 - 打开子 Agent 会话时不再丢失最新消息：委派产生的子会话继续留在内存缓存中，但每次读取都会校验一条轻量的 `state.db` 水位线，只有子进程写入后才重新加载；同时会话刷新不会再用更短的后端快照覆盖当前实时转写。恢复已结束的会话时会清除其结束状态，清理与状态展示不再把它当作已完成。此前子 Agent 会话视图里最后一条 terminal 工具调用在 `refreshFromBackend: checking stream` 之后自行消失，正是由此造成。
+- `scripts/ctl.sh start-docker` 现在在 `/home/leap-aide`（`docker-compose.yml` 实际挂载的路径）上校验属主：此前 postflight 在容器内 touch `/workspaces/.uid_probe`、在宿主机 stat `~/.hermes_workspaces/.uid_probe`，这两个路径都不再是挂载点，于是在 Linux 上检查必然在 30 秒后超时、启动以失败告终。
 
 ## [0.1.0] - 2026-11-09
 
