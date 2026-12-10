@@ -2559,6 +2559,37 @@
     background: var(--hover-bg);
   }
 
+  /* Per-subagent abort button — same hover-reveal pattern as the session
+     action trigger: dimmed at rest, solid on hover. */
+  .sidebar-item-child-abort {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: var(--muted);
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 0.15s, color 0.15s, background 0.15s;
+  }
+
+  .sidebar-item:hover .sidebar-item-child-abort,
+  .sidebar-item-child-abort:hover {
+    opacity: 1;
+    color: var(--text);
+    background: var(--hover-bg);
+  }
+
+  .sidebar-item-child-abort:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+
   /* Session action dropdown menu */
   .sidebar-item-action-menu {
     display: flex;

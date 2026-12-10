@@ -212,3 +212,63 @@ def fix_completion_status(message: Any, event: Any) -> str:
     if not (event.get("error") or is_failure_summary(event.get("summary"))):
         return message
     return _SINGLE_STATUS_RE.sub("Status: error", message, count=1)
+
+# Appended to a completion message when at least one child in it was stopped
+# by the user.  The SDK's own message invites a re-dispatch ("act on the
+# result or re-dispatch if things have changed") and renders an interrupted
+# child as "interrupted before completing", which a model reads as an
+# incomplete task worth retrying — so the parent re-spawns the very child the
+# user just stopped (issue #121 follow-up).
+_USER_CANCELLED_NOTE = (
+    "[USER ACTION — do not re-dispatch]\n"
+    "The user manually stopped the subagent(s) marked `interrupted` above. "
+    "That was a deliberate user action, not a failure: do NOT retry or "
+    "re-dispatch them unless the user asks. Any partial output above is "
+    "kept for reference."
+)
+
+
+def _has_interrupted_child(event: dict) -> bool:
+    """True when this completion carries at least one user-stopped child.
+
+    A batch completion carries a per-task ``results`` list, and its own
+    ``status`` stays ``completed`` when only SOME children were interrupted
+    (the SDK aggregates as "completed unless every child errored/was
+    interrupted"), so the results are checked individually. A single-child
+    completion only has the top-level ``status``.
+    """
+    results = event.get("results")
+    if isinstance(results, list):
+        return any(
+            str((r or {}).get("status") or "").strip().lower() == "interrupted"
+            for r in results
+            if isinstance(r, dict)
+        )
+    return str(event.get("status") or "").strip().lower() == "interrupted"
+
+
+def note_user_cancelled(message: Any, event: Any) -> str:
+    """Tell the parent model that a child in this message was user-stopped.
+
+    ``interrupted`` is produced solely by an explicit interrupt request — the
+    sidebar abort, a session cancel, or the control-plane stop — never by a
+    timeout, a stall, a crash, or exhausted API retries, which arrive as
+    ``timeout`` / ``stalled`` / ``failed`` / ``error`` and may legitimately be
+    retried. Only ``interrupted`` is annotated, so a genuine failure still
+    invites a retry.
+
+    The WebUI owns the message right before injection (the same seam
+    ``fix_completion_status`` uses), so it can say plainly that the stop was
+    the user's decision. The note is APPENDED: existing content is never
+    rewritten or truncated.
+
+    Pure function; degrades to a no-op when the message is not a string, the
+    event is not a dict, or nothing was interrupted.
+    """
+    if not isinstance(message, str) or not message:
+        return message
+    if not isinstance(event, dict):
+        return message
+    if not _has_interrupted_child(event):
+        return message
+    return message.rstrip() + "\n\n" + _USER_CANCELLED_NOTE

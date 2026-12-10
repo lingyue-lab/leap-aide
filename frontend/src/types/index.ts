@@ -105,6 +105,8 @@ export interface DelegateChildSession {
   started_at: number;
   ended_at?: number;
   message_count?: number;
+  /** True while the child has a live stream (polled from /children/status). */
+  streaming?: boolean;
 }
 
 // types/message.ts - 消息相关类型定义

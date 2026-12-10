@@ -8,7 +8,7 @@ import { useSessionStreaming } from '@/hooks/useSessionStreaming';
 import { markSessionSeen } from '@/utils/sessionSeen';
 import { unreadCount as sharedUnreadCount, isSessionUnread } from '@/utils/unread';
 import { isChatPanelActive } from '@/utils/panelTabs';
-import { sessionService } from '@/services/api';
+import { api, sessionService } from '@/services/api';
 import { TrashMultiIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import M3Dialog from '@/components/common/M3Dialog';
@@ -243,6 +243,22 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
   const handlePin = async () => {
     setMenuOpen(false);
     await pinSession(session.session_id, !session.pinned);
+  };
+
+  // Stop everything: interrupt the main turn AND every running subagent
+  // (issue #121 rework).  Session-scoped endpoint — the plain Stop button
+  // only cancels the turn.  Best effort and silent on failure, matching
+  // the per-subagent abort button: no dialog, no error toast.
+  const handleStopAll = async () => {
+    setMenuOpen(false);
+    try {
+      await api<{ ok: boolean; main: boolean; children: number }>(
+        `/api/sessions/${encodeURIComponent(session.session_id)}/stop-all`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    } catch {
+      // The session may have already stopped — stay silent.
+    }
   };
 
   // Compact relative time: "5d", "3h", "12m", "just now"
@@ -485,6 +501,37 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
                 })()}
               </>
             )}
+            {/* Stop-everything is grouped with the destructive actions just
+                above Delete: it drops pending subagent results, so it must
+                not lead the menu. When enabled the title states the scope
+                (this turn and every running subagent) so it cannot be
+                confused with the turn-only Stop button; when disabled the
+                tooltip explains why there is nothing to stop. */}
+            {!session.is_cli_session && (() => {
+              // Three freshness regimes, one clause each: `isStreaming`
+              // covers the active turn, `delegateRunningCount` comes from the
+              // list payload (fresh even when the children list was never
+              // expanded or has been collapsed), and `delegateChildren.some`
+              // covers the per-child streaming flags only while expanded.
+              const canStopAll =
+                isStreaming ||
+                delegateRunningCount > 0 ||
+                (delegateChildren?.some((c) => c.streaming) ?? false);
+              return (
+                <button
+                  className={`sidebar-item-action-opt${!canStopAll ? ' disabled' : ''}`}
+                  onClick={() => { if (canStopAll) handleStopAll(); }}
+                  {...(!canStopAll
+                    ? { 'data-tooltip': t('sessions.stop_all_empty') }
+                    : { title: t('sessions.stop_all_tooltip') })}
+                >
+                  <span className="ws-opt-action">
+                    <Icon name="stop" size={16} className="ws-opt-icon" />
+                    <span className="ws-opt-name">{t('sessions.stop_all')}</span>
+                  </span>
+                </button>
+              );
+            })()}
             {!session.is_cli_session && (
               <button
                 className={`sidebar-item-action-opt danger${session.pinned ? ' disabled' : ''}`}
@@ -620,8 +667,11 @@ export default function SessionItem({ session, isActive, onClick, archivedChildr
 
 /**
  * DelegateChildItem — A single delegate (subagent) child session in the sidebar.
- * Uses useSessionStreaming hook to subscribe to streaming state changes
- * for real-time breathing animation.
+ *
+ * The abort button is driven by the polled `streaming` flag rather than by
+ * useSessionStreaming: the hook only knows about streams this tab has seen
+ * since it loaded, so a page reload would hide the button for a child that
+ * is still running.
  */
 function DelegateChildItem({ child, isActive, onClick }: {
   child: DelegateChildSession;
@@ -630,6 +680,26 @@ function DelegateChildItem({ child, isActive, onClick }: {
 }) {
   const { t } = useTranslation('common');
   const childStreaming = useSessionStreaming(child.id);
+  const [aborting, setAborting] = useState(false);
+
+  const handleAbort = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    // The row's own onClick opens the child session; the abort button must
+    // not trigger it.
+    e.stopPropagation();
+    if (aborting) return;
+    setAborting(true);
+    try {
+      await api<{ ok: boolean; aborted: boolean; child_session_id: string }>(
+        `/api/sessions/${encodeURIComponent(child.id)}/abort`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+    } catch {
+      // Aborting is best effort: the child may have just finished.  Stay
+      // silent — no error toast.
+    } finally {
+      setAborting(false);
+    }
+  };
 
   return (
     <div
@@ -645,6 +715,18 @@ function DelegateChildItem({ child, isActive, onClick }: {
           <span className="sidebar-item-title">
             {t('sessions.subagent')}
           </span>
+          {child.streaming && (
+            <button
+              type="button"
+              className="sidebar-item-child-abort"
+              aria-label={t('sessions.abort_subagent')}
+              title={t('sessions.abort_subagent_tooltip')}
+              onClick={handleAbort}
+              disabled={aborting}
+            >
+              <Icon name="cancel" size={16} />
+            </button>
+          )}
         </div>
       </div>
     </div>

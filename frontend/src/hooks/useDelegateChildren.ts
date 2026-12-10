@@ -9,8 +9,15 @@ interface FetchState {
   dirty: boolean;
 }
 
-/** True when two responses describe the same rows in the same order. */
-function sameChildren(
+/**
+ * True when two responses describe the same rows in the same order.
+ *
+ * `streaming` is part of the comparison: it flips when a child starts or
+ * stops running, and the sidebar's abort button is driven by it.  Leaving
+ * it out would make the poll treat a started child as unchanged and the
+ * button would never appear.
+ */
+export function sameChildren(
   previous: DelegateChildSession[] | undefined,
   next: DelegateChildSession[],
 ): boolean {
@@ -18,7 +25,8 @@ function sameChildren(
   for (let i = 0; i < previous.length; i += 1) {
     const a = previous[i];
     const b = next[i];
-    if (a.id !== b.id || a.title !== b.title || a.ended_at !== b.ended_at) return false;
+    if (a.id !== b.id || a.title !== b.title || a.ended_at !== b.ended_at
+        || a.streaming !== b.streaming) return false;
   }
   return true;
 }
@@ -64,7 +72,9 @@ export function useDelegateChildren(version: number) {
         state.dirty = false;
         let children: DelegateChildSession[] | null = null;
         try {
-          const res = await fetch(`/api/sessions/${parentId}/children`);
+          // The /status variant also reports each child's `streaming` flag,
+          // which is the only signal that survives a page reload.
+          const res = await fetch(`/api/sessions/${parentId}/children/status`);
           if (res.ok) {
             const data = await res.json();
             children = data.children || [];

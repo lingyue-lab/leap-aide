@@ -22,12 +22,32 @@ const MAX_RECONNECT_ATTEMPTS = 10;
 const HEARTBEAT_INTERVAL = 30000; // 30s
 const MESSAGE_MAX_SIZE = 65536; // 64KB
 
+// One close-reason marker per ws.close() call site. The marker travels in
+// the close-frame reason so the peer can identify which site closed the
+// connection (this backend does not read it yet, but a future one can).
+// Our own onclose never echoes it back: event.reason carries the reason
+// RECEIVED from the peer, and this backend always replies with an empty
+// one, so the local Disconnected line shows reason=(none) for every
+// locally initiated close. The call site is named instead by the
+// `[WsManager] closing:` line logged right before each close(). Keep
+// markers distinct; browsers cap close reasons at 123 bytes.
+const CLOSE_REASON_REPLACE = 'replacing socket during connect';
+const CLOSE_REASON_HEARTBEAT = 'heartbeat probe unanswered';
+const CLOSE_REASON_PAGE_UNLOAD = 'page unload';
+
 class WsManager {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  // Timestamp of the last inbound message (any frame, pong included).
+  // Seeded on every connection open so the staleness check never runs
+  // against the epoch value 0.
   private lastMessageTime = 0;
+  // True after a staleness probe ping went out and before any inbound
+  // message answered it. The connection is only closed once a probe has
+  // gone unanswered for a full heartbeat interval.
+  private probePending = false;
 
   // Subscriptions
   private notifyListeners: Set<NotifyHandler> = new Set();
@@ -185,7 +205,14 @@ class WsManager {
 
   private _doConnect(): void {
     if (this.ws) {
-      this.ws.close();
+      // Diagnostic: names this close() site. Logged only while the socket
+      // can still close — close() on a CLOSED socket is a no-op, and an
+      // unconditional log would print a "closing" line with no matching
+      // Disconnected line (e.g. an abnormal drop left this socket behind).
+      if (this.ws.readyState !== WebSocket.CLOSED) {
+        console.log(`[WsManager] closing: reason=${CLOSE_REASON_REPLACE}`);
+      }
+      this.ws.close(1000, CLOSE_REASON_REPLACE);
     }
 
     try {
@@ -200,17 +227,34 @@ class WsManager {
       console.log('[WsManager] Connected');
       this._connected = true;
       this.reconnectAttempts = 0;
+      // Start the staleness clock at connect time: a connection that has
+      // not received anything yet is not stale until HEARTBEAT_INTERVAL * 2
+      // has elapsed since it opened.
+      this.lastMessageTime = Date.now();
+      this.probePending = false;
       this._startHeartbeat();
       this._resubscribeAll();
     };
 
     this.ws.onmessage = (event) => {
       this.lastMessageTime = Date.now();
+      // Any inbound frame (pong or data) proves the connection is alive,
+      // so it also answers any outstanding staleness probe.
+      this.probePending = false;
       this._handleMessage(event.data);
     };
 
     this.ws.onclose = (event) => {
-      console.log('[WsManager] Disconnected:', event.code, event.reason);
+      // code + reason + wasClean together distinguish a clean close
+      // (code 1000, wasClean true) from an abnormal network drop
+      // (code 1006, wasClean false). `reason` is the reason RECEIVED from
+      // the peer — never the reason this client sent — so locally
+      // initiated closes log reason=(none) against this backend. Pair
+      // this line with the `closing:` line logged right before each
+      // close() to tell which call site closed the socket.
+      console.log(
+        `[WsManager] Disconnected: code=${event.code} reason=${event.reason || '(none)'} wasClean=${event.wasClean}`
+      );
       this._connected = false;
       this._stopHeartbeat();
 
@@ -308,14 +352,29 @@ class WsManager {
   private _startHeartbeat(): void {
     this._stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      // Check if we've received any message recently
       const now = Date.now();
       if (now - this.lastMessageTime > HEARTBEAT_INTERVAL * 2) {
-        console.warn('[WsManager] No messages received, connection may be stale');
-        this.ws?.close();
+        if (!this.probePending) {
+          // First sign of staleness: probe with a ping before tearing the
+          // connection down. The backend answers with pong; any inbound
+          // message clears the probe via onmessage.
+          this.probePending = true;
+          console.warn('[WsManager] No messages received, probing with ping');
+          this._send({ type: 'ping' });
+          return;
+        }
+        // A probe went out on a previous tick and nothing came back: the
+        // connection is stale. Close it so reconnect + resubscribe run.
+        console.warn('[WsManager] Heartbeat probe unanswered, closing stale connection');
+        // Same guard as _doConnect: a CLOSED socket makes close() a
+        // no-op, so skip the closing: line rather than log a phantom.
+        if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
+          console.log(`[WsManager] closing: reason=${CLOSE_REASON_HEARTBEAT}`);
+        }
+        this.ws?.close(1000, CLOSE_REASON_HEARTBEAT);
         return;
       }
-      // Send ping
+      // Healthy: keep the regular ping cadence.
       this._send({ type: 'ping' });
     }, HEARTBEAT_INTERVAL);
   }
@@ -334,7 +393,14 @@ class WsManager {
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close(1000, 'Client disconnect');
+      // Diagnostic: production reaches this teardown only through
+      // closeAllStreams() on page unload (beforeunload/pagehide).
+      // Skip the log when the socket is already CLOSED (left behind by a
+      // drop): close() would be a no-op with no matching Disconnected.
+      if (this.ws.readyState !== WebSocket.CLOSED) {
+        console.log(`[WsManager] closing: reason=${CLOSE_REASON_PAGE_UNLOAD}`);
+      }
+      this.ws.close(1000, CLOSE_REASON_PAGE_UNLOAD);
       this.ws = null;
     }
     this._connected = false;

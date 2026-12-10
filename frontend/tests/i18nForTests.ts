@@ -109,6 +109,10 @@ void i18n
             confirm_delete: 'Delete this session?',
             compress_confirm: 'Compress this session?',
             clear_streaming_warn: 'Cannot clear a streaming session.',
+            stop_all: 'Stop everything now',
+            stop_all_tooltip: 'Stop this turn and every running subagent',
+            stop_all_empty: 'No running turn or subagent to stop',
+            stop_turn_tooltip: 'Stop this turn (subagents keep running)',
           },
           providers: {
             gate: {

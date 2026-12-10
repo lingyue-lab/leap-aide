@@ -35,6 +35,7 @@ from app.api.subagent_status import (
     delegate_result_is_error,
     effective_subagent_status,
     fix_completion_status,
+    note_user_cancelled,
 )
 
 # Global lock for os.environ writes. Per-session locks (_agent_lock) prevent
@@ -77,6 +78,134 @@ def _truncate_tool_output(text, max_chars: int = _MAX_TOOL_OUTPUT_CHARS):
 _CANCEL_EVENTS: dict = {}
 
 
+# Sessions the user explicitly stopped via POST /api/chat/cancel, mapped to
+# the stop timestamp.  A completion that arrives while the session is
+# stopped is dropped instead of re-activating the cancelled session
+# (issue #121).  Cleared when the session starts its next turn.
+_STOPPED_SESSIONS: dict[str, float] = {}
+_STOPPED_SESSIONS_LOCK = threading.Lock()
+
+
+# Maps a delegate child's session id to the SDK subagent id that controls
+# it.  The SDK relays both ids together on every child event, so the WebUI
+# can keep them paired and interrupt one child without going through the
+# parent's agent (issue #121 follow-up).
+_CHILD_SUBAGENT_IDS: dict[str, str] = {}
+_CHILD_SUBAGENT_IDS_LOCK = threading.Lock()
+
+
+def record_child_subagent(child_session_id: str, subagent_id: str) -> None:
+    """Pair a delegate child's session id with the SDK subagent id.
+
+    The same child_session_id may be reused by a later child; the newer
+    pairing replaces the older one on purpose, so a stale subagent id is
+    never handed to the SDK.
+    """
+    # 'unknown' is the relay's placeholder when the SDK did not supply a
+    # child session id; it must never be paired with a subagent id.
+    if not child_session_id or child_session_id == "unknown" or not subagent_id:
+        return
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        _CHILD_SUBAGENT_IDS[str(child_session_id)] = str(subagent_id)
+
+
+def lookup_child_subagent(child_session_id: str) -> str | None:
+    """The SDK subagent id for *child_session_id*, or None when unknown."""
+    if not child_session_id:
+        return None
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        return _CHILD_SUBAGENT_IDS.get(str(child_session_id))
+
+
+def forget_child_subagent(child_session_id: str) -> None:
+    """Drop the pairing for a child whose stream has been closed."""
+    if not child_session_id:
+        return
+    with _CHILD_SUBAGENT_IDS_LOCK:
+        _CHILD_SUBAGENT_IDS.pop(str(child_session_id), None)
+
+
+def _import_interrupt_subagent():
+    """Import the SDK's single-child interrupt primitive.
+
+    Imported lazily on purpose: the SDK module pulls in optional
+    dependencies (requests, httpx) that are not present in every
+    deployment, and a module-level import would take the whole WebUI
+    down when they are missing.
+    """
+    from tools.delegate_tool import interrupt_subagent
+    return interrupt_subagent
+
+
+def abort_subagent_session(child_session_id: str) -> bool:
+    """Interrupt one delegate child; False when it is no longer running.
+
+    Best effort by design: the child may have finished a moment ago, its
+    pairing may already have been cleaned up, or the SDK may be
+    unavailable.  None of those is an error — the caller only needs to
+    know whether an interrupt was actually requested.
+    """
+    if not child_session_id:
+        return False
+    subagent_id = lookup_child_subagent(child_session_id)
+    if not subagent_id:
+        logger.debug("[abort] no subagent id known for child=%s", child_session_id)
+        return False
+    try:
+        interrupt_subagent = _import_interrupt_subagent()
+    except Exception:
+        logger.debug(
+            "[abort] SDK interrupt primitive unavailable for child=%s",
+            child_session_id, exc_info=True,
+        )
+        return False
+    try:
+        aborted = bool(interrupt_subagent(subagent_id))
+    except Exception:
+        logger.debug(
+            "[abort] interrupt failed for child=%s subagent=%s",
+            child_session_id, subagent_id, exc_info=True,
+        )
+        return False
+    if aborted:
+        logger.info(
+            "[abort] interrupted subagent=%s for child=%s",
+            subagent_id, child_session_id,
+        )
+    else:
+        logger.debug(
+            "[abort] subagent=%s was no longer running (child=%s)",
+            subagent_id, child_session_id,
+        )
+    return aborted
+
+
+def mark_session_stopped(session_id: str) -> float:
+    """Record that the user stopped *session_id*; return the stop time.
+
+    An empty session id identifies no session, so nothing is recorded and
+    ``0.0`` is returned.
+    """
+    if not session_id:
+        return 0.0
+    stopped_at = time.time()
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS[session_id] = stopped_at
+    return stopped_at
+
+
+def session_is_stopped(session_id: str) -> bool:
+    """Whether *session_id* was stopped and has not started a new turn."""
+    with _STOPPED_SESSIONS_LOCK:
+        return bool(session_id) and session_id in _STOPPED_SESSIONS
+
+
+def clear_session_stopped(session_id: str) -> None:
+    """Drop the stop marker so the session's next turn is delivered normally."""
+    with _STOPPED_SESSIONS_LOCK:
+        _STOPPED_SESSIONS.pop(session_id, None)
+
+
 # NOTE: BROWSER_CDP_URL is no longer written to os.environ here (nor is the
 # old 19999 sentinel). Per-session CDP endpoints ride the ContextVar overrides
 # in app.compat.env_overrides; the shared sentinel constant lives in
@@ -107,6 +236,138 @@ def _get_or_stub_session(session_id: str):
     except (KeyError, Exception):
         import types
         return types.SimpleNamespace(session_id=session_id)
+
+
+# ── Deferred end_stream for subagent completion ──
+# When a subagent completes, the child agent may still be writing
+# final messages to state.db. We defer end_stream until ended_at
+# is set (meaning the agent's close() has run and all messages are
+# persisted). This prevents the frontend from loading incomplete data.
+# Module scope (was nested in _run_agent_streaming) so the deferred
+# close path can be unit-tested without spinning up an agent run.
+def _deferred_end_stream(child_session_id: str):
+    """Poll state.db until the child session's ended_at is set, then close the stream."""
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+
+    def _close_child_stream():
+        # end_stream fires the models cache-invalidation
+        # callback, which reloads the child's persisted state.
+        # Reads also self-validate against state.db, so no
+        # placeholder upgrade is needed here (the old branch
+        # referenced an unbound _Session on this path).
+        child_session = _get_or_stub_session(child_session_id)
+        # 'done' must be pushed BEFORE end_stream(): close() clears the
+        # subscriber queues and makes put() a no-op, and the WS drain loop
+        # drops the bare close sentinel without forwarding anything.
+        # ReplayableStream.close() documents 'done' as the sole completion
+        # signal, so without this event the frontend never learns the child
+        # ended and keeps streaming=true forever (switching to the finished
+        # child then renders the stale StreamManager buffer).
+        _push_child_done(child_session_id, child_session)
+        stream_manager.end_stream(child_session)
+        # The child is done: drop the pairing so a later
+        # child that reuses the session id cannot inherit
+        # a stale subagent id.
+        forget_child_subagent(child_session_id)
+
+    def _poll():
+        try:
+            from app.api.profiles import get_active_hermes_home
+            _hermes_home = _Path(get_active_hermes_home()).expanduser().resolve()
+        except Exception:
+            _hermes_home = _Path(os.environ.get("HERMES_HOME", str(_Path.home() / ".hermes"))).expanduser().resolve()
+        _db_path = _hermes_home / "state.db"
+        if not _db_path.exists():
+            # No state.db — fall back to immediate close
+            _close_child_stream()
+            return
+
+        logger.info("[deferred_end_stream] Polling started for child %s", child_session_id[:12])
+        for _i in range(60):  # max 60s (60 * 1s)
+            time.sleep(1)
+            try:
+                conn = _sqlite3.connect(str(_db_path), timeout=5)
+                row = conn.execute(
+                    "SELECT ended_at FROM sessions WHERE id = ?",
+                    (child_session_id,)
+                ).fetchone()
+                conn.close()
+                if row and row[0] is not None:
+                    # ended_at is set — agent has finished, messages are persisted.
+                    # end_stream triggers the cache eviction callback registered
+                    # in models.py (_setup_stream_cache_invalidation).
+                    logger.info("[deferred_end_stream] ended_at detected for child %s after %ds, closing stream", child_session_id[:12], _i + 1)
+                    _close_child_stream()
+                    return
+            except Exception:
+                pass  # retry on next tick
+
+        # Timeout — force close anyway to avoid leaking streams
+        logger.warning("[deferred_end_stream] Timeout for child %s after 60s", child_session_id[:12])
+        _close_child_stream()
+
+    threading.Thread(target=_poll, daemon=True).start()
+
+
+def _child_done_payload(child_session_id: str, child_session) -> dict:
+    """Build the terminal 'done' payload for a child session's close.
+
+    Mirrors the main-session done built in _run_agent_streaming —
+    put('done', {'session': ..., 'usage': ...}) — so the frontend's
+    case 'done' sees the same shape it handles for main sessions. The
+    session snapshot is reloaded from state.db the same way the main
+    path reloads before its done (all messages are persisted by the
+    time ended_at is set); if that read fails, the in-memory session
+    is used, and a bare stub still yields a valid minimal payload.
+    The deferred close runs outside any agent run, so it has no token
+    counts to report — zero usage, like the ephemeral-mode done.
+    """
+    src = child_session
+    try:
+        from app.api.models import Session as _SessionCls
+        fresh = _SessionCls.load(child_session_id)
+        if fresh is not None:
+            src = fresh
+    except Exception:
+        pass  # fall back to the in-memory session below
+    try:
+        raw_session = src.compact() | {
+            'messages': getattr(src, 'messages', None) or [],
+            'tool_calls': getattr(src, 'tool_calls', None) or [],
+        }
+    except Exception:
+        # _get_or_stub_session can return a bare stub for a session the
+        # WebUI has never seen; carry its id so the payload stays valid.
+        raw_session = {'session_id': child_session_id}
+    return {
+        'session': redact_session_data(raw_session),
+        'usage': {'input_tokens': 0, 'output_tokens': 0, 'estimated_cost': 0},
+    }
+
+
+def _push_child_done(child_session_id: str, child_session) -> None:
+    """Emit the terminal 'done' event on a child session's replay stream.
+
+    Must run BEFORE stream_manager.end_stream(): end_stream() closes the
+    ReplayableStream, after which put() silently drops the event and the
+    subscriber queues are gone. Pushing unconditionally (rather than
+    checking is_done()) is deliberate — subagent.complete may already
+    have put a 'done' on this stream that never reached the client, and
+    a second terminal event is idempotent for the frontend state machine.
+    A failure here must never block the close itself.
+    """
+    stream = stream_manager.get_stream(child_session_id)
+    if stream is None:
+        return
+    try:
+        stream.put('done', _child_done_payload(child_session_id, child_session))
+    except Exception:
+        logger.warning(
+            "[deferred_end_stream] failed to push done for child %s",
+            child_session_id[:12],
+            exc_info=True,
+        )
 
 
 def _get_ai_agent():
@@ -815,6 +1076,41 @@ def _abandon_completion_delivery(event, claim, stream_id=None):
     process_registry.completion_queue.put(event)
 
 
+def _drop_stopped_completion(event, claim, session_id, delegation_id):
+    """Terminally drop a completion for a session the user stopped (#121).
+
+    The event was already claimed, so the WebUI owns the delivery right and
+    may decide to drop it.  ``drop_completion_delivery`` marks the durable
+    row ``dropped``, which keeps ``restore_undelivered_completions`` from
+    replaying it after a restart.  A failing drop must NOT fall back to
+    delivering: re-activating a cancelled session is worse than one replay
+    after a restart.
+
+    *event* is the claimed completion, accepted so the caller can pass the
+    event it already holds; the durable row is identified by
+    *delegation_id* and owned by *claim*.
+    """
+    try:
+        from tools.async_delegation import drop_completion_delivery
+    except ImportError:
+        logger.debug(
+            "[drain] SDK delivery API unavailable; stopped session=%s", session_id,
+        )
+        return
+    try:
+        drop_completion_delivery(delegation_id, claim)
+    except Exception:
+        logger.warning(
+            "[drain] drop failed for stopped session delegation_id=%s session=%s",
+            delegation_id, session_id, exc_info=True,
+        )
+        return
+    logger.info(
+        "[drain] dropped completion for stopped session delegation_id=%s session=%s",
+        delegation_id, session_id,
+    )
+
+
 def _cleanup_stream_after_run(session, stream_id):
     """End the stream even when the session could not be loaded."""
     if session is not None:
@@ -955,6 +1251,11 @@ def _drain_process_notifications_for_session(session, session_id):
         # the mislabeled status tokens (anchored to the SDK's exact label
         # shapes) before the message is injected into the parent turn (#94).
         synthetic_message = fix_completion_status(synthetic_message, event)
+        # The SDK's message invites a re-dispatch and renders an interrupted
+        # child as "interrupted before completing", so the parent re-spawns the
+        # child the user just stopped. Say plainly that the stop was the user's
+        # decision (issue #121 follow-up).
+        synthetic_message = note_user_cancelled(synthetic_message, event)
         logger.debug(
             "[drain] event type=%s child=%s session=%s",
             event.get("type", "?"),
@@ -982,6 +1283,12 @@ def _drain_process_notifications_for_session(session, session_id):
                 "[drain] claim held elsewhere, dropping local copy delegation_id=%s",
                 delegation_id,
             )
+            return
+
+        # The user stopped this session: delivering the completion now would
+        # re-activate the cancelled session (issue #121).
+        if session_is_stopped(session_id):
+            _drop_stopped_completion(event, claim, session_id, delegation_id)
             return
 
         try:
@@ -1612,6 +1919,12 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
     the user picked for it, so its messages talk about "the current model"
     instead of "the default model" (issue #44 follow-up).
     """
+    # A new turn revives the session: drop the stop marker so a child
+    # completion may be delivered again (issue #121).  Every turn goes
+    # through this entry point -- the /btw and background-task paths pass
+    # a DIFFERENT session id, so they never clear the parent session's
+    # marker by accident.
+    clear_session_stopped(session_id)
     q = stream_manager.get_stream_by_id(stream_id)
     if q is None:
         return
@@ -2112,63 +2425,6 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                         _emit_metering()
                     return
 
-                # ── Deferred end_stream for subagent completion ──
-                # When a subagent completes, the child agent may still be writing
-                # final messages to state.db. We defer end_stream until ended_at
-                # is set (meaning the agent's close() has run and all messages are
-                # persisted). This prevents the frontend from loading incomplete data.
-                def _deferred_end_stream(child_session_id: str):
-                    """Poll state.db until the child session's ended_at is set, then close the stream."""
-                    import sqlite3 as _sqlite3
-                    from pathlib import Path as _Path
-
-                    def _close_child_stream():
-                        # end_stream fires the models cache-invalidation
-                        # callback, which reloads the child's persisted state.
-                        # Reads also self-validate against state.db, so no
-                        # placeholder upgrade is needed here (the old branch
-                        # referenced an unbound _Session on this path).
-                        child_session = _get_or_stub_session(child_session_id)
-                        stream_manager.end_stream(child_session)
-
-                    def _poll():
-                        try:
-                            from app.api.profiles import get_active_hermes_home
-                            _hermes_home = _Path(get_active_hermes_home()).expanduser().resolve()
-                        except Exception:
-                            _hermes_home = _Path(os.environ.get("HERMES_HOME", str(_Path.home() / ".hermes"))).expanduser().resolve()
-                        _db_path = _hermes_home / "state.db"
-                        if not _db_path.exists():
-                            # No state.db — fall back to immediate close
-                            _close_child_stream()
-                            return
-
-                        logger.info("[deferred_end_stream] Polling started for child %s", child_session_id[:12])
-                        for _i in range(60):  # max 60s (60 * 1s)
-                            time.sleep(1)
-                            try:
-                                conn = _sqlite3.connect(str(_db_path), timeout=5)
-                                row = conn.execute(
-                                    "SELECT ended_at FROM sessions WHERE id = ?",
-                                    (child_session_id,)
-                                ).fetchone()
-                                conn.close()
-                                if row and row[0] is not None:
-                                    # ended_at is set — agent has finished, messages are persisted.
-                                    # end_stream triggers the cache eviction callback registered
-                                    # in models.py (_setup_stream_cache_invalidation).
-                                    logger.info("[deferred_end_stream] ended_at detected for child %s after %ds, closing stream", child_session_id[:12], _i + 1)
-                                    _close_child_stream()
-                                    return
-                            except Exception:
-                                pass  # retry on next tick
-
-                        # Timeout — force close anyway to avoid leaking streams
-                        logger.warning("[deferred_end_stream] Timeout for child %s after 60s", child_session_id[:12])
-                        _close_child_stream()
-
-                    threading.Thread(target=_poll, daemon=True).start()
-
                 # ── Subagent events: route to child agent's independent stream ──
                 # The delegate_tool relays child agent events to the parent's
                 # tool_progress_callback. We create an independent ReplayableStream
@@ -2189,6 +2445,17 @@ def _run_agent_streaming(session_id, msg_text, model, workspace, stream_id, atta
                     # Log subagent events for debugging
                     child_sid = cb_kwargs.get('child_session_id', 'unknown')
                     print(f'[webui] subagent event: type={event_type} child={child_sid} session={session_id}', flush=True)
+
+                    # Remember which SDK subagent controls this child so a
+                    # single child can be interrupted later (issue #121
+                    # follow-up).  The relay carries both ids on every
+                    # child event; `subagent.start` is the earliest one the
+                    # SDK actually forwards to us -- `subagent.spawn_requested`
+                    # is dropped by the SDK's own event normalisation, so it
+                    # never reaches this callback.
+                    _sub_id = cb_kwargs.get('subagent_id')
+                    if _sub_id and child_sid != 'unknown':
+                        record_child_subagent(child_sid, str(_sub_id))
 
                     # ── Create child stream on subagent.start ──
                     if event_type == 'subagent.start':
@@ -3851,15 +4118,48 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     return j(handler, result)
 
 
-def cancel_stream(stream_id: str) -> bool:
+def _interrupt_session_delegations(session_id: str) -> int:
+    """Stop the session's in-flight delegations (best effort, issue #121).
+
+    Returns how many children were interrupted; 0 when the SDK delegation
+    API is unavailable or the interrupt fails.  Only the user-initiated
+    stop paths call this: in busy_input_mode=interrupt the child must keep
+    running and its result must still reach the session's next turn.
+    """
+    try:
+        from tools.async_delegation import interrupt_for_session
+    except ImportError:
+        logger.debug("[cancel] SDK delegation API unavailable; children keep running")
+        return 0
+    try:
+        return interrupt_for_session(
+            origin_ui_session_id=session_id, reason="session cancelled",
+        )
+    except Exception:
+        logger.debug(
+            "[cancel] interrupt_for_session failed for session=%s", session_id,
+            exc_info=True,
+        )
+        return 0
+
+
+def cancel_stream(stream_id: str, *, discard_completions: bool = False) -> bool:
     """Signal an in-flight stream to cancel. Returns True if the stream existed.
 
     Waits for the agent thread to fully exit before performing session cleanup,
     so ``s.messages`` is guaranteed to be in its final state with no race
     between cancel_stream and the agent thread's _restore_reasoning_metadata.
 
+    ``discard_completions`` marks the session as "stopped by the user" and
+    interrupts its in-flight delegations: a child that finishes afterwards
+    must not re-activate the cancelled session (issue #121).  It stays off
+    by default because the busy_input_mode=interrupt path and the shutdown
+    path cancel a turn too -- there the child has to keep running and its
+    result still has to reach the session.
+
     Step order:
       1. Set cancel flag
+      1b. User-initiated stop: mark the session + interrupt its children
       2. Wait for agent to appear in AGENT_INSTANCES (timeout 5 s)
       3. Call agent.interrupt()
       4. Wait for agent thread to exit (AGENT_INSTANCES removed by finally)
@@ -3881,6 +4181,22 @@ def cancel_stream(stream_id: str) -> bool:
         # cancel), so missing them in the saved partial is consistent
         # with what the user saw streaming.
         _cancel_partial_text = STREAM_PARTIAL_TEXT.get(stream_id, '') or ''
+
+    # ── Step 1b: user-initiated stop ─────────────────────────────────────
+    # A completion that arrives from here on must not re-activate the
+    # cancelled session (issue #121).  The marker is written BEFORE the
+    # waits below (up to 15 s) so a child that finishes while the cancel
+    # is still running cannot slip into the delivery path.
+    if discard_completions:
+        _stopped_session_id = stream_manager.get_session_id_by_stream_id(stream_id)
+        if _stopped_session_id:
+            mark_session_stopped(_stopped_session_id)
+            _interrupt_session_delegations(_stopped_session_id)
+        else:
+            logger.warning(
+                "[cancel] no session id for stopped stream %s — child "
+                "completions may still re-activate the session", stream_id,
+            )
 
     # ── Step 2: wait for agent to be initialised ─────────────────────────
     # The agent thread registers itself in AGENT_INSTANCES partway through
@@ -4126,3 +4442,34 @@ def cancel_stream(stream_id: str) -> bool:
 
     _dequeue_next(_cancel_session_id)
     return True
+
+
+def stop_session_everything(session_id: str) -> dict:
+    """Stop everything the user can see: main turn and every child (#121).
+
+    Entry point is the SESSION, not a stream: ``cancel_stream`` returns
+    immediately when main has no live stream (Step 1), which is exactly the
+    state this operation exists for — main already ended, children still
+    running.
+
+    Order matters. The stop marker is written first, before any lookup or
+    wait, so a child completing during teardown cannot slip into the
+    delivery path. Children are interrupted next (best-effort), and main is
+    torn down last through the normal ``cancel_stream`` path.
+
+    ``discard_completions=False`` is deliberate: the marker and the child
+    interrupts have already been handled here, and passing ``True`` would
+    only repeat them. The default path then performs main's full teardown
+    (wait for the agent thread, pop stream state, write the separator).
+
+    Returns ``{"main": bool, "children": int}``.
+    """
+    if not session_id:
+        return {"main": False, "children": 0}
+
+    mark_session_stopped(session_id)
+    children = _interrupt_session_delegations(session_id)
+
+    stream_id = stream_manager.get_stream_id(session_id)
+    main_stopped = bool(stream_id) and cancel_stream(stream_id)
+    return {"main": main_stopped, "children": children}

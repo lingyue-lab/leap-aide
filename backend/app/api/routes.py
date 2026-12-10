@@ -498,7 +498,10 @@ from app.api.workspace import (
     _workspace_blocked_roots,
 )
 from app.api.upload import handle_upload, handle_transcribe
-from app.api.streaming import _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS
+from app.api.streaming import (
+    _sse, _run_agent_streaming, cancel_stream, _CANCEL_EVENTS,
+    clear_session_stopped, abort_subagent_session, stop_session_everything,
+)
 from app.api.providers import get_providers, set_provider_key, remove_provider_key
 from app.api.session_keys import sdk_session_key
 from app.api import approval_state
@@ -1384,6 +1387,8 @@ def handle_get(handler, parsed) -> bool:
         stream_id = parse_qs(parsed.query).get("stream_id", [""])[0]
         if not stream_id:
             return bad(handler, "stream_id required")
+        # Scope: this turn only. Children keep running and their results are
+        # still delivered — stopping everything is POST /api/sessions/<id>/stop-all.
         cancelled = cancel_stream(stream_id)
         if not cancelled:
             # Idempotent no-op: cancelling an unknown or already-ended stream is
@@ -1698,6 +1703,46 @@ def handle_post(handler, parsed) -> bool:
 
     body = read_body(handler)
 
+    # /api/sessions/<child_id>/abort — interrupt a single delegate child.
+    # The path shape matches /api/sessions/<id>/children (same segment
+    # count), so the last literal is what distinguishes the two routes.
+    if parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/abort"):
+        parts = parsed.path.split("/")
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "abort":
+            child_id = parts[3]
+            try:
+                aborted = abort_subagent_session(child_id)
+            except Exception:
+                logger.debug("[abort] unexpected failure for child=%s", child_id, exc_info=True)
+                aborted = False
+            return j(handler, {
+                "ok": True,
+                "aborted": bool(aborted),
+                "child_session_id": child_id,
+            })
+
+    # /api/sessions/<id>/stop-all — mark the session stopped, interrupt the
+    # main turn if it is running, and interrupt every child (issue #121).
+    # Same segment count as /abort and /children, so the last literal is
+    # what distinguishes these routes.
+    if parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/stop-all"):
+        parts = parsed.path.split("/")
+        if len(parts) == 5 and parts[1] == "api" and parts[2] == "sessions" and parts[4] == "stop-all":
+            # handle_post already enforced CSRF at entry and parsed the body
+            # tolerantly (read_body returns {} for malformed JSON), so reuse
+            # `body` instead of re-reading the consumed request stream.
+            payload = body if isinstance(body, dict) else {}
+            target = payload.get("session_id") or parts[3]
+            if not target:
+                return j(handler, {"ok": False, "error": "session_id required"}, 400)
+            try:
+                outcome = stop_session_everything(target)
+            except Exception as exc:
+                logger.warning("[stop-all] failed session=%s", target, exc_info=True)
+                return j(handler, {"ok": False, "error": str(exc)}, 500)
+            # main=False is a normal result: the main turn had already ended.
+            return j(handler, {"ok": True, **outcome})
+
     # ── Config file raw YAML (POST) ──
     if parsed.path == "/api/config/raw":
         from app.api.config import _get_config_path, reload_config, invalidate_models_cache
@@ -1963,6 +2008,8 @@ def handle_post(handler, parsed) -> bool:
         # Evict cached agent so turn count doesn't leak into a recycled session
         from app.api.config import _evict_session_agent
         _evict_session_agent(sid)
+        # Drop the stop marker so a deleted session leaves no orphan entry.
+        clear_session_stopped(sid)
         try:
             p = (SESSION_DIR / f"{sid}.json").resolve()
             p.relative_to(SESSION_DIR.resolve())
