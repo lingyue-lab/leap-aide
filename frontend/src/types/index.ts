@@ -425,7 +425,124 @@ export interface CompressionChainSegment {
 
 // types/nav.ts - 导航相关类型定义
 
-export type NavPanel = 'chat' | 'tasks' | 'skills' | 'memory' | 'workspaces' | 'terminal' | 'browser-desktop' | 'settings';
+export type NavPanel = 'chat' | 'tasks' | 'skills' | 'gateaura' | 'memory' | 'workspaces' | 'terminal' | 'browser-desktop' | 'settings';
+
+// GateAura panel types (see backend/app/api/gateaura.py)
+export type GateAuraTransport = 'mcp' | 'sse' | 'stdio' | 'openapi' | 'unknown';
+export type GateAuraProbeState =
+  | 'healthy'
+  | 'unhealthy'
+  | 'unknown'
+  | 'not_monitored'
+  | 'unprobeable';
+export type GateAuraHermesStatus =
+  | 'connected'
+  | 'connecting'
+  | 'failed'
+  | 'disabled'
+  | 'configured'
+  | 'unknown';
+export type GateAuraGatewayState =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed';
+export type GateAuraUrlHealthState = 'ok' | 'failed' | 'unknown';
+
+export interface GateAuraUrlHealth {
+  url: string;
+  state: GateAuraUrlHealthState;
+  message: string;
+  checkedAt: string;
+}
+
+export interface GateAuraHealth {
+  /** AGENT_BUS_BASE_URL reachability. */
+  bus: GateAuraUrlHealth;
+  /** AGENT_BUS_GATEWAY_BASE_URL reachability. */
+  gateway: GateAuraUrlHealth;
+}
+
+export interface GateAuraProbe {
+  state: GateAuraProbeState;
+  protocolEra: string;
+  lastCheckedAt: string;
+  consecutiveFailures: number;
+  lastError: string;
+  reason: string;
+}
+
+export interface GateAuraHermesRuntime {
+  status: GateAuraHermesStatus;
+  connected: boolean;
+  disabled: boolean;
+  tools: number;
+  error: string;
+}
+
+export interface GateAuraServer {
+  id: string;
+  type: GateAuraTransport;
+  typeLabel: string;
+  endpoint: string;
+  probe: GateAuraProbe;
+}
+
+export interface GateAuraGateway {
+  configured: boolean;
+  serverName: string;
+  url: string;
+  host: string;
+  installed: boolean;
+  installedByProfile: Record<string, boolean>;
+  state: GateAuraGatewayState;
+  message: string;
+  hermesStatus: GateAuraHermesRuntime | null;
+}
+
+export type GateAuraEventSource = 'probe' | 'action';
+export type GateAuraEventSeverity = 'info' | 'warning' | 'error' | 'success';
+
+export interface GateAuraEvent {
+  id: string;
+  serverId: string;
+  source: GateAuraEventSource;
+  type: string;
+  severity: GateAuraEventSeverity;
+  ts: string;
+  detail: string;
+  consecutiveFailures?: number;
+}
+
+export interface GateAuraSnapshot {
+  configured: boolean;
+  baseUrl: string;
+  profile: string | null;
+  servers: GateAuraServer[];
+  gateway: GateAuraGateway;
+  health: GateAuraHealth;
+  events: GateAuraEvent[];
+  sourceErrors: { targets: string | null; events: string | null };
+  fetchedAt: string | null;
+  loading: boolean;
+}
+
+export interface GateAuraToolCall {
+  id: number;
+  sessionId: string;
+  toolName: string;
+  ts: number;
+  input: string;
+  content: string;
+  preview: string;
+}
+
+export interface GateAuraToolCallsResponse {
+  serverId: string;
+  installed: boolean;
+  items: GateAuraToolCall[];
+}
 
 export interface NavTab {
   panel: NavPanel;

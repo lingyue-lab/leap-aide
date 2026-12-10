@@ -1,5 +1,6 @@
 import { useBrowserDesktopStore } from '@/stores/useBrowserDesktopStore';
 import { useCronStore } from '@/stores/useCronStore';
+import { useGateAuraStore } from '@/stores/useGateAuraStore';
 import { useMemoryStore } from '@/stores/useMemoryStore';
 import { useSettingsTabStore } from '@/stores/useSettingsTabStore';
 import { useSidebarPanelStore } from '@/stores/useSidebarPanelStore';
@@ -22,6 +23,7 @@ import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 export function clearPanelTabStates(): void {
   useSkillStore.getState().setSkillsTabActive(false);
   useCronStore.getState().setTasksTabActive(false);
+  useGateAuraStore.getState().setGateAuraTabActive(false);
   useMemoryStore.getState().setMemoryTabActive(false);
   useWorkspaceStore.getState().setWorkspacesTabActive(false);
   useTerminalStore.getState().setTerminalTabActive(false);

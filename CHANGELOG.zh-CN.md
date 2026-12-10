@@ -18,6 +18,7 @@ title: 更新日志
 
 ### Added
 
+- **Agent Bus 面板** —— 侧边栏新增入口，列出 GateAura 服务中注册的 MCP target，展示每个 target 的探测状态与本地最近工具调用，并通过自动 ensure 的 `agent_bus` MCP 条目把 Hermes 连接到 agentgateway。主区域展示 Agent Bus API 与网关 URL 的健康状态以及受管网关条目。GateAura 侧只读：网关条目写入本地 `mcp_servers` 配置，并在首次激活面板时重新加载一次 MCP 运行时，因此全部目录 target 无需手动编辑 `config.yaml` 即可经由网关使用。
 - **折叠卡片上的实时 Token 计数** —— 回复流式生成期间，reasoning 卡片会在 chevron 旁边显示实时 token 数（"`42 toks`"），不用展开卡片也能看出 agent 还在干活。这个数字由浏览器按实时收到的 reasoning 文本统计，因此与所见同步，并且在 reasoning 一结束就立刻消失——正文开始或模型调用工具时——而不是一直挂着。它属于它所描述的那条消息，因此不会显示到别的消息上。tool 卡片则有意不显示任何数字：工具输出是一次性到达的，没有可观察的增长过程。它是近似值，不是服务商侧的精确用量：服务商只在一轮流的最后一个 chunk 上给出精确 token 数。回复一结束，数字也会消失。
 
 ### Changed
@@ -29,6 +30,7 @@ title: 更新日志
 - 镜像不再携带 Playwright 的 headless shell、220 个 Chromium 语言包中的 218 个（只保留 `en-US` 与 `zh-CN`）、Widevine DRM 插件、electron 下载缓存，以及 573 份用不到的 Google API discovery 文档。`ffmpeg` 以不安装可选依赖的方式装入，用不到的字体集也已移除。
 - 每日构建与发布构建的 workflow 现在会把逐层体积报告写进 job summary，不用在本地重新构建就能发现体积回退。
 - 后端 CI 套件现在以 `--batch-size=20` 运行：136 个测试文件合并为 7 个 pytest batch，会话级 testing server 因此只启停约 7 次而不是约 136 次。本地运行仍保持默认批大小 1。
+- 默认工作区移入唯一的挂载卷：`docker-compose.yml` 与镜像 entrypoint 现在把 `HERMES_WEBUI_DEFAULT_WORKSPACE` 默认为 `/home/leap-aide/default-workspace`，工作区因此持久化在 `~/.leap-aide-home` 中，宿主机无需第二个挂载卷即可访问。README 也不再描述旧的 `~/.hermes` + `~/.hermes_workspaces` 双挂载。
 
 ### Fixed
 
@@ -41,6 +43,7 @@ title: 更新日志
 - YOLO 模式在服务重启后继续生效：加载会话时会把持久化的审批模式重新应用到 Agent 运行时，重启后仍显示 YOLO 的会话不再退回智能审批、弹出审批卡片。
 - 停止会话后，后台委派不再把它重新唤醒：选择"立刻停止所有"之后，仍在跑的子任务会被中断，其结果也被丢弃而不会作为新的一轮投递回来，因此已取消的会话会保持取消状态。 侧边栏现在可以单独中止某个 subagent：每个正在运行的委派子代理旁边有一个中止按钮，点一下只中断那一个子代理，它已产生的部分结果仍会照常投递回父会话。当你手动中止某个子代理时，父会话会明确知道这是用户主动操作而非失败，因此不会把刚被你中止的子任务再派发一遍。停止操作现在有三个明确的作用域：Stop 按钮只中断当前回合，子代理继续运行且结果照常投递；侧边栏按钮只中止一个子代理；新增的"立刻停止所有"菜单操作会标记会话已停止、中断主回合与所有正在运行的子代理，并丢弃它们的结果。
 - 打开子 Agent 会话时不再丢失最新消息：委派产生的子会话继续留在内存缓存中，但每次读取都会校验一条轻量的 `state.db` 水位线，只有子进程写入后才重新加载；同时会话刷新不会再用更短的后端快照覆盖当前实时转写。恢复已结束的会话时会清除其结束状态，清理与状态展示不再把它当作已完成。此前子 Agent 会话视图里最后一条 terminal 工具调用在 `refreshFromBackend: checking stream` 之后自行消失，正是由此造成。
+- `scripts/ctl.sh start-docker` 现在在 `/home/leap-aide`（`docker-compose.yml` 实际挂载的路径）上校验属主：此前 postflight 在容器内 touch `/workspaces/.uid_probe`、在宿主机 stat `~/.hermes_workspaces/.uid_probe`，这两个路径都不再是挂载点，于是在 Linux 上检查必然在 30 秒后超时、启动以失败告终。
 
 ## [0.1.0] - 2026-11-09
 

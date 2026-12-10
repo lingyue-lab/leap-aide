@@ -1,0 +1,50 @@
+# Bilingual-pair consistency record for GLOSSARY.md / GLOSSARY.zh-CN.md.
+# Per heading-slug path: sha256-16 of prose outside code blocks.
+# Editing EITHER side requires aligning the OTHER side first, then
+# re-recording:
+#   python3 backend/scripts/check_translation_pairing.py --write GLOSSARY.md
+/:
+  en: 73a9911d29bba24e
+  zh: edd134ade562dea2
+/glossary:
+  en: a2bec7553dfad089
+  zh: 484a76a4abf8621f
+/glossary/gateaura:
+  en: a745408d65097c49
+  zh: 57448c319024dbd6
+/glossary/agent-bus:
+  en: 04d0777ab0fc269b
+  zh: 99f55d81989dac2c
+/glossary/agent-gateway:
+  en: 0f4b84d9a0530bb7
+  zh: 50c3e5bd03640996
+/glossary/mcp-target:
+  en: 2dcd85838dada9c8
+  zh: 492d536b537e3f57
+/glossary/mcp-server:
+  en: 99d2b08366f5671d
+  zh: 81366ce87e2ef8a4
+/glossary/gateway-entry:
+  en: 56cfc70adbb227bb
+  zh: 6ddae4599830d50b
+/glossary/installed:
+  en: fac99f6f63b4d9ff
+  zh: 847e955a5257dd2d
+/glossary/probe-status:
+  en: 279377845816d51c
+  zh: d2bb9f3e7be759ce
+/glossary/probe-event:
+  en: ba088c444b4b6378
+  zh: a9fb4895f7f67dc7
+/glossary/url-health:
+  en: a185486a122c8974
+  zh: 446c315c41dd987f
+/glossary/hermes-runtime-status:
+  en: 33a0e31ca518e168
+  zh: 070e269eef0a28e7
+/glossary/action-event:
+  en: 89a532eaff85d2c7
+  zh: 63dc1b7bafc883ea
+/glossary/tool-call:
+  en: 52bea5effbc2231a
+  zh: c24deadf42bd9147

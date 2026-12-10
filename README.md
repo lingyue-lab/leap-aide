@@ -65,6 +65,7 @@ As everyone knows, production IT systems depend on a great deal of infrastructur
 - Create and browse Workspaces; if a Workspace is a git directory, recent git history can be shown.
 - Web Shell support.
 - Dark/Light appearance switching.
+- **Agent Bus panel:** browse the MCP targets managed by a GateAura service, inspect each target's probe status and recent local tool calls, and connect Hermes to agentgateway through one auto-ensured `agent_bus` MCP entry. The main area shows the Agent Bus API and gateway URL health and the managed gateway entry; targets are read-only catalog entries. Configure it with `AGENT_BUS_BASE_URL` and `AGENT_BUS_TOKEN` (a GateAura Admin Token, or a direct Management/UI session token such as `lsb_...`/`uss_...`). The gateway URL defaults to the same host on port `8788`; override it with `AGENT_BUS_GATEWAY_BASE_URL` if needed. `AGENT_BUS_GATEWAY_HOST` is an optional fixed-Host fallback for gateways that do not rewrite the Host per target; `AGENT_BUS_TIMEOUT_S` is optional.
 
 ---
 
@@ -89,11 +90,11 @@ bash scripts/ctl.sh stop-docker
 
 After the Docker container starts successfully, open [http://localhost:8787](http://localhost:8787) to use the system. The default login password is `lingyue-lab`.
 
-The current configuration mounts `~/.hermes` to `/home/leap-aide/.hermes` and `~/.hermes_workspaces` to `/workspaces`. These two persistent directories hold runtime data so the service can recover properly across restarts. Data exchange between the host machine and LeapAide also goes through `~/.hermes_workspaces`.
+The current configuration mounts `~/.leap-aide-home` to `/home/leap-aide`. This single persistent directory holds all runtime data — hermes state under `/home/leap-aide/.hermes`, sessions, and the default workspace at `/home/leap-aide/default-workspace` — so the service recovers properly across restarts. Data exchange between the host machine and LeapAide also goes through `~/.leap-aide-home`.
 
-On startup the container aligns the ownership of both directories with `WANTED_UID`/`WANTED_GID`, so Workspace file creation and saving also work when the host directories were previously owned by another user. `scripts/ctl.sh start-docker` uses the invoking user's IDs automatically; with plain `docker compose up`, set `WANTED_UID=$(id -u) WANTED_GID=$(id -g)` if the host user is not 1000:1000.
+On startup the container aligns the ownership of that directory with `WANTED_UID`/`WANTED_GID`, so Workspace file creation and saving also work when the host directory was previously owned by another user. `scripts/ctl.sh start-docker` uses the invoking user's IDs automatically; with plain `docker compose up`, set `WANTED_UID=$(id -u) WANTED_GID=$(id -g)` if the host user is not 1000:1000.
 
-The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent `~/.hermes` volume, so they survive container restarts and image rebuilds. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
+The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent home mount (`~/.leap-aide-home` on the host), so they survive container restarts and image rebuilds. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
 
 See `docker-compose.yml` for more detailed configuration; change the published port and the system configuration as needed. All system configuration is done through environment variables.
 

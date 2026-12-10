@@ -594,6 +594,20 @@ export const slashCommandsService = {
   },
 };
 
+// GateAura panel API 服务
+export const gateauraService = {
+  snapshot: async () =>
+    api<import('@/types').GateAuraSnapshot>('/api/gateaura/snapshot'),
+
+  refresh: async () =>
+    api<{ status: string }>('/api/gateaura/refresh', { method: 'POST' }),
+
+  toolCalls: async (serverId: string, limit = 30) =>
+    api<import('@/types').GateAuraToolCallsResponse>(
+      `/api/gateaura/servers/${encodeURIComponent(serverId)}/tool-calls?limit=${limit}`,
+    ),
+};
+
 // Memory API 服务
 export const memoryService = {
   get: async (): Promise<import('@/types').MemoryData> => {

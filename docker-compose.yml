@@ -9,11 +9,9 @@ services:
     ports:
       - "8787:8787"
     volumes:
-      # Mount your persistent directories into the container.
-      # Persistent state directory
-      - ${HOME}/.hermes:/home/leap-aide/.hermes
-      # Persistent workspace directory
-      - ${HOME}/.hermes_workspaces:/workspaces
+      # Single persistent home: hermes state, sessions and the default
+      # workspace all live under it, so no extra mount is needed.
+      - ${HOME}/.leap-aide-home:/home/leap-aide
     environment:
       # You can set enviroments to override .env.
       # Set to your host user ID: run `id -u` and `id -g` to find them.
@@ -49,7 +47,15 @@ services:
       # outputs. 600s matches the SDK's own reasoning-model floor.
       - HERMES_API_CALL_STALE_TIMEOUT=600
       - HERMES_WEBUI_PASSWORD=lingyue-lab
-      - HERMES_WEBUI_DEFAULT_WORKSPACE=/workspaces
+      # Agent Bus (GateAura) integration. Leave empty to disable.
+      - AGENT_BUS_BASE_URL=${AGENT_BUS_BASE_URL:-}
+      - AGENT_BUS_TOKEN=${AGENT_BUS_TOKEN:-}
+      - AGENT_BUS_GATEWAY_BASE_URL=${AGENT_BUS_GATEWAY_BASE_URL:-}
+      - AGENT_BUS_GATEWAY_HOST=${AGENT_BUS_GATEWAY_HOST:-}
+      - AGENT_BUS_TIMEOUT_S=${AGENT_BUS_TIMEOUT_S:-}
+      # Default workspace sits inside the mounted home, so it persists across
+      # rebuilds and is reachable from the host at ~/.leap-aide-home/default-workspace.
+      - HERMES_WEBUI_DEFAULT_WORKSPACE=/home/leap-aide/default-workspace
       # GitHub CLI token for the `gh` binary shipped in the image. Empty =
       # the agent falls back to the credentials written by `gh auth login`
       # inside the container (kept in the ~/.hermes volume via

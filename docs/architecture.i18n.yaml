@@ -49,8 +49,8 @@
   en: 90638c14485bcdc9
   zh: 4e446332be87d702
 /leapaide-architecture-guide/configuration:
-  en: 89deb587f8fe2b58
-  zh: d96341162e8c84fb
+  en: 1e85e2802bcc8b52
+  zh: abdcebf03284ec17
 /leapaide-architecture-guide/model-catalog-refresh:
   en: b69f3d50c8d6d470
   zh: 098f2f078b4ccf0f
@@ -60,6 +60,6 @@
 /leapaide-architecture-guide/architecture-decision-records-adr:
   en: 32e7c9eb31529388
   zh: 8576cef337afced8
-/leapaide-architecture-guide/architecture-decision-records-adr/adr-001-example:
-  en: f0c1cb4e934b88c8
-  zh: c06e01c75a52c04a
+/leapaide-architecture-guide/architecture-decision-records-adr/adr-001-agent-bus-panel-read-only-catalog-over-a-single-agentgateway-connection:
+  en: 846148b20e4b0f9d
+  zh: 6b0210b64e908846

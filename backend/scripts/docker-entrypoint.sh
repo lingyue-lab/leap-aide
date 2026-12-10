@@ -455,7 +455,7 @@ it="$HERMES_HOME/.testfile"; touch $it || error_exit "Failed to verify HERMES_HO
 rm -f $it || error_exit "Failed to delete test file in $HERMES_HOME"
 
 echo ""; echo "-- HERMES_WEBUI_DEFAULT_WORKSPACE: Default workspace directory shown on first launch"
-if [ -z "${HERMES_WEBUI_DEFAULT_WORKSPACE+x}" ]; then echo "HERMES_WEBUI_DEFAULT_WORKSPACE not set, setting to /workspaces"; export HERMES_WEBUI_DEFAULT_WORKSPACE="/workspaces"; fi;
+if [ -z "${HERMES_WEBUI_DEFAULT_WORKSPACE+x}" ]; then echo "HERMES_WEBUI_DEFAULT_WORKSPACE not set, setting to /home/leap-aide/default-workspace"; export HERMES_WEBUI_DEFAULT_WORKSPACE="/home/leap-aide/default-workspace"; fi;
 echo "-- HERMES_WEBUI_DEFAULT_WORKSPACE: $HERMES_WEBUI_DEFAULT_WORKSPACE"
 # Use sudo for mkdir — Docker may auto-create bind-mount directories as root (#357).
 # Skip mkdir if the directory already exists (e.g. a read-only mount — #670).

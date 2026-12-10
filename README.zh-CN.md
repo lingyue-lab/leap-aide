@@ -65,6 +65,7 @@ LeapAide 整体 Web App 架构方案追求精简，UI 方案也追求符合使�
 - 支持 Workspace 的创建、浏览，如果 Workspace 是 git 目录，可以展示最近的 git 历史。
 - 支持 Web Shell。
 - 支持 Dark/Light 外观风格切换。
+- **Agent Bus 面板：** 浏览 GateAura 服务管理的 MCP target，查看每个 target 的探测状态与本地最近工具调用，并通过自动 ensure 的 `agent_bus` MCP 条目把 Hermes 连接到 agentgateway。主区域展示 Agent Bus API 与网关 URL 的健康状态以及受管网关条目；Target 是只读目录条目。通过 `AGENT_BUS_BASE_URL` 与 `AGENT_BUS_TOKEN`（GateAura Admin Token，或 `lsb_...`/`uss_...` 形式的 Management/UI 会话令牌）配置。网关 URL 默认取同一主机的 `8788` 端口；需要时用 `AGENT_BUS_GATEWAY_BASE_URL` 覆盖。`AGENT_BUS_GATEWAY_HOST` 是可选的固定 Host 回退项，仅当 gateway 不会按 target 重写 Host 时需要；`AGENT_BUS_TIMEOUT_S` 可选。
 
 ---
 
@@ -89,11 +90,11 @@ bash scripts/ctl.sh stop-docker
 
 Docker 容器启动成功后，用户直接访问 [http://localhost:8787](http://localhost:8787) 即可使用系统。默认登录密码为 `lingyue-lab`。
 
-当前配置把 `~/.hermes` 挂载到 `/home/leap-aide/.hermes`、`~/.hermes_workspaces` 挂载到 `/workspaces`。这两个持久化目录用于保存运行数据，确保服务重启能够正常恢复。本机环境和 LeapAide的数据交换也通过`~/.hermes_workspaces`进行。
+当前配置把 `~/.leap-aide-home` 挂载到 `/home/leap-aide`。这一个持久化目录承载全部运行数据——hermes 状态位于 `/home/leap-aide/.hermes`，另有会话数据和默认工作区 `/home/leap-aide/default-workspace`——确保服务重启能够正常恢复。本机环境和 LeapAide 的数据交换也通过 `~/.leap-aide-home` 进行。
 
-容器启动时会把这两个目录的所有者对齐到 `WANTED_UID`/`WANTED_GID`，因此即使宿主机目录此前属于其他用户，Workspace 的文件创建与保存也能正常工作。`scripts/ctl.sh start-docker` 会自动使用执行者的 UID/GID；直接使用 `docker compose up` 时，若宿主机用户不是 1000:1000，请设置 `WANTED_UID=$(id -u) WANTED_GID=$(id -g)`。
+容器启动时会把该目录的所有者对齐到 `WANTED_UID`/`WANTED_GID`，因此即使宿主机目录此前属于其他用户，Workspace 的文件创建与保存也能正常工作。`scripts/ctl.sh start-docker` 会自动使用执行者的 UID/GID；直接使用 `docker compose up` 时，若宿主机用户不是 1000:1000，请设置 `WANTED_UID=$(id -u) WANTED_GID=$(id -g)`。
 
-镜像内置 GitHub CLI(`gh`)以及 `gh token` 扩展，Agent 可以直接执行 `gh pr`、`gh issue`、`gh api` 等命令，也可以用 `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>` 签发短期有效的 GitHub App installation access token。在容器终端里执行一次 `gh auth login` 即可完成认证；凭据保存在 `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`，即持久化的 `~/.hermes` 卷内，因此容器重启、镜像重建后依然有效。也可以在 `docker compose up` 之前导出 `GH_TOKEN`，通过环境变量传入令牌。
+镜像内置 GitHub CLI(`gh`)以及 `gh token` 扩展，Agent 可以直接执行 `gh pr`、`gh issue`、`gh api` 等命令，也可以用 `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>` 签发短期有效的 GitHub App installation access token。在容器终端里执行一次 `gh auth login` 即可完成认证；凭据保存在 `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`，即持久化挂载卷 `~/.leap-aide-home` 内，因此容器重启、镜像重建后依然有效。也可以在 `docker compose up` 之前导出 `GH_TOKEN`，通过环境变量传入令牌。
 
 更多详细配置见 `docker-compose.yml`，用户可根据需要更改发布端口以及更改系统配置。系统的配置全部通过环境变量进行。
 

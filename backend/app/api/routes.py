@@ -720,6 +720,11 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path in ("/", "/index.html", "/login"):
         return _serve_index_html(handler, parsed)
 
+    if parsed.path.startswith("/api/gateaura"):
+        from app.api.gateaura import handle_get as _gateaura_get
+
+        return _gateaura_get(handler, parsed)
+
     if parsed.path == "/api/auth/status":
         from app.api.auth import is_auth_enabled, parse_cookie, verify_session
 
@@ -1681,6 +1686,11 @@ def handle_post(handler, parsed) -> bool:
     # CSRF: reject cross-origin browser requests
     if not _check_csrf(handler):
         return j(handler, {"error": "Cross-origin request rejected"}, status=403)
+
+    if parsed.path.startswith("/api/gateaura"):
+        from app.api.gateaura import handle_post as _gateaura_post
+
+        return _gateaura_post(handler, parsed)
 
     if parsed.path == "/api/upload":
         return handle_upload(handler)

@@ -266,6 +266,24 @@ def test_single_event_delivers_once(harness):
     assert harness.session._process_loop_last_active > 0
 
 
+def test_drain_seeds_pending_user_message_timestamp(harness):
+    """The completion turn must not inherit the previous user turn's time.
+
+    The drain path bypasses _handle_chat_start, which is the only other
+    writer of _pending_user_message_ts.  Without refreshing it here, the
+    synthetic completion bubble (and anything stamped from the seed) shows
+    the time of the user's previous manual message.
+    """
+    harness.registry.completion_queue.put(_event())
+    harness.session._pending_user_message_ts = 123.0
+
+    before = time.time()
+    _drain_process_notifications_for_session(harness.session, SESSION_ID)
+    after = time.time()
+
+    assert before <= harness.session._pending_user_message_ts <= after
+
+
 def test_extra_events_requeued_before_claim(harness):
     """Three events queued at once are delivered one per tick, in FIFO order,
     each exactly once; the extras go back before the claim, never lost."""

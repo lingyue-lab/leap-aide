@@ -242,7 +242,7 @@ Two extra reapers cover what a clean close does not reach:
 | `HERMES_WEBUI_HOST` | `127.0.0.1` | Bind address |
 | `HERMES_WEBUI_PORT` | `8787` | Port |
 | `HERMES_WEBUI_STATE_DIR` | `~/.hermes/webui` | State directory (sessions JSON, settings, workspaces) |
-| `HERMES_WEBUI_DEFAULT_WORKSPACE` | `~/.hermes/webui/workspaces/default` | Default workspace path (single source of truth for the built-in "Default" entry) |
+| `HERMES_WEBUI_DEFAULT_WORKSPACE` | `~/.hermes/webui/workspaces/default` (Docker image: `/home/leap-aide/default-workspace`) | Default workspace path (single source of truth for the built-in "Default" entry) |
 | `HERMES_WEBUI_DEFAULT_MODEL` | *(empty)* | Default model; empty means "discover from configured providers" |
 | `HERMES_WEBUI_PASSWORD` | *(unset)* | Setting it enables the password gate |
 | `HERMES_WEBUI_TLS_CERT` / `HERMES_WEBUI_TLS_KEY` | *(unset)* | TLS certificate / key |
@@ -303,7 +303,7 @@ Every model the WebUI shows is identified as `@provider:model`. The provider hal
 
 Each entry records one historical decision and its current status.
 
-### ADR-001: Example
-- **Decision:** TBD
-- **Rationale:** TBD
-- **Status:** TBD
+### ADR-001: Agent Bus panel: read-only catalog over a single agentgateway connection
+- **Decision:** The Agent Bus panel (backed by GateAura) reads MCP targets and probe status from GateAura's REST API through a LeapAide backend proxy, and probes the Agent Bus API and gateway `/mcp` URLs for reachability. The gateway URL defaults to the Agent Bus API host on port `8788` and can be overridden with `AGENT_BUS_GATEWAY_BASE_URL`. LeapAide ensures a single Hermes `mcp_servers` entry named `agent_bus` that points at agentgateway's `/mcp` endpoint and reloads the local MCP runtime. An optional `AGENT_BUS_GATEWAY_HOST` supplies a fixed Host header for gateways that do not rewrite Host per target. Targets are read-only catalog entries; there is no per-target install or uninstall. LeapAide never calls GateAura's target write endpoints. The panel's gateway indicator reports HTTP reachability of `AGENT_BUS_BASE_URL` and the gateway URL only; per-target MCP health comes from GateAura's probe status and is shown in the target list, so an unavailable upstream target never marks the bus or the gateway itself as failed.
+- **Rationale:** agentgateway multiplexes its targets behind one MCP endpoint, so a per-target Hermes entry would either bypass the gateway or duplicate the same aggregated tool set. One managed gateway entry keeps upstream credentials and policies at the gateway, lets Hermes see every catalog target, and keeps the panel read-only. The entry is ensured idempotently on the first panel activation and is not removed automatically.
+- **Status:** Accepted (2026-12-04).
