@@ -426,9 +426,86 @@ _prepare_userns_override() {
   _OVERRIDE_FILE="$f"
 }
 
+# ── Service account (--service-user) ─────────────────────────────────────────
+# `--service-user NAME` names a HOST account whose uid/gid the container
+# service is mapped to. The in-container username stays `leap-aide`; the
+# entrypoint remaps that account's numeric id. Only a rootful engine maps
+# container uid N to host uid N — rootless podman's userns keep-id pins the
+# invoking uid — so the flag is root-only, and its account is created on
+# demand. Ownership of the mounted dirs is left to the entrypoint, which
+# re-owns them to WANTED_UID on every start.
+_check_service_id() {
+  local kind="$1" id="$2"
+  case "$id" in
+    ''|*[!0-9]*) die "--service-user: could not resolve a numeric $kind ('$id')" ;;
+  esac
+  if [[ "$id" -eq 0 ]]; then
+    die "--service-user: $kind 0 is root; choose a non-root account"
+  fi
+  if [[ "$id" -lt 1000 ]]; then
+    die "--service-user: $kind $id falls in the image's system-$kind range (<1000); use an account with $kind >= 1000, or set WANTED_UID/WANTED_GID explicitly"
+  fi
+  case "$id" in
+    1024|1025|65534)
+      die "--service-user: $kind $id is reserved inside the image (leap-aide 1024, leap-aide-init 1025, nobody 65534); choose another account" ;;
+  esac
+}
+
+_resolve_service_user() {
+  local name="$1" print_only="$2" uid="" gid="" shell=""
+  case "$name" in
+    ''|-*) die "--service-user: invalid account name '$name'" ;;
+  esac
+
+  [[ "$(id -u)" -eq 0 ]] \
+    || die "--service-user '$name' requires root: the account is created/selected by root and its ids must map 1:1 through a rootful engine"
+
+  if _engine_rootless; then
+    die "--service-user cannot map another host uid through rootless '${_COMPOSE_KIND}' (userns keep-id pins the invoking uid); run as the target user instead"
+  fi
+
+  if uid=$(id -u "$name" 2>/dev/null); then
+    gid=$(id -g "$name" 2>/dev/null) \
+      || die "--service-user: host account '$name' has no resolvable gid"
+  else
+    uid=""
+    if [[ "$print_only" == "true" ]]; then
+      die "--service-user '$name' does not exist (--print does not create accounts)"
+    fi
+    [[ "$(uname -s)" == "Linux" ]] \
+      || die "--service-user '$name' does not exist and cannot be created on $(uname -s); create it manually and re-run"
+    command -v useradd >/dev/null 2>&1 \
+      || die "--service-user '$name' does not exist and useradd is unavailable; create it manually and re-run"
+    info "creating host service account '$name'"
+    shell=$(command -v nologin 2>/dev/null || true)
+    if [[ -n "$shell" ]]; then
+      useradd --create-home --user-group --shell "$shell" -- "$name" \
+        || die "failed to create host account '$name'"
+    else
+      useradd --create-home --user-group -- "$name" \
+        || die "failed to create host account '$name'"
+    fi
+    uid=$(id -u "$name" 2>/dev/null) \
+      || die "host account '$name' was created but its uid cannot be resolved"
+    gid=$(id -g "$name" 2>/dev/null) \
+      || die "host account '$name' was created but its gid cannot be resolved"
+  fi
+
+  _check_service_id uid "$uid"
+  _check_service_id gid "$gid"
+
+  if [[ -n "${WANTED_UID:-}" && "${WANTED_UID:-}" != "$uid" ]] \
+    || [[ -n "${WANTED_GID:-}" && "${WANTED_GID:-}" != "$gid" ]]; then
+    warn "--service-user '$name' overrides WANTED_UID=${WANTED_UID:-<unset>} WANTED_GID=${WANTED_GID:-<unset>} with ${uid}:${gid}"
+  fi
+  export WANTED_UID="$uid"
+  export WANTED_GID="$gid"
+  info "service account: $name (uid ${uid}, gid ${gid}); the container re-owns the mounted dirs to these ids on start"
+}
+
 # ── Command: start-docker ──
 cmd_start_docker() {
-  local image="" engine_opt="" print_only=false pull=false follow=false
+  local image="" engine_opt="" service_user="" print_only=false pull=false follow=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -436,6 +513,13 @@ cmd_start_docker() {
         [[ -n "${2:-}" ]] || die "--engine needs a value (podman|docker)"
         engine_opt="$2"; shift 2 ;;
       --engine=*) engine_opt="${1#*=}"; [[ -n "$engine_opt" ]] || die "--engine needs a value (podman|docker)"; shift ;;
+      --service-user)
+        [[ -n "${2:-}" ]] || die "--service-user needs a host account name"
+        service_user="$2"; shift 2 ;;
+      --service-user=*)
+        service_user="${1#*=}"
+        [[ -n "$service_user" ]] || die "--service-user needs a host account name"
+        shift ;;
       -f|--file)
         [[ -n "${2:-}" ]] || die "$1 needs a compose file argument"
         extra_files+=("$2"); shift 2 ;;
@@ -447,6 +531,9 @@ cmd_start_docker() {
 Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
   IMAGE            container image (default: $LEAP_AIDE_IMAGE or the compose default)
   --engine ENGINE  podman | docker (default: auto-detect, podman first)
+  --service-user NAME
+                   run the service as this host account (created if missing;
+                   root + rootful engine only)
   --print          print the resolved command instead of running it
   --pull           pull the image before starting
   --logs           follow the container log after start
@@ -466,13 +553,20 @@ USAGE
     export LEAP_AIDE_IMAGE="$image"
   fi
 
+  # --service-user resolves (and, when needed, creates) the host account before
+  # the WANTED_UID defaults below, so the account's ids win over both $(id -u)
+  # and values inherited from .env (the latter with a notice).
+  if [[ -n "$service_user" ]]; then
+    _resolve_service_user "$service_user" "$print_only"
+  fi
+
   # Bind mounts are not uid-translated by the kernel: the container's numeric
   # uid must equal the owner of the host directories, or the service writes
   # files the host user cannot modify. Callers may override; otherwise use the
   # invoking user, which is who owns $HOME (and therefore the mounts).
   export WANTED_UID="${WANTED_UID:-$(id -u)}"
   export WANTED_GID="${WANTED_GID:-$(id -g)}"
-  if [[ "$WANTED_UID" != "$(id -u)" || "$WANTED_GID" != "$(id -g)" ]]; then
+  if [[ -z "$service_user" ]] && [[ "$WANTED_UID" != "$(id -u)" || "$WANTED_GID" != "$(id -g)" ]]; then
     warn "WANTED_UID:WANTED_GID ${WANTED_UID}:${WANTED_GID} differs from the invoking user $(id -u):$(id -g); mounted files will be owned by the container uid"
   fi
   if [[ $EUID -eq 0 ]]; then
@@ -665,8 +759,11 @@ Server (inside the container / local dev):
   log-path    Print the server log path (for log following/tailing)
 
 Container (host side, drives compose):
-  start-docker [IMAGE] [--engine podman|docker] [--print] [--pull] [--logs]
-              Start the container; podman is preferred over docker
+  start-docker [IMAGE] [--engine podman|docker] [--service-user NAME]
+              [--print] [--pull] [--logs]
+              Start the container; podman is preferred over docker.
+              --service-user runs the service as a host account (rootful
+              engines only; the account is created when missing).
   stop-docker [--engine podman|docker]
               Stop and remove the container (compose down)
 
