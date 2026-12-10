@@ -13,8 +13,10 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 CTL = REPO_ROOT / "scripts" / "ctl.sh"
@@ -31,7 +33,13 @@ case "${1:-}" in
     if [[ "${2:-}" == "--format" ]]; then printf '%s\n' "${STUB_ROOTLESS:-false}"; fi
     exit 0 ;;
   ps)      printf '%s\n' "${STUB_CID:-cid123}"; exit 0 ;;
-  inspect) printf '%s\n' "${STUB_RUNNING:-true}"; exit 0 ;;
+  inspect)
+    case "$*" in
+      *Config.Env*)      printf 'HERMES_WEBUI_PORT=%s\n' "${STUB_CONTAINER_PORT:-8787}" ;;
+      *NetworkSettings*) printf '%s\n' "${STUB_HOST_PORT:-${STUB_CONTAINER_PORT:-8787}}" ;;
+      *)                 printf '%s\n' "${STUB_RUNNING:-true}" ;;
+    esac
+    exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
     mkdir -p "$HOME/.hermes_workspaces"; : >"$HOME/.hermes_workspaces/.uid_probe"; exit 0 ;;
@@ -50,7 +58,13 @@ case "${1:-}" in
     if [[ "${2:-}" == "--format" ]]; then printf '%s\n' "${STUB_DOCKER_SECOPT:-name=seccomp}"; fi
     exit 0 ;;
   ps)      printf '%s\n' "${STUB_CID:-cid123}"; exit 0 ;;
-  inspect) printf '%s\n' "${STUB_RUNNING:-true}"; exit 0 ;;
+  inspect)
+    case "$*" in
+      *Config.Env*)      printf 'HERMES_WEBUI_PORT=%s\n' "${STUB_CONTAINER_PORT:-8787}" ;;
+      *NetworkSettings*) printf '%s\n' "${STUB_HOST_PORT:-${STUB_CONTAINER_PORT:-8787}}" ;;
+      *)                 printf '%s\n' "${STUB_RUNNING:-true}" ;;
+    esac
+    exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
     mkdir -p "$HOME/.hermes_workspaces"; : >"$HOME/.hermes_workspaces/.uid_probe"; exit 0 ;;
@@ -76,6 +90,21 @@ for a in "$@"; do
 done
 exit 0
 """
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    """Minimal /health responder so the wrapper's host-side probe can pass."""
+
+    def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
 
 
 class CtlDockerWrapperTest(unittest.TestCase):
@@ -252,6 +281,27 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn("stub container log", result.stderr)
         self.assertLess(elapsed, 10, f"took {elapsed:.1f}s; must fail fast instead of retrying")
 
+    def test_health_wait_probes_the_published_host_port(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        published = server.server_address[1]
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              STUB_CONTAINER_PORT="8787",
+                              STUB_HOST_PORT=str(published),
+                              CTL_HEALTH_WAIT_TIMEOUT="10")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"waiting for /health on localhost:{published}", result.stdout)
+        self.assertIn("healthy: /health ok", result.stdout)
+
     def test_extra_compose_file_is_passed_through(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
@@ -264,6 +314,52 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn("docker-compose.dev.yml", up_line)
         self.assertEqual(up_line.count(" -f "), 2, up_line)
 
+    def test_no_default_compose_file_uses_only_the_given_files(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+        custom = self.root / "alt" / "custom-compose.yml"
+        custom.parent.mkdir()
+        custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
+                          encoding="utf-8")
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--no-default-docker-compose-file", "-f", str(custom))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        up_line = [line for line in self.logged().splitlines() if "up -d" in line][0]
+        self.assertIn(str(custom), up_line)
+        self.assertNotIn(str(self.root / "docker-compose.yml"), up_line)
+        self.assertEqual(up_line.count(" -f "), 1, up_line)
+
+    def test_no_default_compose_file_requires_an_explicit_file(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--no-default-docker-compose-file")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--no-default-docker-compose-file", result.stderr)
+        self.assertEqual(self.logged(), "", "compose must not run without a file")
+
+    def test_no_default_compose_file_filters_by_the_custom_project_dir(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+        custom = self.root / "alt" / "custom-compose.yml"
+        custom.parent.mkdir()
+        custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
+                          encoding="utf-8")
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--no-default-docker-compose-file", "-f", str(custom))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ps_line = [line for line in self.logged().splitlines()
+                   if line.startswith("podman ps")][0]
+        self.assertIn(
+            f"working_dir={os.path.realpath(custom.parent)}", ps_line,
+            "postflight must look up the container under the custom project dir")
+
     # ── stop ─────────────────────────────────────────────────────────────────
 
     def test_stop_docker_runs_compose_down(self):
@@ -274,6 +370,24 @@ class CtlDockerWrapperTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("down --remove-orphans", self.logged())
+
+    def test_stop_docker_no_default_compose_file_uses_only_the_given_files(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+        custom = self.root / "alt" / "custom-compose.yml"
+        custom.parent.mkdir()
+        custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
+                          encoding="utf-8")
+
+        result = self.run_ctl("stop-docker", "--no-default-docker-compose-file",
+                              "-f", str(custom))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        down_line = [line for line in self.logged().splitlines()
+                     if "down --remove-orphans" in line][0]
+        self.assertIn(str(custom), down_line)
+        self.assertNotIn(str(self.root / "docker-compose.yml"), down_line)
+        self.assertEqual(down_line.count(" -f "), 1, down_line)
 
 
 if __name__ == "__main__":
