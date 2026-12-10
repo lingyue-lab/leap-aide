@@ -12,6 +12,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -89,6 +90,39 @@ for a in "$@"; do
   fi
 done
 exit 0
+"""
+
+# --service-user tests simulate a root caller and a host account that only
+# becomes resolvable after the useradd stub runs. $STUB_USER_EXISTS is the
+# marker the id stub consults; without it `id -u NAME` / `id -g NAME` fail.
+_ID_STUB = r"""#!/usr/bin/env bash
+case "${1:-}" in
+  -u)
+    if [[ -n "${2:-}" ]]; then
+      [[ -f "${STUB_USER_EXISTS:-/nonexistent}" ]] || exit 1
+      printf '%s\n' "${STUB_USER_UID:-1234}"; exit 0
+    fi
+    printf '%s\n' "${STUB_ROOT_UID:-0}"; exit 0 ;;
+  -g)
+    if [[ -n "${2:-}" ]]; then
+      [[ -f "${STUB_USER_EXISTS:-/nonexistent}" ]] || exit 1
+      printf '%s\n' "${STUB_USER_GID:-1234}"; exit 0
+    fi
+    printf '%s\n' "${STUB_ROOT_GID:-0}"; exit 0 ;;
+esac
+exit 1
+"""
+
+_USERADD_STUB = r"""#!/usr/bin/env bash
+printf 'useradd %s\n' "$*" >>"${STUB_LOG:?}"
+: >"${STUB_USER_EXISTS:?}"
+exit 0
+"""
+
+# The postflight check stats the probe file on the host; decouple it from the
+# test runner's uid so --service-user's chosen ids can be verified.
+_STAT_STUB = r"""#!/usr/bin/env bash
+printf '%s\n' "${STUB_STAT_UID:-0}"
 """
 
 
@@ -359,6 +393,120 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn(
             f"working_dir={os.path.realpath(custom.parent)}", ps_line,
             "postflight must look up the container under the custom project dir")
+
+    # ── service account ──────────────────────────────────────────────────────
+
+    def _service_stubs(self, exists):
+        # A simulated root caller (ID_STUB reports uid 0) and a host account
+        # whose existence is controlled by the marker file.
+        self.stub("id", _ID_STUB)
+        self.stub("useradd", _USERADD_STUB)
+        self.stub("stat", _STAT_STUB)
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+        return {"STUB_USER_EXISTS": str(exists), "STUB_STAT_UID": "1234"}
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "account creation is Linux-only")
+    def test_service_user_is_created_when_missing(self):
+        exists = self.root / "user-exists"
+        env = self._service_stubs(exists)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--service-user", "leap-aide", **env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.logged()
+        self.assertIn("creating host service account 'leap-aide'", result.stdout)
+        self.assertIn("useradd --create-home", log)
+        self.assertIn("ENV WANTED_UID=1234 WANTED_GID=1234", log)
+
+    def test_service_user_existing_account_is_reused(self):
+        exists = self.root / "user-exists"
+        exists.touch()
+        env = self._service_stubs(exists)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--service-user", "leap-aide", **env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.logged()
+        self.assertNotIn("useradd", log)
+        self.assertIn("ENV WANTED_UID=1234 WANTED_GID=1234", log)
+
+    @unittest.skipIf(os.getuid() == 0, "test runner is root; cannot exercise the refusal")
+    def test_service_user_requires_root(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--service-user", "leap-aide")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires root", result.stderr)
+        self.assertNotIn("up -d", self.logged())
+
+    def test_service_user_refused_under_rootless_engine(self):
+        exists = self.root / "user-exists"
+        exists.touch()
+        env = self._service_stubs(exists)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--service-user", "leap-aide",
+                              STUB_ROOTLESS="true", **env)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("rootless", result.stderr)
+        self.assertNotIn("up -d", self.logged())
+
+    def test_service_user_rejects_ids_reserved_in_the_image(self):
+        exists = self.root / "user-exists"
+        exists.touch()
+        env = self._service_stubs(exists)
+
+        for uid in ("0", "999", "1024", "1025", "65534"):
+            with self.subTest(uid=uid):
+                self.log.write_text("", encoding="utf-8")
+                result = self.run_ctl(
+                    "start-docker", "example/img:1", "--service-user", "leap-aide",
+                    STUB_USER_UID=uid, STUB_USER_GID=uid, **env)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("--service-user", result.stderr)
+                self.assertNotIn("up -d", self.logged())
+
+    def test_service_user_print_does_not_create_a_missing_account(self):
+        env = self._service_stubs(self.root / "absent-user")
+
+        result = self.run_ctl("start-docker", "example/img:1", "--print",
+                              "--service-user", "leap-aide", **env)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--print does not create accounts", result.stderr)
+        self.assertNotIn("useradd", self.logged())
+
+    def test_service_user_print_shows_resolved_ids(self):
+        exists = self.root / "user-exists"
+        exists.touch()
+        env = self._service_stubs(exists)
+
+        result = self.run_ctl("start-docker", "example/img:1", "--print",
+                              "--service-user", "leap-aide", **env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WANTED_UID=1234 WANTED_GID=1234", result.stdout)
+        self.assertNotIn("up -d", self.logged())
+
+    def test_service_user_overrides_wanted_ids_with_a_notice(self):
+        exists = self.root / "user-exists"
+        exists.touch()
+        env = self._service_stubs(exists)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--service-user", "leap-aide",
+                              WANTED_UID="4242", WANTED_GID="4242", **env)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("overrides WANTED_UID=4242", result.stderr)
+        self.assertIn("ENV WANTED_UID=1234 WANTED_GID=1234", self.logged())
 
     # ── stop ─────────────────────────────────────────────────────────────────
 

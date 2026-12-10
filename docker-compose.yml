@@ -17,9 +17,10 @@ services:
       # Set to your host user ID: run `id -u` and `id -g` to find them.
       # Without this, the container may not be able to read your mounted files.
       # Host uid/gid that must own files inside the mounted directories.
-      # `scripts/ctl.sh start-docker` injects the invoking user's ids and handles
-      # rootless podman (userns keep-id). 1000 keeps the historical default for
-      # plain `docker compose up -d`.
+      # `scripts/ctl.sh start-docker` injects the invoking user's ids (or the
+      # `--service-user NAME` account's ids) and handles rootless podman
+      # (userns keep-id). 1000 keeps the historical default for plain
+      # `docker compose up -d`.
       # If your host uid is not 1000, export WANTED_UID=$(id -u) WANTED_GID=$(id -g)
       # before `docker compose up -d`: the entrypoint repairs workspace ownership
       # on start, but only toward the uid the container actually runs as (#42).
