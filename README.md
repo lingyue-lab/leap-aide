@@ -84,6 +84,8 @@ bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Run the service as the given UID/GID — for rootful execution (sudo or the
 # root account running the script)
 WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+# Rootful execution as a dedicated host account — created if missing (root only)
+bash scripts/ctl.sh start-docker --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # compose down
 bash scripts/ctl.sh stop-docker
 ```
@@ -93,6 +95,8 @@ After the Docker container starts successfully, open [http://localhost:8787](htt
 The current configuration mounts `~/.leap-aide-home` to `/home/leap-aide`. This single persistent directory holds all runtime data — hermes state under `/home/leap-aide/.hermes`, sessions, and the default workspace at `/home/leap-aide/default-workspace` — so the service recovers properly across restarts. Data exchange between the host machine and LeapAide also goes through `~/.leap-aide-home`.
 
 On startup the container aligns the ownership of that directory with `WANTED_UID`/`WANTED_GID`, so Workspace file creation and saving also work when the host directory was previously owned by another user. `scripts/ctl.sh start-docker` uses the invoking user's IDs automatically; with plain `docker compose up`, set `WANTED_UID=$(id -u) WANTED_GID=$(id -g)` if the host user is not 1000:1000.
+
+`--service-user NAME` is the rootful alternative to exporting `WANTED_UID`/`WANTED_GID`: it maps the container service to the named host account's IDs and creates that account when it does not exist (root only, Linux). The in-container user name is still `leap-aide`; only the numeric IDs change. It requires a rootful engine — rootless podman pins the container uid to the invoking user — takes precedence over `WANTED_UID`/`WANTED_GID`, and leaves the mounted directories to be re-owned by the entrypoint at startup.
 
 The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent home mount (`~/.leap-aide-home` on the host), so they survive container restarts and image rebuilds. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
 
