@@ -68,6 +68,16 @@ services:
       - http_proxy=
       - https_proxy=
       - no_proxy=
+    # Support nested container launch: the agent runs its own container
+    # runtime inside the workspace container.
+    cap_add:
+      - SYS_ADMIN # mount / namespace operations for the nested runtime
+      - NET_ADMIN # interface and route configuration for it
+    devices:
+      - "/dev/net/tun:/dev/net/tun" # tun device for tunnels/VPNs
+    security_opt:
+      # Unmask /proc only — do not relax the whole /proc profile.
+      - unmask=/proc/*
     restart: unless-stopped
     # In-container `ctl.sh stop` waits up to SHUTDOWN_TIMEOUT=8s for the
     # server/gateway to exit; the engine default of 10s leaves too little
