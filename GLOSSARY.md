@@ -50,7 +50,7 @@ A health-lifecycle record produced by GateAura's prober: a failure threshold was
 
 ## URL Health
 
-The reachability of the two configured Agent Bus URLs — the Agent Bus API and the agentgateway `/mcp` endpoint — as observed by LeapAide's own probes.
+The reachability of the two configured Agent Bus URLs — the Agent Bus API and the agentgateway `/mcp` endpoint — as observed by LeapAide's own probes, including the TLS handshake: a server certificate LeapAide cannot trust counts as unreachable even while the server keeps serving.
 
 ## Hermes Runtime Status
 

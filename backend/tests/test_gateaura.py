@@ -7,8 +7,10 @@ Run outside the repo conftest so these stay fast and host-independent:
 """
 
 import json
+import logging
 import os
 import sqlite3
+import ssl
 import sys
 import threading
 import types
@@ -444,3 +446,120 @@ def test_tool_calls_missing_db_returns_empty(tmp_path, monkeypatch, fake_mcp_too
         "app.api.profiles.get_active_hermes_home", lambda: tmp_path
     )
     assert gateaura._tool_call_items("alpha", 30) == []
+
+
+# ── TLS trust (AGENT_BUS_CA_FILE) ──────────────────────────────────────────
+
+# Static self-signed test CA; kept inline so the suite stays a single
+# copy-to-/tmp file with no openssl subprocess (see the module docstring).
+_EXTRA_CA_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIDGTCCAgGgAwIBAgIUfxbOk9EW5lGmVangcua6w1FVAv0wDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRbGVhcC1haWRlLXRlc3QtY2EwHhcNMjYxMjE0MDg0MDUx
+WhcNMzYxMjExMDg0MDUxWjAcMRowGAYDVQQDDBFsZWFwLWFpZGUtdGVzdC1jYTCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALqvm8SRQAntkQs7cTZgdjEp
+cfSziqApLusVdvsdtDpEqfxxroau3ZVDZOWDnQqfPF5rrupaIufsK3nbAM2trLc8
+cDWV8QHWDRIxAi+oR2u9R0m0vZO0imS7yrA2IvyClkA4pS2+r1BT1io0ZgxLdUoO
+xzsi+nA2yfcapMWOhLoBJang+j1sLjVvBpLaqQLOof/XjrtogF0cicb6RVEPagr5
+bvTqFCPFryjx7AAO39FVKDQ3aghwHQvypucqXuO1IsMG7ImtSYnlFo74DtYzdBuB
+miLbZIjzWrpZIEzc+OfjNNcsm+mYAj/XUpVvcr9lc0zl/XPQAq0mgxaFJbZpMCcC
+AwEAAaNTMFEwHQYDVR0OBBYEFFaqC9XNeHLhuRsszw6wVgcA0NZFMB8GA1UdIwQY
+MBaAFFaqC9XNeHLhuRsszw6wVgcA0NZFMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+hvcNAQELBQADggEBAItrR7LfiTEbHtYDEvjQ603PlOmnXSrBomcYjgFc44i6sJ9f
+8BXiwkK2DPk061cUnnXXgTmCj6Z5A2Hw8kZJybwnaYqunyk3JyDRDmJVtNu8NdGq
+FZD7eBJmVy8hWobpkoHs2nKTLGOOEvvURVMyk0Nu/Wa5Evxp8mUAklN1AeJA36ld
+t7SC4UuqGGPrNPwRhkwxTd8goVT1xEOgco1IJh9E2xYLklf7cscDJJObzzi/iMfl
+QL8SUqVBNgdnSklSkLB9+c8Lw+cjMwtJQxsf0+/AgVMua55S0xB71sT0MKMCc52Y
+UOwiNXYcZ96CB0fuEDI1PL1RqrPg0u77+Ba06C8=
+-----END CERTIFICATE-----
+"""
+
+
+def _system_ca_count() -> int:
+    return len(ssl.create_default_context().get_ca_certs())
+
+
+def _fresh_context(monkeypatch, ca_file: str) -> ssl.SSLContext:
+    monkeypatch.setenv("AGENT_BUS_CA_FILE", ca_file)
+    # Private cache reset: the context is built once per process in
+    # production, so each case must start from an empty cache.
+    monkeypatch.setattr(gateaura, "_ssl_context", None)
+    return gateaura._get_ssl_context()
+
+
+def _subject_common_names(context: ssl.SSLContext) -> set:
+    names = set()
+    for cert in context.get_ca_certs():
+        for rdn in cert["subject"]:
+            for key, value in rdn:
+                if key == "commonName":
+                    names.add(value)
+    return names
+
+
+def test_ssl_context_appends_extra_ca(tmp_path, monkeypatch):
+    path = tmp_path / "rootCA.pem"
+    path.write_text(_EXTRA_CA_PEM, encoding="utf-8")
+    base = _system_ca_count()
+    context = _fresh_context(monkeypatch, str(path))
+    assert len(context.get_ca_certs()) == base + 1
+    assert "leap-aide-test-ca" in _subject_common_names(context)
+
+
+def test_ssl_context_unset_keeps_system_trust(monkeypatch):
+    monkeypatch.delenv("AGENT_BUS_CA_FILE", raising=False)
+    monkeypatch.setattr(gateaura, "_ssl_context", None)
+    context = gateaura._get_ssl_context()
+    assert len(context.get_ca_certs()) == _system_ca_count()
+
+
+def test_ssl_context_missing_file_falls_back(tmp_path, monkeypatch):
+    base = _system_ca_count()
+    context = _fresh_context(monkeypatch, str(tmp_path / "absent.pem"))
+    assert len(context.get_ca_certs()) == base
+
+
+def test_ssl_context_invalid_pem_falls_back(tmp_path, monkeypatch):
+    path = tmp_path / "garbage.pem"
+    path.write_text("not a pem\n", encoding="utf-8")
+    base = _system_ca_count()
+    context = _fresh_context(monkeypatch, str(path))
+    assert len(context.get_ca_certs()) == base
+
+
+def test_ssl_context_is_built_once_and_cached(tmp_path, monkeypatch):
+    path = tmp_path / "rootCA.pem"
+    path.write_text(_EXTRA_CA_PEM, encoding="utf-8")
+    first = _fresh_context(monkeypatch, str(path))
+    assert gateaura._get_ssl_context() is first
+    # No hot reload: a later env change is ignored until the process restarts.
+    monkeypatch.setenv("AGENT_BUS_CA_FILE", str(tmp_path / "absent.pem"))
+    assert gateaura._get_ssl_context() is first
+
+
+def test_failed_ssl_context_build_is_cached_with_one_warning(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("AGENT_BUS_CA_FILE", str(tmp_path / "absent.pem"))
+    monkeypatch.setattr(gateaura, "_ssl_context", None)
+    with caplog.at_level(logging.WARNING, logger="app.api.gateaura"):
+        first = gateaura._get_ssl_context()
+        second = gateaura._get_ssl_context()
+    assert first is second
+    warnings = [r for r in caplog.records if "AGENT_BUS_CA_FILE" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_opener_carries_the_cached_ssl_context(tmp_path, monkeypatch):
+    path = tmp_path / "rootCA.pem"
+    path.write_text(_EXTRA_CA_PEM, encoding="utf-8")
+    _fresh_context(monkeypatch, str(path))
+    opener = gateaura._opener()
+    handlers = [
+        handler
+        for handler in opener.handlers
+        if isinstance(handler, urllib.request.HTTPSHandler)
+    ]
+    assert handlers
+    # urllib stores the context on the private attribute in this Python.
+    assert handlers[0]._context is gateaura._get_ssl_context()
