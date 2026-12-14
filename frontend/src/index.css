@@ -4849,7 +4849,8 @@
 }
 
 .session-list .sidebar-item,
-.skills-panel .sidebar-item {
+.skills-panel .sidebar-item,
+.gateaura-panel .sidebar-item {
   padding-left: 32px;
 }
 
