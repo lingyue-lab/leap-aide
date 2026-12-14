@@ -169,6 +169,9 @@ RUN if [ "A${BUILD_APT_PROXY:-}" != "A" ]; then \
 #   - X11/VNC observation: xvfb x11vnc openbox wmctrl xterm
 #   - Chinese input: fcitx5 fcitx5-chinese-addons fcitx5-frontend-gtk3
 #                    fcitx5-frontend-gtk4 dbus-x11 python3-dbus
+#   - uidmap: newuidmap/newgidmap — setuid helpers for creating user
+#     namespaces with a non-default uid/gid map (rootless podman/docker,
+#     unshare --map-users). Not in install.sh's list; Dockerfile-only.
 #
 # Note: these intentionally overlap with install.sh's system-deps section.
 # install.sh is idempotent (checks `command -v X` before installing) so the
@@ -240,6 +243,7 @@ RUN if [ "A${BUILD_APT_PROXY:-}" != "A" ]; then \
 RUN apt-get update -y --fix-missing --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         apt-utils locales sudo curl rsync openssh-client git gh \
+        uidmap \
         python3.12 python3.12-venv \
         xvfb x11vnc openbox wmctrl xterm \
         fcitx5 fcitx5-chinese-addons fcitx5-frontend-gtk3 \
