@@ -111,12 +111,13 @@ beforeEach(() => {
 });
 
 describe('GateAuraPanel — sidebar', () => {
-  it('shows each target probe state in the MCP list', () => {
+  it('shows a dot-only probe status in the MCP list', () => {
     render(<GateAuraPanel />);
 
-    // The probe label falls back to the raw state when the test bundle has
-    // no GateAura translations.
-    expect(screen.getByText('not_monitored')).toBeInTheDocument();
+    // Dot only: the probe label stays as tooltip/a11y text and falls back to
+    // the raw state when the test bundle has no GateAura translations.
+    expect(screen.getByTitle('not_monitored')).toBeInTheDocument();
+    expect(screen.queryByText('not_monitored')).not.toBeInTheDocument();
   });
 
   it('does not render Agent Bus overall status or endpoint URLs', () => {

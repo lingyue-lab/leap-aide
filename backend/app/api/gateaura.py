@@ -31,6 +31,7 @@ import os
 import queue
 import re
 import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
@@ -170,6 +171,10 @@ def _timeout() -> float:
         return 5.0
 
 
+def _ca_file() -> str:
+    return _env("AGENT_BUS_CA_FILE")
+
+
 def _now_iso() -> str:
     return (
         datetime.now(timezone.utc)
@@ -231,10 +236,54 @@ _session_expires_at: float = 0.0
 _login_block_until: float = 0.0
 
 
+_ssl_context: ssl.SSLContext | None = None
+_ssl_context_lock = threading.Lock()
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """System trust plus the optional operator-supplied private root CA.
+
+    AGENT_BUS_CA_FILE is additive: create_default_context() keeps the system
+    bundle and load_verify_locations() appends the extra PEM, so every other
+    HTTPS call in the process is unaffected. An unusable file degrades to
+    system-only trust with one warning — the same warn-and-degrade contract
+    as HERMES_WEBUI_TLS_CERT — and the panel then surfaces the raw TLS error.
+    """
+    context = ssl.create_default_context()
+    path = _ca_file()
+    if not path:
+        return context
+    try:
+        context.load_verify_locations(cafile=path)
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        logger.warning(
+            "AGENT_BUS_CA_FILE %s is unusable, using system trust only: %s",
+            path,
+            exc,
+        )
+    return context
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    # Built once per process: the env is fixed at startup and there is no
+    # hot-reload path (changing AGENT_BUS_CA_FILE restarts the container).
+    # A failed build is cached as well, so the warning is logged once.
+    global _ssl_context
+    with _ssl_context_lock:
+        if _ssl_context is None:
+            _ssl_context = _build_ssl_context()
+        return _ssl_context
+
+
 def _opener() -> urllib.request.OpenerDirector:
     # The configured base URL is a LAN address; host proxy env vars must not
     # intercept it (GateAura's own Go client deliberately ignores HTTP_PROXY).
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # The HTTPS handler carries the cached context so AGENT_BUS_CA_FILE's
+    # private root is trusted without touching process-wide TLS settings.
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_get_ssl_context()),
+    )
 
 
 def _http_json(

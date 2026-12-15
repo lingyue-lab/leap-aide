@@ -50,7 +50,7 @@ GateAura 探测器产生的健康生命周期记录：达到失败阈值、targe
 
 ## URL 健康
 
-LeapAide 自行探测的两个 Agent Bus URL 的可达性：Agent Bus API 与 agentgateway `/mcp` 端点。
+LeapAide 自行探测的两个 Agent Bus URL 的可达性：Agent Bus API 与 agentgateway `/mcp` 端点，含 TLS 握手——LeapAide 无法信任的服务端证书即计为不可达，即使服务仍在正常响应。
 
 ## Hermes 运行时状态
 

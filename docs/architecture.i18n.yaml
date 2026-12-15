@@ -63,3 +63,6 @@
 /leapaide-architecture-guide/architecture-decision-records-adr/adr-001-agent-bus-panel-read-only-catalog-over-a-single-agentgateway-connection:
   en: 846148b20e4b0f9d
   zh: 6b0210b64e908846
+/leapaide-architecture-guide/architecture-decision-records-adr/adr-002-gateaura-client-scoped-additive-trust-for-a-private-root-ca:
+  en: 37acd4165fb46cbb
+  zh: 0348e1ab7a4690d1

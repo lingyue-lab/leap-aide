@@ -307,3 +307,8 @@ WebUI 展示的每个模型都以 `@provider:model` 标识。provider 段按**�
 - **决策：** Agent Bus 面板（由 GateAura 支撑）通过 LeapAide 后端代理读取 GateAura REST API 的 MCP target 与探测状态，并探测 Agent Bus API 与网关 `/mcp` 的 URL 可达性。网关 URL 默认取 Agent Bus API 主机的 `8788` 端口，可用 `AGENT_BUS_GATEWAY_BASE_URL` 覆盖。LeapAide 幂等确保当前 Hermes profile 的 `mcp_servers` 中存在唯一的 `agent_bus` 条目，指向 agentgateway 的 `/mcp` 端点，然后重新加载本地 MCP 运行时。可选的 `AGENT_BUS_GATEWAY_HOST` 为不会按 target 重写 Host 的 gateway 提供固定 Host 头。Target 是只读目录条目，不提供 per-target 安装或卸载。LeapAide 从不调用 GateAura 的 target 写接口。面板的网关状态只报告 `AGENT_BUS_BASE_URL` 与网关 URL 的 HTTP 可达性；单个 target 的 MCP 健康来自 GateAura 的探测状态并显示在 target 列表中，因此某个上游 target 不可用不会把 BUS 或 GATEWAY 本身标记为失败。
 - **理由：** agentgateway 把多个 target 多路复用在一个 MCP 端点之后，per-target 的 Hermes 条目要么绕过网关，要么重复同一套聚合工具。单一受管网关条目把上游凭据与策略留在网关，让 Hermes 看到全部目录 target，并让面板保持只读。该 entry 在首次激活面板时幂等 ensure，且不会自动移除。
 - **状态：** 已接受（2026-12-04）。
+
+### ADR-002：GateAura 客户端：私有根 CA 的作用域追加信任
+- **决策：** `backend/app/api/gateaura.py` 中的 GateAura HTTP 客户端接受可选的 `AGENT_BUS_CA_FILE`，指向存放私有根 CA 的 PEM 文件。该文件被加载进一个以 `ssl.create_default_context()` 为基础、按进程缓存的 `ssl.SSLContext`，因此它在系统信任**之外**追加生效，且该 context 只挂载到本模块的 `urllib` opener——REST 请求与 URL 健康探测都经由它。文件缺失或不可用时记一条 warning 并回退为仅系统信任，与 `HERMES_WEBUI_TLS_CERT` 的做法一致；不做启动预检、不做热重载，修改该变量需要重启容器。该变量不影响 Hermes SDK 到网关的 MCP 连接。
+- **理由：** GateAura 端点可能出示由私有 CA（如 mkcert）签发、容器系统信任库中没有的证书，面板因此报 `CERTIFICATE_VERIFY_FAILED`。其它方案被否决：全局 `SSL_CERT_FILE` 会为进程内所有 TLS 使用者整体替换默认信任文件（容器内实测：系统 bundle 塌缩成所指的单个文件），且极易误配成切断无关 HTTPS；在 entrypoint 里把根证书装进容器信任库是隐式改动，需要 root 与精简运行时镜像中未必存在的 `ca-certificates` 包，并波及每一个进程。作用域化的追加变量保住系统信任，把私有根限制在唯一需要它的客户端内，并延续既有 `AGENT_BUS_*` 变量族。
+- **状态：** 已接受（2026-12-14）。

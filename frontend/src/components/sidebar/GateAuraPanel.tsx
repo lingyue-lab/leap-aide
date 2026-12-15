@@ -18,22 +18,25 @@ function ServerProbeStatus({ server }: { server: GateAuraServer }) {
   const label = String(
     t(probeLabelKey(server.probe.state), { defaultValue: server.probe.state }),
   );
+  // Dot only — the label stays as tooltip/a11y text. The 24px wrapper is the
+  // chat panel's dot geometry: its center lands on the same vertical axis as
+  // the group count badge (item padding-right 16 + half the wrapper = 28px,
+  // count badge padding-right 12 + half its 32px width = 28px).
   return (
     <span
-      className="flex items-center gap-1 flex-none text-sm"
-      style={{ color }}
+      className="sidebar-item-dot-wrap"
       title={server.probe.lastError || label}
+      aria-label={label}
     >
       <span
         style={{
-          width: 6,
-          height: 6,
+          width: 7,
+          height: 7,
           borderRadius: '50%',
           background: color,
           flex: 'none',
         }}
       />
-      <span className="truncate">{label}</span>
     </span>
   );
 }
@@ -61,7 +64,7 @@ export default function GateAuraPanel() {
   );
 
   return (
-    <div className="flex flex-col flex-1 overflow-hidden">
+    <div className="gateaura-panel flex flex-col flex-1 overflow-hidden">
       <div className="sidebar-header">
         <span className="sidebar-header-title">{t('tabs.gateaura')}</span>
         <div className="sidebar-header-actions">

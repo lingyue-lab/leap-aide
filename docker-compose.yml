@@ -54,6 +54,9 @@ services:
       - AGENT_BUS_GATEWAY_BASE_URL=${AGENT_BUS_GATEWAY_BASE_URL:-}
       - AGENT_BUS_GATEWAY_HOST=${AGENT_BUS_GATEWAY_HOST:-}
       - AGENT_BUS_TIMEOUT_S=${AGENT_BUS_TIMEOUT_S:-}
+      # PEM file (a private root CA) trusted in addition to the system bundle
+      # by the GateAura client only, e.g. /home/leap-aide/.certs/rootCA.pem.
+      - AGENT_BUS_CA_FILE=${AGENT_BUS_CA_FILE:-}
       # Default workspace sits inside the mounted home, so it persists across
       # rebuilds and is reachable from the host at ~/.leap-aide-home/default-workspace.
       - HERMES_WEBUI_DEFAULT_WORKSPACE=/home/leap-aide/default-workspace
