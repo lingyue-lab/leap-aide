@@ -80,14 +80,14 @@ Web App 启动运行：
 ```bash
 # Run the service as the invoking user's UID/GID — for rootless execution
 # (a normal, unprivileged account running the script)
-bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Run the service as the given UID/GID — for rootful execution (sudo or the
 # root account running the script)
-WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Rootful execution as a dedicated host account — created if missing (root only)
-bash scripts/ctl.sh start-docker --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # compose down
-bash scripts/ctl.sh stop-docker
+bash scripts/ctl.sh stop-docker -f docker-compose.mono.yml
 ```
 
 Docker 容器启动成功后，用户直接访问 [http://localhost:8787](http://localhost:8787) 即可使用系统。默认登录密码为 `lingyue-lab`。
@@ -100,7 +100,7 @@ Docker 容器启动成功后，用户直接访问 [http://localhost:8787](http:/
 
 镜像内置 GitHub CLI(`gh`)以及 `gh token` 扩展，Agent 可以直接执行 `gh pr`、`gh issue`、`gh api` 等命令，也可以用 `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>` 签发短期有效的 GitHub App installation access token。在容器终端里执行一次 `gh auth login` 即可完成认证；凭据保存在 `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`，即持久化挂载卷 `~/.leap-aide-home` 内，因此容器重启、镜像重建后依然有效。也可以在 `docker compose up` 之前导出 `GH_TOKEN`，通过环境变量传入令牌。
 
-更多详细配置见 `docker-compose.yml`，用户可根据需要更改发布端口以及更改系统配置。系统的配置全部通过环境变量进行。
+更多详细配置见 `docker-compose.mono.yml`（单容器）与 `docker-compose.yml`（sidecar），用户可根据需要更改发布端口以及更改系统配置。系统的配置全部通过环境变量进行。
 
 构建 Docker 镜像：
 

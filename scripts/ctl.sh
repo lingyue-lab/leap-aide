@@ -374,19 +374,10 @@ _engine_rootless() {
   esac
 }
 
-# Every compose call runs from the repo root with an absolute -f, so the command
-# behaves the same no matter which directory the caller is in (project name,
-# .env lookup). We deliberately avoid `--project-directory`: podman-compose only
-# grew that flag in recent releases, while `cd` works everywhere.
-#
-# Pass "true" to skip the repository file: --no-default-docker-compose-file
-# makes the caller's -f files the complete file set. start and stop must use
-# the same set so both resolve the same compose project.
-_compose_files() {
-  if [[ "${1:-false}" != "true" ]]; then
-    printf '%s\n' "-f" "$PROJECT_ROOT/docker-compose.yml"
-  fi
-}
+# Compose files come only from explicit -f flags; there is no default file.
+# start-docker and stop-docker must receive the same set of -f files so both
+# resolve the same compose project. Relative -f paths resolve against the repo
+# root because every compose call runs from there (_compose_run's cd).
 
 _compose_run() {
   ( cd "$PROJECT_ROOT" && "${_COMPOSE[@]}" "$@" )
@@ -551,7 +542,6 @@ _resolve_service_user() {
 # ── Command: start-docker ──
 cmd_start_docker() {
   local image="" engine_opt="" service_user="" print_only=false pull=false follow=false
-  local no_default_file=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -572,7 +562,6 @@ cmd_start_docker() {
       --print)    print_only=true; shift ;;
       --pull)     pull=true; shift ;;
       --logs)     follow=true; shift ;;
-      --no-default-docker-compose-file) no_default_file=true; shift ;;
       -h|--help)
         cat <<'USAGE'
 Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
@@ -581,12 +570,10 @@ Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
   --service-user NAME
                    run the service as this host account (created if missing;
                    root + rootful engine only)
+  -f FILE          compose file; required, repeat for overlays
   --print          print the resolved command instead of running it
   --pull           pull the image before starting
   --logs           follow the container log after start
-  --no-default-docker-compose-file
-                   use only the -f files given (skip the repository
-                   docker-compose.yml; requires at least one -f)
 USAGE
         return 0 ;;
       -*) die "start-docker: unknown option '$1'" ;;
@@ -596,8 +583,8 @@ USAGE
     esac
   done
 
-  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
-    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  if [[ ${#extra_files[@]} -eq 0 ]]; then
+    die "start-docker requires at least one -f <compose-file> (e.g. -f docker-compose.mono.yml or -f docker-compose.yml)"
   fi
   _container_guard start-docker
   _detect_compose "$engine_opt"
@@ -626,14 +613,11 @@ USAGE
     warn "running as root (HOME=$HOME): the mounts come from root's home and the service runs as uid ${WANTED_UID}"
   fi
 
-  local -a files
-  mapfile -t files < <(_compose_files "$no_default_file")
-  if [[ ${#extra_files[@]} -gt 0 ]]; then
-    local ef
-    for ef in "${extra_files[@]}"; do
-      files+=(-f "$ef")
-    done
-  fi
+  local -a files=()
+  local ef
+  for ef in "${extra_files[@]}"; do
+    files+=(-f "$ef")
+  done
   _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
@@ -647,8 +631,8 @@ USAGE
   fi
 
   # The first -f file fixes the compose project dir, and therefore the
-  # working_dir label that _container_id matches on. Without the default file
-  # that directory is the caller's, not PROJECT_ROOT.
+  # working_dir label that _container_id matches on. Relative paths resolve
+  # against PROJECT_ROOT because _compose_run cds there first.
   local project_dir
   project_dir=$(_compose_project_dir "${files[1]}")
 
@@ -785,7 +769,6 @@ USAGE
 # ── Command: stop-docker ──
 cmd_stop_docker() {
   local engine_opt=""
-  local no_default_file=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -796,25 +779,21 @@ cmd_stop_docker() {
       -f|--file)
         [[ -n "${2:-}" ]] || die "$1 needs a compose file argument"
         extra_files+=("$2"); shift 2 ;;
-      --no-default-docker-compose-file) no_default_file=true; shift ;;
-      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] [-f file] [--no-default-docker-compose-file]"; return 0 ;;
+      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] -f FILE..."; return 0 ;;
       *) die "stop-docker: unknown option '$1'" ;;
     esac
   done
-  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
-    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  if [[ ${#extra_files[@]} -eq 0 ]]; then
+    die "stop-docker requires at least one -f <compose-file> (e.g. -f docker-compose.mono.yml or -f docker-compose.yml)"
   fi
   _container_guard stop-docker
   _detect_compose "$engine_opt"
 
-  local -a files
-  mapfile -t files < <(_compose_files "$no_default_file")
-  if [[ ${#extra_files[@]} -gt 0 ]]; then
-    local ef
-    for ef in "${extra_files[@]}"; do
-      files+=(-f "$ef")
-    done
-  fi
+  local -a files=()
+  local ef
+  for ef in "${extra_files[@]}"; do
+    files+=(-f "$ef")
+  done
   _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
@@ -838,16 +817,16 @@ Server (inside the container / local dev):
 
 Container (host side, drives compose):
   start-docker [IMAGE] [--engine podman|docker] [--service-user NAME]
-              [--print] [--pull] [--logs]
-              [-f FILE]... [--no-default-docker-compose-file]
+              [--print] [--pull] [--logs] -f FILE...
               Start the container; podman is preferred over docker.
               --service-user runs the service as a host account (rootful
               engines only; the account is created when missing).
-              --no-default-docker-compose-file uses only the -f files given
-              instead of also loading the repository docker-compose.yml.
-  stop-docker [--engine podman|docker] [-f FILE]...
-              [--no-default-docker-compose-file]
-              Stop and remove the container (compose down)
+              At least one -f compose file is required — e.g.
+              -f docker-compose.mono.yml — and start and stop must be given
+              the same set; pass -f again for overlay files.
+  stop-docker [--engine podman|docker] -f FILE...
+              Stop and remove the container (compose down); requires the same
+              -f files as start-docker (e.g. -f docker-compose.mono.yml)
 
 For build operations, use: ./scripts/build.sh
 USAGE

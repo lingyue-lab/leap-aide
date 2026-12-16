@@ -80,14 +80,14 @@ To start and run the web app:
 ```bash
 # Run the service as the invoking user's UID/GID — for rootless execution
 # (a normal, unprivileged account running the script)
-bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Run the service as the given UID/GID — for rootful execution (sudo or the
 # root account running the script)
-WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Rootful execution as a dedicated host account — created if missing (root only)
-bash scripts/ctl.sh start-docker --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # compose down
-bash scripts/ctl.sh stop-docker
+bash scripts/ctl.sh stop-docker -f docker-compose.mono.yml
 ```
 
 After the Docker container starts successfully, open [http://localhost:8787](http://localhost:8787) to use the system. The default login password is `lingyue-lab`.
@@ -100,7 +100,7 @@ On startup the container aligns the ownership of that directory with `WANTED_UID
 
 The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent home mount (`~/.leap-aide-home` on the host), so they survive container restarts and image rebuilds. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
 
-See `docker-compose.yml` for more detailed configuration; change the published port and the system configuration as needed. All system configuration is done through environment variables.
+See `docker-compose.mono.yml` (single container) and `docker-compose.yml` (sidecar) for more detailed configuration; change the published port and the system configuration as needed. All system configuration is done through environment variables.
 
 Building the Docker image:
 

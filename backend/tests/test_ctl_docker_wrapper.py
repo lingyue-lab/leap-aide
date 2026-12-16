@@ -186,7 +186,13 @@ class CtlDockerWrapperTest(unittest.TestCase):
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
 
-    def run_ctl(self, *args, **overrides):
+    def run_ctl(self, *args, no_f=False, **overrides):
+        # Issue #159: start/stop-docker require at least one explicit -f.
+        # Inject the repository compose file unless the caller passes its
+        # own -f (or opts out with no_f=True to test the refusal).
+        if (not no_f and args and args[0] in ("start-docker", "stop-docker")
+                and "-f" not in args):
+            args = (args[0], "-f", "docker-compose.yml", *args[1:])
         env = dict(self.env)
         env.update(overrides)
         return subprocess.run(
@@ -231,7 +237,6 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
 
         result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file",
                               "-f", "docker-compose.mono.yml", STUB_ROOTLESS="true")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -357,6 +362,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
 
         result = self.run_ctl("start-docker", "example/img:1",
+                              "-f", "docker-compose.yml",
                               "-f", "docker-compose.dev.yml")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -364,7 +370,18 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn("docker-compose.dev.yml", up_line)
         self.assertEqual(up_line.count(" -f "), 2, up_line)
 
-    def test_no_default_compose_file_uses_only_the_given_files(self):
+    def test_start_docker_requires_an_explicit_file(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1", no_f=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("-f", result.stderr)
+        self.assertIn("docker-compose.mono.yml", result.stderr)
+        self.assertEqual(self.logged(), "", "compose must not run without a file")
+
+    def test_start_docker_uses_only_given_files(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -372,8 +389,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file", "-f", str(custom))
+        result = self.run_ctl("start-docker", "example/img:1", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         up_line = [line for line in self.logged().splitlines() if "up -d" in line][0]
@@ -381,18 +397,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertNotIn(str(self.root / "docker-compose.yml"), up_line)
         self.assertEqual(up_line.count(" -f "), 1, up_line)
 
-    def test_no_default_compose_file_requires_an_explicit_file(self):
-        self.stub("podman", _PODMAN_STUB)
-        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
-
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file")
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("--no-default-docker-compose-file", result.stderr)
-        self.assertEqual(self.logged(), "", "compose must not run without a file")
-
-    def test_no_default_compose_file_filters_by_the_custom_project_dir(self):
+    def test_start_docker_custom_project_dir(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -400,8 +405,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file", "-f", str(custom))
+        result = self.run_ctl("start-docker", "example/img:1", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         ps_line = [line for line in self.logged().splitlines()
@@ -535,7 +539,18 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("down --remove-orphans", self.logged())
 
-    def test_stop_docker_no_default_compose_file_uses_only_the_given_files(self):
+    def test_stop_docker_requires_an_explicit_file(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("stop-docker", no_f=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("-f", result.stderr)
+        self.assertIn("docker-compose.mono.yml", result.stderr)
+        self.assertEqual(self.logged(), "")
+
+    def test_stop_docker_uses_only_given_files(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -543,8 +558,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("stop-docker", "--no-default-docker-compose-file",
-                              "-f", str(custom))
+        result = self.run_ctl("stop-docker", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         down_line = [line for line in self.logged().splitlines()
