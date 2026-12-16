@@ -16,6 +16,7 @@ from app.api.streaming import (
     _new_turn_start_index,
     _stamp_timestamps_forward_backward,
 )
+from tests.conftest import TEST_STATE_DIR
 
 
 @pytest.fixture
@@ -30,6 +31,10 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_BASE_HOME", str(fake_home))
     monkeypatch.setattr(models, "SESSION_DIR", session_dir)
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    # The default hermes-home path is captured at import time, so the env vars
+    # above alone do not redirect the singleton. Point it at a per-test file.
+    monkeypatch.setattr(models, "_resolve_state_db_path", lambda: fake_home / "state.db")
+    assert models._resolve_state_db_path() != (TEST_STATE_DIR / "state.db")
     try:
         _close_session_db()
     except BaseException:
