@@ -44,7 +44,18 @@ def test_sidecar_leap_aide_env_superset_of_mono():
     side = _load("docker-compose.yml")["services"]["leap-aide"]
     missing = _env_keys(mono) - _env_keys(side)
     assert not missing, f"sidecar leap-aide env missing mono keys: {sorted(missing)}"
-    assert "LEAP_AIDE_ROLE" in _env_keys(side)
+    # Value pin (R2): a flip to edge would ship a second cron executor
+    # (spec §2 anti-goal) while keeping key-presence green.
+    assert _env_map(side)["LEAP_AIDE_ROLE"] == "webui"
+
+
+def test_no_compose_file_sets_leap_aide_role_edge():
+    # Text-level guard (R2): LEAP_AIDE_ROLE=edge belongs to the Dockerfile
+    # edge stage (Task 6), never to compose — a compose-level edge role on
+    # the leap-aide service would be a second cron ticker/executor.
+    for name in ("docker-compose.yml", "docker-compose.mono.yml"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert "LEAP_AIDE_ROLE=edge" not in text, f"{name} must not set LEAP_AIDE_ROLE=edge"
 
 
 def test_api_server_env_is_injected_in_both_topologies():
