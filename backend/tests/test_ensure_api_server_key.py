@@ -48,3 +48,16 @@ def test_existing_env_key_wins_without_file(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout == "host-provided-key-16plus"
     assert not (home / ".api_server_key").exists()
+
+
+def test_invalid_existing_key_file_fails_hard(tmp_path):
+    # R3: an empty/corrupt key file (winner died mid-write, or a stale
+    # file) must never be exported — the run fails non-zero instead.
+    home = tmp_path / "home"
+    home.mkdir()
+    key_file = home / ".api_server_key"
+    key_file.write_text("", encoding="utf-8")
+    result = _run(home)
+    assert result.returncode != 0, result.stdout
+    assert not re.fullmatch(r"[0-9a-f]{64}", result.stdout), result.stdout
+    assert str(key_file) in result.stderr, result.stderr
