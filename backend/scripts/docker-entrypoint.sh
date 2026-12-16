@@ -550,6 +550,15 @@ echo "-- hermes-agent venv: $_agent_python"
 source /app/backend/scripts/ensure-api-server-key.sh
 ensure_api_server_key
 
+# Edge role (issue #159): the edge image runs only the gateway. The shared
+# prelude above (uid swap, env load, API_SERVER_KEY) is identical for both
+# roles; control then passes to scripts/edge/entrypoint.sh instead of the
+# WebUI server.
+if [[ "${LEAP_AIDE_ROLE:-mono}" == "edge" ]]; then
+  echo "== Running edge gateway (scripts/edge/entrypoint.sh)"
+  exec bash /app/scripts/edge/entrypoint.sh
+fi
+
 echo ""; echo "== Running leap-aide (via scripts/ctl.sh)"
 
 # Pin the interpreter to the agent venv (dev parity: bootstrap.py's

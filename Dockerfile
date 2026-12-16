@@ -1418,3 +1418,11 @@ COPY --chmod=555 backend/scripts/docker-entrypoint.sh /leap-aide-entrypoint.sh
 EXPOSE 8787
 
 ENTRYPOINT ["/leap-aide-entrypoint.sh"]
+
+# ── Edge sidecar image (issue #159) ─────────────────────────────────────────
+# Same layers as runtime: the hermes-agent version lock-step with
+# leap-aide-runtime is structural (FROM runtime), only the role differs.
+# LEAP_AIDE_ROLE makes the shared entrypoint run only the gateway
+# (A2A/IM inbound + all cron); scripts/edge/entrypoint.sh does the exec.
+FROM runtime AS edge
+ENV LEAP_AIDE_ROLE=edge

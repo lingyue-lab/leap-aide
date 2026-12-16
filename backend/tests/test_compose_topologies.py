@@ -83,8 +83,7 @@ def test_sidecar_edge_binds_all_interfaces_without_publishing():
     assert edge["WANTED_UID"] == "${WANTED_UID:-1000}"
 
 
-@pytest.mark.xfail(reason="edge stage lands in Task 6", strict=True)
 def test_dockerfile_edge_stage_is_from_runtime():
-    # Red until Task 6 lands the edge stage; see Task 6 Step 4.
+    # Green since Task 6 landed the edge stage (issue #159).
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"^FROM runtime AS edge$", text, re.M)

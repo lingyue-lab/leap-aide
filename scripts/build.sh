@@ -41,6 +41,7 @@ RELEASE=false
 BUILD_DOCKER_IMAGE=false
 DOCKER_IMAGE=""
 DOCKER_NO_CACHE=false
+DOCKER_TARGET="${DOCKER_TARGET:-runtime}"
 
 # If no arguments, build everything
 if [ $# -eq 0 ]; then
@@ -83,6 +84,11 @@ while [[ $# -gt 0 ]]; do
       DOCKER_IMAGE="$2"
       shift 2
       ;;
+    --docker-target)
+      [[ $# -ge 2 && "$2" != -* ]] || die "--docker-target requires a value (e.g. runtime, edge)"
+      DOCKER_TARGET="$2"
+      shift 2
+      ;;
     --docker-no-cache)
       DOCKER_NO_CACHE=true
       shift
@@ -99,6 +105,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --release, -r     Release build (minified)"
       echo "  --docker-image <name:tag>   Build the runtime container image (buildah)"
       echo "  --docker-no-cache           Disable layer cache for the container build"
+      echo "  --docker-target <stage>   Dockerfile stage to build (default: runtime; edge = leap-aide-edge)"
       echo "  -h, --help        Show this help"
       echo ""
       echo "Container image build (standalone mode; everything is env-driven):"
@@ -135,6 +142,7 @@ while [[ $# -gt 0 ]]; do
       echo "  ./scripts/build.sh -c -a        # Clean and rebuild all"
       echo "  ./scripts/build.sh -w           # Watch frontend for changes"
       echo "  ./scripts/build.sh --docker-image leap-aide:runtime"
+      echo "  ./scripts/build.sh --docker-image leap-aide-edge:0.1.0 --docker-target edge"
       exit 0
       ;;
     *)
@@ -268,7 +276,8 @@ build_backend() {
 }
 
 # ── Container image build ─────────────────────────────────────────────────
-# Builds the `runtime` stage of the repo-root Dockerfile with buildah.
+# Builds a stage of the repo-root Dockerfile with buildah — `runtime` by
+# default, `edge` (leap-aide-edge) when --docker-target selects it.
 # Ported from .lingyue-lab/scripts/test-build-runtime-image.sh.
 #
 # Everything site-specific (proxy, package mirrors, git host, registry tag,
@@ -458,7 +467,7 @@ build_container_image() {
     build --layers --jobs 0
     --network="${DOCKER_NETWORK:-host}"
     --http-proxy=false
-    --target runtime
+    --target "${DOCKER_TARGET}"
   )
   if [ "$DOCKER_NO_CACHE" = true ]; then
     cmd+=(--no-cache)
@@ -474,7 +483,7 @@ build_container_image() {
   fi
   cmd+=(--tag "$DOCKER_IMAGE" -f "$PROJECT_ROOT/Dockerfile" "$PROJECT_ROOT")
 
-  _dlog "buildah build --target runtime → ${DOCKER_IMAGE}"
+  _dlog "buildah build --target ${DOCKER_TARGET} → ${DOCKER_IMAGE}"
   _dlog "  store                 = ${BUILDAH_ROOT:-<buildah default>}"
   _dlog "  runroot               = ${BUILDAH_RUNROOT:-<buildah default>}"
   _dlog "  context               = ${PROJECT_ROOT}"
@@ -495,7 +504,7 @@ build_container_image() {
     die "container image build failed (exit=$rc) — full log: $DOCKER_LOG_FILE"
   fi
 
-  ok "runtime build OK — ${DOCKER_IMAGE}"
+  ok "${DOCKER_TARGET} build OK — ${DOCKER_IMAGE}"
   say ""
   say "${B}Manual verification (optional):${R}"
   say "  ${ba_display} images ${DOCKER_IMAGE} --format '{{.Name}}:{{.Tag}}\t{{.Size}}'"
