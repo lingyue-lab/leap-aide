@@ -544,6 +544,12 @@ if [ ! -x "$_agent_python" ]; then
 fi
 echo "-- hermes-agent venv: $_agent_python"
 
+# Shared api_server key (issue #159): the gateway (api_server) and the WebUI
+# manual-run proxy must see the same value in both compose topologies.
+# /app hardcode matches the existing _ctl=/app/scripts/ctl.sh pattern.
+source /app/backend/scripts/ensure-api-server-key.sh
+ensure_api_server_key
+
 echo ""; echo "== Running leap-aide (via scripts/ctl.sh)"
 
 # Pin the interpreter to the agent venv (dev parity: bootstrap.py's
