@@ -1,0 +1,79 @@
+"""Topology consistency tests for the dual compose files (issue #159)."""
+import pathlib
+import re
+
+import pytest
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
+def _load(name: str) -> dict:
+    return yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+
+
+def _env_keys(service: dict) -> set:
+    env = service.get("environment") or []
+    keys = set()
+    for item in env:
+        if isinstance(item, str):
+            keys.add(item.split("=", 1)[0])
+        elif isinstance(item, dict):
+            keys.update(item.keys())
+    return keys
+
+
+def _env_map(service: dict) -> dict:
+    out = {}
+    for item in service.get("environment") or []:
+        if isinstance(item, str) and "=" in item:
+            k, v = item.split("=", 1)
+            out[k] = v
+    return out
+
+
+def test_both_topologies_define_leap_aide_service():
+    mono = _load("docker-compose.mono.yml")
+    side = _load("docker-compose.yml")
+    assert "leap-aide" in mono["services"]
+    assert "leap-aide" in side["services"]
+
+
+def test_sidecar_leap_aide_env_superset_of_mono():
+    mono = _load("docker-compose.mono.yml")["services"]["leap-aide"]
+    side = _load("docker-compose.yml")["services"]["leap-aide"]
+    missing = _env_keys(mono) - _env_keys(side)
+    assert not missing, f"sidecar leap-aide env missing mono keys: {sorted(missing)}"
+    assert "LEAP_AIDE_ROLE" in _env_keys(side)
+
+
+def test_api_server_env_is_injected_in_both_topologies():
+    mono = _env_map(_load("docker-compose.mono.yml")["services"]["leap-aide"])
+    side = _env_map(_load("docker-compose.yml")["services"]["leap-aide"])
+    for env in (mono, side):
+        assert env["API_SERVER_PORT"] == "${LEAP_AIDE_API_SERVER_PORT:-8642}"
+        assert env["API_SERVER_KEY"] == "${LEAP_AIDE_API_SERVER_KEY:-}"
+    # Same-value rule: each topology points the proxy at its gateway location.
+    assert mono["API_SERVER_HOST"] == "127.0.0.1"
+    assert side["API_SERVER_HOST"] == "edge"
+
+
+def test_sidecar_defines_edge_service_sharing_home_mount():
+    edge = _load("docker-compose.yml")["services"]["edge"]
+    assert "${HOME}/.leap-aide-home:/home/leap-aide" in edge["volumes"]
+    assert "ports" not in edge, "api_server must not be published to the host"
+    assert edge["restart"] == "unless-stopped"
+
+
+def test_sidecar_edge_binds_all_interfaces_without_publishing():
+    edge = _env_map(_load("docker-compose.yml")["services"]["edge"])
+    assert edge["API_SERVER_HOST"] == "0.0.0.0"
+    assert edge["HERMES_HOME"] == "/home/leap-aide/.hermes"
+    assert edge["WANTED_UID"] == "${WANTED_UID:-1000}"
+
+
+@pytest.mark.xfail(reason="edge stage lands in Task 6", strict=True)
+def test_dockerfile_edge_stage_is_from_runtime():
+    # Red until Task 6 lands the edge stage; see Task 6 Step 4.
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^FROM runtime AS edge$", text, re.M)

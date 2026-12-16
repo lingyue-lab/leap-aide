@@ -458,9 +458,15 @@ _prepare_userns_override() {
   if [[ "$_COMPOSE_KIND" != "podman-compose" ]] || ! _engine_rootless; then
     return 0
   fi
-  local f
+  local f first="$1"
+  [[ "$first" = /* ]] || first="$PROJECT_ROOT/$first"
   f=$(mktemp "${TMPDIR:-/tmp}/leap-aide-userns.XXXXXX") || return 1
   printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n' >"$f" || return 1
+  # Sidecar topology (issue #159): keep-id must cover every service that
+  # mounts the shared home — but only when the compose file defines it.
+  if grep -qE '^  edge:' "$first" 2>/dev/null; then
+    printf '  edge:\n    userns_mode: keep-id\n' >>"$f" || return 1
+  fi
   _CTL_TMP_FILES+=("$f")
   _OVERRIDE_FILE="$f"
 }
@@ -628,7 +634,7 @@ USAGE
       files+=(-f "$ef")
     done
   fi
-  _prepare_userns_override || die "could not create the userns override file"
+  _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
     info "rootless podman detected: adding userns_mode=keep-id (container uid == host uid)"
@@ -809,7 +815,7 @@ cmd_stop_docker() {
       files+=(-f "$ef")
     done
   fi
-  _prepare_userns_override || die "could not create the userns override file"
+  _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
   fi

@@ -149,6 +149,8 @@ class CtlDockerWrapperTest(unittest.TestCase):
         (self.root / "scripts").mkdir()
         shutil.copy2(CTL, self.root / "scripts" / "ctl.sh")
         shutil.copy2(COMPOSE, self.root / "docker-compose.yml")
+        shutil.copy2(REPO_ROOT / "docker-compose.mono.yml",
+                     self.root / "docker-compose.mono.yml")
 
         self.home = self.root / "home"
         (self.home / ".leap-aide-home").mkdir(parents=True)
@@ -219,9 +221,23 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
         self.assertIn("userns_mode: keep-id", captured)
+        self.assertIn("edge:\n    userns_mode: keep-id", captured)
         up_lines = [line for line in self.logged().splitlines() if "up -d" in line]
         self.assertEqual(len(up_lines), 1, self.logged())
         self.assertEqual(up_lines[0].count(" -f "), 2, up_lines[0])
+
+    def test_rootless_keepid_override_omits_edge_for_mono(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "--no-default-docker-compose-file",
+                              "-f", "docker-compose.mono.yml", STUB_ROOTLESS="true")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
+        self.assertIn("leap-aide:\n    userns_mode: keep-id", captured)
+        self.assertNotIn("edge:", captured)
 
     def test_rootless_without_podman_compose_refuses_to_start(self):
         self.stub("podman", _PODMAN_STUB)

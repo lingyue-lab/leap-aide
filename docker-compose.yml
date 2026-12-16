@@ -71,6 +71,17 @@ services:
       - http_proxy=
       - https_proxy=
       - no_proxy=
+      # Sidecar proxy (issue #159): the gateway api_server runs in the edge
+      # container, so this WebUI reaches it over the compose network as `edge`.
+      - API_SERVER_HOST=edge
+      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
+      # Same-value key for both processes; empty means "derive it in the
+      # entrypoint from $HOME/.leap-aide-home/.hermes/.api_server_key".
+      # Set LEAP_AIDE_API_SERVER_KEY on the host to override.
+      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+      # The gateway runs in the edge container (issue #159); starting a second
+      # one here would create a second cron ticker/executor.
+      - LEAP_AIDE_ROLE=webui
     # Support nested container launch: the agent runs its own container
     # runtime inside the workspace container.
     cap_add:
@@ -103,6 +114,44 @@ services:
       # schedules these probes — the container stays "(starting)" forever;
       # only docker / podman-over-API runs them. `ctl.sh start-docker`
       # therefore waits on /health from the host side for podman users.
+
+  edge:
+    # Hermes gateway only: A2A inbound, IM inbound, and the full cron stack
+    # (ticker, execution, delivery, multiplex_profiles) — no workspace-side
+    # chat (issue #159, ADR-003).
+    image: ${LEAP_AIDE_EDGE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-edge:0.1.0}
+    volumes:
+      - ${HOME}/.leap-aide-home:/home/leap-aide
+    environment:
+      - WANTED_UID=${WANTED_UID:-1000}
+      - WANTED_GID=${WANTED_GID:-1000}
+      - HERMES_HOME=/home/leap-aide/.hermes
+      - HERMES_DISABLE_LAZY_INSTALLS=1
+      - HERMES_API_CALL_STALE_TIMEOUT=600
+      - GH_TOKEN=${GH_TOKEN:-}
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - NO_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - no_proxy=
+      # api_server binds inside the container only; no host port is published.
+      # The leap-aide container reaches it as `edge` on the compose network
+      # with the same API_SERVER_KEY/API_SERVER_PORT (issue #159 §9).
+      - API_SERVER_HOST=0.0.0.0
+      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
+      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    security_opt:
+      - unmask=/proc/*
+    # The single cron executor must come back on its own (issue #159 §14);
+    # the liveness probe belongs to the follow-up observability issue (§11).
+    restart: unless-stopped
+    stop_grace_period: 30s
 
 # Host-dependent settings (container MTU for uplinks below 1500, registry
 # mirrors, ...) do NOT belong here — put them in docker-compose.local.yml

@@ -1,0 +1,118 @@
+version: "3.8"
+
+services:
+  leap-aide:
+    # The released runtime image. Point at a different registry or tag via
+    # the environment, e.g.
+    #   LEAP_AIDE_IMAGE=<registry>/<image>:<tag> docker compose up
+    image: ${LEAP_AIDE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0}
+    ports:
+      - "8787:8787"
+    volumes:
+      # Single persistent home: hermes state, sessions and the default
+      # workspace all live under it, so no extra mount is needed.
+      - ${HOME}/.leap-aide-home:/home/leap-aide
+    environment:
+      # You can set enviroments to override .env.
+      # Set to your host user ID: run `id -u` and `id -g` to find them.
+      # Without this, the container may not be able to read your mounted files.
+      # Host uid/gid that must own files inside the mounted directories.
+      # `scripts/ctl.sh start-docker` injects the invoking user's ids (or the
+      # `--service-user NAME` account's ids) and handles rootless podman
+      # (userns keep-id). 1000 keeps the historical default for plain
+      # `docker compose up -d`.
+      # If your host uid is not 1000, export WANTED_UID=$(id -u) WANTED_GID=$(id -g)
+      # before `docker compose up -d`: the entrypoint repairs workspace ownership
+      # on start, but only toward the uid the container actually runs as (#42).
+      - WANTED_UID=${WANTED_UID:-1000}
+      - WANTED_GID=${WANTED_GID:-1000}
+      - HERMES_WEBUI_AGENT_DIR=/usr/local/lib/hermes-agent
+      - HERMES_WEBUI_HOST=0.0.0.0
+      # Where to store sessions, workspaces, and other state.
+      # Must live under the mounted ~/.hermes volume to persist across rebuilds.
+      - HERMES_WEBUI_STATE_DIR=/home/leap-aide/.hermes/webui
+      # hermes-agent state dir (sessions, logs, memories, config, .env) — must
+      # live under the mounted ~/.hermes volume. Mirrors the entrypoint default.
+      - HERMES_HOME=/home/leap-aide/.hermes
+      # Seal lazy runtime pip installs (issue #8). The agent venv is baked
+      # into the image; a lazy install (e.g. boto3 for the Bedrock provider,
+      # triggered by the model-catalog build importing bedrock_adapter) would
+      # block for up to 300s and still fail. Sealed, ensure() fails fast and
+      # the provider degrades gracefully instead of pinning /api/models in a
+      # building:true loop. No HERMES_LAZY_INSTALL_TARGET is set here, so all
+      # lazy installs are refused. Per-container override: -e ...=0.
+      - HERMES_DISABLE_LAZY_INSTALLS=1
+      # Non-streaming LLM call stale watchdog (seconds), read by the Hermes
+      # SDK for every provider. Default is 90s (150/240s scaled by context
+      # size), which kills delegated subagents mid-generation on slow long
+      # outputs. 600s matches the SDK's own reasoning-model floor.
+      - HERMES_API_CALL_STALE_TIMEOUT=600
+      - HERMES_WEBUI_PASSWORD=lingyue-lab
+      # Agent Bus (GateAura) integration. Leave empty to disable.
+      - AGENT_BUS_BASE_URL=${AGENT_BUS_BASE_URL:-}
+      - AGENT_BUS_TOKEN=${AGENT_BUS_TOKEN:-}
+      - AGENT_BUS_GATEWAY_BASE_URL=${AGENT_BUS_GATEWAY_BASE_URL:-}
+      - AGENT_BUS_GATEWAY_HOST=${AGENT_BUS_GATEWAY_HOST:-}
+      - AGENT_BUS_TIMEOUT_S=${AGENT_BUS_TIMEOUT_S:-}
+      # PEM file (a private root CA) trusted in addition to the system bundle
+      # by the GateAura client only, e.g. /home/leap-aide/.certs/rootCA.pem.
+      - AGENT_BUS_CA_FILE=${AGENT_BUS_CA_FILE:-}
+      # Default workspace sits inside the mounted home, so it persists across
+      # rebuilds and is reachable from the host at ~/.leap-aide-home/default-workspace.
+      - HERMES_WEBUI_DEFAULT_WORKSPACE=/home/leap-aide/default-workspace
+      # GitHub CLI token for the `gh` binary shipped in the image. Empty =
+      # the agent falls back to the credentials written by `gh auth login`
+      # inside the container (kept in the ~/.hermes volume via
+      # GH_CONFIG_DIR). Export GH_TOKEN on the host to pass one in.
+      - GH_TOKEN=${GH_TOKEN:-}
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - NO_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - no_proxy=
+      # Manual-run proxy (issue #159): the gateway api_server binds loopback
+      # inside this single container and the WebUI proxies to it.
+      - API_SERVER_HOST=127.0.0.1
+      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
+      # Same-value key for both processes; empty means "derive it in the
+      # entrypoint from $HOME/.leap-aide-home/.hermes/.api_server_key".
+      # Set LEAP_AIDE_API_SERVER_KEY on the host to override.
+      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+    # Support nested container launch: the agent runs its own container
+    # runtime inside the workspace container.
+    cap_add:
+      - SYS_ADMIN # mount / namespace operations for the nested runtime
+      - NET_ADMIN # interface and route configuration for it
+    devices:
+      - "/dev/net/tun:/dev/net/tun" # tun device for tunnels/VPNs
+    security_opt:
+      # Unmask /proc only — do not relax the whole /proc profile.
+      - unmask=/proc/*
+    restart: unless-stopped
+    # In-container `ctl.sh stop` waits up to SHUTDOWN_TIMEOUT=8s for the
+    # server/gateway to exit; the engine default of 10s leaves too little
+    # headroom and used to SIGKILL the tree mid-shutdown.
+    stop_grace_period: 30s
+    # Truthful readiness: /health answers 503 {"status":"initializing"} until
+    # the server finishes post-bind init (issue #3), so `healthy` only shows
+    # once the UI actually answers. The image serves HTTPS (self-signed cert
+    # via baked .env) — hence curl -sk for the https probe with a plain-http
+    # fallback for TLS-less deployments.
+    healthcheck:
+      test: ["CMD-SHELL",
+             "curl -skf https://localhost:8787/health | grep -q '\"status\":\"ok\"' ||
+              curl -sf  http://localhost:8787/health | grep -q '\"status\":\"ok\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+      # Note: daemonless podman (`podman run -d` via podman-compose) never
+      # schedules these probes — the container stays "(starting)" forever;
+      # only docker / podman-over-API runs them. `ctl.sh start-docker`
+      # therefore waits on /health from the host side for podman users.
+
+# Host-dependent settings (container MTU for uplinks below 1500, registry
+# mirrors, ...) do NOT belong here — put them in docker-compose.local.yml
+# (gitignored) and pass `-f docker-compose.local.yml` to ctl.sh start/stop.
+# See docker-compose.local.yml.example for a starting point.
