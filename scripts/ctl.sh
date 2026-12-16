@@ -196,6 +196,14 @@ cmd_start() {
   #    hermes-agent modules concurrently (plugin scanning, logging setup),
   #    which can deadlock the server's import chain at stage 8.
   _stage "gateway_start"
+  # Sidecar topology (issue #159): with LEAP_AIDE_ROLE=webui the gateway runs
+  # in the edge container. Starting a second gateway here would create a
+  # second cron ticker/executor — an anti-goal of #159.
+  if [[ "${LEAP_AIDE_ROLE:-mono}" == "webui" ]]; then
+    info "LEAP_AIDE_ROLE=webui: gateway runs in the edge container; not starting it here"
+    _ok
+    return 0
+  fi
   hermes gateway 1>/dev/null 2>&1 &
   info "Gateway started (PID $!)"
 
