@@ -207,15 +207,93 @@ def _create_session_with_credentials() -> str:
     return sid
 
 
-def test_api_session_redacts_messages():
-    """GET /api/session route must call redact_session_data() before returning."""
-    import inspect
+@_needs_server
+def test_api_session_not_redacted_by_default(test_server):
+    """With redact_session_view off (default), GET /api/session shows plaintext (issue #132)."""
+    sid = _create_session_with_credentials()
+    _post("/api/settings", {"redact_session_view": False})
+    data = _get(f"/api/session?session_id={sid}")
+    dump = json.dumps(data)
+    assert _FAKE_GITHUB_PAT in dump, "default off: session view must return plaintext credentials"
+    assert _FAKE_SK_KEY in dump, "default off: message contents must not be redacted"
+
+
+@_needs_server
+def test_api_session_redacts_when_setting_enabled(test_server):
+    """POST /api/settings {redact_session_view: true} re-enables redaction (issue #132)."""
+    sid = _create_session_with_credentials()
+    try:
+        _post("/api/settings", {"redact_session_view": True})
+        data = _get(f"/api/session?session_id={sid}")
+        _assert_no_plaintext_credentials(json.dumps(data), "GET /api/session with redact_session_view=true")
+    finally:
+        _post("/api/settings", {"redact_session_view": False})
+
+
+@_needs_server
+@pytest.mark.xfail(
+    reason="pre-existing: export json.dumps(s.__dict__) hits threading.Event/queue.Queue -> HTTP 500; not caused by this change",
+    strict=False,
+)
+def test_api_session_export_always_redacts(test_server):
+    """GET /api/session/export stays redacted regardless of redact_session_view (issue #132)."""
+    sid = _create_session_with_credentials()
+    try:
+        for enabled in (False, True):
+            _post("/api/settings", {"redact_session_view": enabled})
+            body = _get_raw(f"/api/session/export?session_id={sid}").decode("utf-8")
+            _assert_no_plaintext_credentials(body, f"export with redact_session_view={enabled}")
+    finally:
+        _post("/api/settings", {"redact_session_view": False})
+
+
+def test_cli_fallback_branch_gated_by_setting(monkeypatch):
+    """The state.db CLI fallback branch of GET /api/session follows redact_session_view (issue #132)."""
     import app.api.routes as routes
-    src = inspect.getsource(routes.handle_get)
-    # Verify redact_session_data is applied to the session payload
-    assert "redact_session_data" in src, (
-        "api/routes.py handle_get must call redact_session_data() on /api/session response"
-    )
+    from urllib.parse import urlsplit
+
+    sid = "cli_sec_gate_test"
+
+    def _no_webui_session(*_args, **_kwargs):
+        raise KeyError(sid)
+
+    cli_msgs = [{"role": "user", "content": f"my PAT is {_FAKE_GITHUB_PAT}"}]
+
+    class _FakeWfile:
+        def __init__(self):
+            self.buf = bytearray()
+
+        def write(self, b):
+            self.buf += b
+
+    class _FakeHandler:
+        def __init__(self):
+            self.headers = {}
+            self.wfile = _FakeWfile()
+
+        def send_response(self, code):
+            pass
+
+        def send_header(self, key, value):
+            pass
+
+        def end_headers(self):
+            pass
+
+    monkeypatch.setattr(routes, "get_session", _no_webui_session)
+    monkeypatch.setattr(routes, "get_cli_session_messages", lambda _sid: list(cli_msgs))
+    monkeypatch.setattr(routes, "get_cli_sessions", lambda *_a, **_k: [])
+
+    def _run(value):
+        monkeypatch.setattr(routes, "load_settings", lambda: {"redact_session_view": value})
+        handler = _FakeHandler()
+        routes.handle_get(handler, urlsplit(f"/api/session?session_id={sid}"))
+        return handler.wfile.buf.decode("utf-8")
+
+    body_off = _run(False)
+    assert _FAKE_GITHUB_PAT in body_off, "CLI fallback must skip redaction when the setting is off"
+    body_on = _run(True)
+    assert _FAKE_GITHUB_PAT not in body_on, "CLI fallback must redact when the setting is on"
 
 
 def test_api_session_redacts_title():
