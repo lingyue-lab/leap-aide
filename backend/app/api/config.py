@@ -3438,6 +3438,7 @@ _SETTINGS_DEFAULTS = {
     "default_mode": "manual",  # approval mode for new sessions: manual | smart | yolo
     "session_ttl": "86400",  # login cookie TTL in seconds (default 24h)
     "clarify_timeout_sec": "600",  # clarify prompt wait in seconds (issue #91)
+    "redact_session_view": False,  # redact credentials in GET /api/session responses (issue #132)
 }
 # Keys never served again: each belonged to a feature that has been removed.
 # They are dropped on read and purged from settings.json.
@@ -3657,6 +3658,7 @@ _SETTINGS_BOOL_KEYS = {
     "sound_enabled",
     "notifications_enabled",
     "show_thinking",
+    "redact_session_view",
 }
 # Language codes are validated as short alphanumeric BCP-47-like tags (e.g. 'en', 'zh', 'fr')
 _SETTINGS_LANG_RE = __import__("re").compile(r"^[a-zA-Z]{2,10}(-[a-zA-Z0-9]{2,8})?$")

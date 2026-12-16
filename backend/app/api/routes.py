@@ -976,7 +976,9 @@ def handle_get(handler, parsed) -> bool:
             _t4 = _time.monotonic()
             if effective_model:
                 raw["model"] = effective_model
-            redact = redact_session_data(raw)
+            # Session-view redaction follows redact_session_view (issue #132);
+            # export and every other redaction endpoint stay unconditional.
+            redact = redact_session_data(raw) if load_settings().get("redact_session_view") else raw
             _t5 = _time.monotonic()
             resp = j(handler, {"session": redact})
             _t6 = _time.monotonic()
@@ -1019,7 +1021,9 @@ def handle_get(handler, parsed) -> bool:
                     "messages": msgs,
                     "tool_calls": [],
                 }
-                return j(handler, {"session": redact_session_data(sess)})
+                # Same redact_session_view gate as the main branch (issue #132).
+                sess_out = redact_session_data(sess) if load_settings().get("redact_session_view") else sess
+                return j(handler, {"session": sess_out})
             return bad(handler, "Session not found", 404)
 
     if parsed.path == "/api/session/status":
