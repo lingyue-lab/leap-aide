@@ -159,6 +159,8 @@
       "session_ttl_hint": "登录 Cookie 的有效时长",
       "session_poll_interval": "Session 轮询间隔",
       "session_poll_interval_hint": "检测外部新增消息的频率（秒，0=关闭）",
+      "redact_session_view": "会话视图脱敏",
+      "redact_session_view_hint": "仅在会话视图（GET /api/session）中遮盖凭据；导出文件、记忆、会话列表标题、流式事件始终脱敏，不受此设置影响。",
       "approval_timeout": "审批超时",
       "approval_timeout_hint": "审批卡片自动拒绝的秒数。后端默认值: 60s，建议 ≤ 后端超时",
       "clarify_timeout": "澄清超时",

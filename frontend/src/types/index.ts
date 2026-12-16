@@ -253,6 +253,7 @@ export interface Settings {
   clarify_timeout_sec?: string;         // Clarify card auto-dismiss timeout (backend default: 600s)
   observer_tab_cleanup?: 'session' | 'none';  // Chrome tab cleanup after agent session ends
   session_ttl?: string;  // login cookie TTL in seconds (default 86400 = 24h)
+  redact_session_view?: boolean;  // redact credentials in the session view, GET /api/session (issue #132)
 }
 
 // types/approval.ts - 审批相关类型定义
