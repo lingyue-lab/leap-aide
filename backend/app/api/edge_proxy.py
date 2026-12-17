@@ -64,8 +64,15 @@ def trigger_edge_job(job_id: str, *, timeout: float = 10.0) -> dict:
         detail = ""
         try:
             payload = json.loads(e.read().decode("utf-8", "replace"))
-            if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-                detail = payload["error"]
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, str):
+                    detail = err
+                elif isinstance(err, dict) and isinstance(
+                    err.get("message"), str
+                ):
+                    # SDK api_server 401 shape: {"error": {"message": ...}}.
+                    detail = err["message"]
         except Exception:
             detail = ""
         # Defensive: never let the key leak into a client-facing message.

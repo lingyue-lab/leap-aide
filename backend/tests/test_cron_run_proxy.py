@@ -132,6 +132,18 @@ def test_trigger_edge_job_http_error_propagates_status(edge_env, edge_stub):
     assert "Job not found" in exc.value.message
 
 
+def test_trigger_edge_job_dict_error_surfaces_inner_message(edge_env, edge_stub):
+    # SDK api_server auth failure shape: {"error": {"message": ...}} (dict,
+    # not string) — the inner message must surface instead of the generic
+    # "edge gateway returned HTTP 401".
+    edge_stub.status = 401
+    edge_stub.body = {"error": {"message": "Invalid gateway API key"}}
+    with pytest.raises(EdgeProxyError) as exc:
+        trigger_edge_job("job-abc")
+    assert exc.value.status == 401
+    assert "Invalid gateway API key" in exc.value.message
+
+
 def test_trigger_edge_job_unreachable_raises_502(edge_env, edge_stub):
     edge_stub.close()
     with pytest.raises(EdgeProxyError) as exc:

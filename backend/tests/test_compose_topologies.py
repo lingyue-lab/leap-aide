@@ -87,3 +87,20 @@ def test_dockerfile_edge_stage_is_from_runtime():
     # Green since Task 6 landed the edge stage (issue #159).
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"^FROM runtime AS edge$", text, re.M)
+
+
+def test_edge_role_dispatch_is_pinned():
+    # Edge-role pin (final review): these three artifacts are what make
+    # the edge image an edge image. Deleting any of them silently demotes
+    # it to mono behavior (a second WebUI server on shared state, role
+    # dispatch dead) with zero other unit tests failing — only a live
+    # boot would catch it. Text-level assertions, real file contents.
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "ENV LEAP_AIDE_ROLE=edge" in dockerfile
+    shared = (ROOT / "backend" / "scripts" / "docker-entrypoint.sh").read_text(
+        encoding="utf-8"
+    )
+    assert 'if [[ "${LEAP_AIDE_ROLE:-mono}" == "edge" ]]; then' in shared
+    edge_entry = ROOT / "scripts" / "edge" / "entrypoint.sh"
+    assert edge_entry.is_file()
+    assert "exec hermes gateway" in edge_entry.read_text(encoding="utf-8")
