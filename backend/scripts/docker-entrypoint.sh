@@ -589,6 +589,27 @@ trap _graceful_shutdown SIGTERM SIGINT
 
 echo "-- Following server log: $_log"
 tail -n +1 -F "$_log" &
-wait
+
+# Mono watchdog (issue #159): if the in-container gateway dies, PID 1 must
+# die too so `restart: unless-stopped` brings the container back — otherwise
+# cron/IM delivery stops silently while the WebUI keeps serving. The helper
+# idles forever under LEAP_AIDE_ROLE=webui (that container has no in-container
+# gateway), so the sidecar topology is unaffected.
+bash /app/backend/scripts/watch-gateway.sh &
+_watch_pid=$!
+
+# `set -e`: capture the wait status instead of exiting on a non-zero wait
+# (same `|| _rc=$?` pattern as the re-exec waits above).
+_watch_rc=0
+wait -n "$_watch_pid" || _watch_rc=$?
+if [ "$_watch_rc" -eq 1 ]; then
+  # Watchdog: the gateway process is gone — exit so the restart policy fires.
+  exit 1
+fi
+if [ "$_watch_rc" -ge 128 ]; then
+  # Interrupted by a stop signal: the SIGTERM/SIGINT trap above owns the
+  # shutdown and exits 0 (a manual `docker stop` must stay clean).
+  exit 0
+fi
 
 ok_exit "Clean exit"
