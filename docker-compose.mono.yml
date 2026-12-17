@@ -114,5 +114,7 @@ services:
 
 # Host-dependent settings (container MTU for uplinks below 1500, registry
 # mirrors, ...) do NOT belong here — put them in docker-compose.local.yml
-# (gitignored) and pass `-f docker-compose.local.yml` to ctl.sh start/stop.
+# (gitignored) and pass the explicit pair of -f flags to ctl.sh start/stop:
+#   bash scripts/ctl.sh start-docker -f docker-compose.mono.yml -f docker-compose.local.yml [IMAGE] ...
+#   bash scripts/ctl.sh stop-docker -f docker-compose.mono.yml -f docker-compose.local.yml
 # See docker-compose.local.yml.example for a starting point.

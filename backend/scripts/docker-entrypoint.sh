@@ -491,7 +491,7 @@ elif sudo touch "$HERMES_WEBUI_DEFAULT_WORKSPACE/.rw_probe" 2>/dev/null; then
   echo "!! WARNING: $HERMES_WEBUI_DEFAULT_WORKSPACE is a read-write mount but not writable by leap-aide."
   echo "!!          File create/save in the Workspace panel will fail with 'Permission denied'."
   echo "!!          Check host: stat -c '%u %g %a' <host-dir>; container: id -u (expected ${WANTED_UID})."
-  echo "!!          Prefer scripts/ctl.sh start-docker (sets WANTED_UID to the invoking user),"
+  echo "!!          Prefer scripts/ctl.sh start-docker -f <compose-file> (sets WANTED_UID to the invoking user),"
   echo "!!          or export WANTED_UID=\$(id -u) before 'docker compose up'."
 else
   echo "-- HERMES_WEBUI_DEFAULT_WORKSPACE is read-only — skipping write check (read-only workspace is supported)"
