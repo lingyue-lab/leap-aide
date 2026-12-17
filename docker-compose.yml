@@ -74,11 +74,12 @@ services:
       # Sidecar proxy (issue #159): the gateway api_server runs in the edge
       # container, so this WebUI reaches it over the compose network as `edge`.
       - API_SERVER_HOST=edge
-      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
+      - API_SERVER_PORT=${LEAP_AIDE_GATEWAY_PORT:-8642}
       # Same-value key for both processes; empty means "derive it in the
       # entrypoint from $HOME/.leap-aide-home/.hermes/.api_server_key".
-      # Set LEAP_AIDE_API_SERVER_KEY on the host to override.
-      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+      # Set LEAP_AIDE_GATEWAY_KEY on the host to override.
+      # Same value is injected into both containers: the gateway is the server, the WebUI holds it as a client.
+      - API_SERVER_KEY=${LEAP_AIDE_GATEWAY_KEY:-}
       # The gateway runs in the edge container (issue #159); starting a second
       # one here would create a second cron ticker/executor.
       - LEAP_AIDE_ROLE=webui
@@ -139,8 +140,8 @@ services:
       # The leap-aide container reaches it as `edge` on the compose network
       # with the same API_SERVER_KEY/API_SERVER_PORT (issue #159 §9).
       - API_SERVER_HOST=0.0.0.0
-      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
-      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+      - API_SERVER_PORT=${LEAP_AIDE_GATEWAY_PORT:-8642}
+      - API_SERVER_KEY=${LEAP_AIDE_GATEWAY_KEY:-}
     cap_add:
       - SYS_ADMIN
       - NET_ADMIN

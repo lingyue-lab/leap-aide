@@ -62,8 +62,8 @@ def test_api_server_env_is_injected_in_both_topologies():
     mono = _env_map(_load("docker-compose.mono.yml")["services"]["leap-aide"])
     side = _env_map(_load("docker-compose.yml")["services"]["leap-aide"])
     for env in (mono, side):
-        assert env["API_SERVER_PORT"] == "${LEAP_AIDE_API_SERVER_PORT:-8642}"
-        assert env["API_SERVER_KEY"] == "${LEAP_AIDE_API_SERVER_KEY:-}"
+        assert env["API_SERVER_PORT"] == "${LEAP_AIDE_GATEWAY_PORT:-8642}"
+        assert env["API_SERVER_KEY"] == "${LEAP_AIDE_GATEWAY_KEY:-}"
     # Same-value rule: each topology points the proxy at its gateway location.
     assert mono["API_SERVER_HOST"] == "127.0.0.1"
     assert side["API_SERVER_HOST"] == "edge"

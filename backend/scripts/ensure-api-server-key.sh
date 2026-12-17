@@ -2,7 +2,7 @@
 # ensure-api-server-key.sh — one shared API_SERVER_KEY per mounted home
 # (issue #159). Sourced by backend/scripts/docker-entrypoint.sh, which runs
 # it in both compose topologies before any process starts. An explicitly
-# provided API_SERVER_KEY (e.g. LEAP_AIDE_API_SERVER_KEY in compose) wins and
+# provided API_SERVER_KEY (e.g. LEAP_AIDE_GATEWAY_KEY in compose) wins and
 # no file is written; otherwise the key lives in $HERMES_HOME/.api_server_key
 # so every container mounting the same home derives the identical value.
 ensure_api_server_key() {

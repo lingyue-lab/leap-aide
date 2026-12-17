@@ -74,11 +74,12 @@ services:
       # Manual-run proxy (issue #159): the gateway api_server binds loopback
       # inside this single container and the WebUI proxies to it.
       - API_SERVER_HOST=127.0.0.1
-      - API_SERVER_PORT=${LEAP_AIDE_API_SERVER_PORT:-8642}
+      - API_SERVER_PORT=${LEAP_AIDE_GATEWAY_PORT:-8642}
       # Same-value key for both processes; empty means "derive it in the
       # entrypoint from $HOME/.leap-aide-home/.hermes/.api_server_key".
-      # Set LEAP_AIDE_API_SERVER_KEY on the host to override.
-      - API_SERVER_KEY=${LEAP_AIDE_API_SERVER_KEY:-}
+      # Set LEAP_AIDE_GATEWAY_KEY on the host to override.
+      # Same value is injected into both containers: the gateway is the server, the WebUI holds it as a client.
+      - API_SERVER_KEY=${LEAP_AIDE_GATEWAY_KEY:-}
     # Support nested container launch: the agent runs its own container
     # runtime inside the workspace container.
     cap_add:
