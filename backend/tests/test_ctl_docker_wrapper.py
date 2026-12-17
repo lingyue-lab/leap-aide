@@ -233,7 +233,8 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
         self.assertIn("userns_mode: keep-id", captured)
-        self.assertIn("edge:\n    userns_mode: keep-id", captured)
+        self.assertIn('leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
+        self.assertIn('edge:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
         up_lines = [line for line in self.logged().splitlines() if "up -d" in line]
         self.assertEqual(len(up_lines), 1, self.logged())
         self.assertEqual(up_lines[0].count(" -f "), 2, up_lines[0])
@@ -247,7 +248,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
-        self.assertIn("leap-aide:\n    userns_mode: keep-id", captured)
+        self.assertIn('leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
         self.assertNotIn("edge:", captured)
 
     def test_rootless_without_podman_compose_refuses_to_start(self):

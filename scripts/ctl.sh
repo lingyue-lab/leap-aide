@@ -452,6 +452,17 @@ _host_webui_port() {
 # `WANTED_UID=$(id -u)` would write files the host user cannot modify.
 # userns_mode=keep-id pins the invoking uid 1:1 instead. Only podman-compose
 # understands keep-id; docker-compose accepts just `host`.
+#
+# K1 (issue #159): rootless keep-id on podman >=5 starts the container as the
+# nameless invoking uid by default, and the image entrypoint dies on
+# `whoami` under `set -e` (crash-loop; 391 restarts observed). So each
+# keep-id service starts as the image's designed entry user
+# (`user: "leap-aide-init"`, uid 1025): starting as root fails too — the
+# entrypoint rejects uid 0 unless WANTED_UID=0 — while leap-aide-init runs
+# the designed user-alignment flow (usermod leap-aide -> WANTED_UID, chown,
+# re-exec), and the final `su leap-aide` stage lands on a named uid because
+# usermod has rewritten /etc/passwd — the same path podman 4.9 keep-id used
+# implicitly.
 _prepare_userns_override() {
   _OVERRIDE_FILE=""
   if [[ "$_COMPOSE_KIND" != "podman-compose" ]] || ! _engine_rootless; then
@@ -460,11 +471,11 @@ _prepare_userns_override() {
   local f first="$1"
   [[ "$first" = /* ]] || first="$PROJECT_ROOT/$first"
   f=$(mktemp "${TMPDIR:-/tmp}/leap-aide-userns.XXXXXX") || return 1
-  printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n' >"$f" || return 1
+  printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >"$f" || return 1
   # Sidecar topology (issue #159): keep-id must cover every service that
   # mounts the shared home — but only when the compose file defines it.
   if grep -qE '^  edge:' "$first" 2>/dev/null; then
-    printf '  edge:\n    userns_mode: keep-id\n' >>"$f" || return 1
+    printf '  edge:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >>"$f" || return 1
   fi
   _CTL_TMP_FILES+=("$f")
   _OVERRIDE_FILE="$f"
