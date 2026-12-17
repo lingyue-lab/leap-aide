@@ -406,7 +406,11 @@ export default function TaskDetail() {
 
         {outputs.map((output) => {
           const isExpanded = expandedOutputs.has(output.filename);
-          const timeStr = parseFilenameTimestamp(output.filename);
+          // Prefer the backend's timezone-aware instant; fall back to the
+          // filename wall clock for outputs predating the `time` field.
+          const timeStr = output.time
+            ? formatDate(output.time)
+            : parseFilenameTimestamp(output.filename);
 
           return (
             <div
@@ -434,7 +438,20 @@ export default function TaskDetail() {
                 <div style={{ overflow: 'hidden' }}>
                   {(() => {
                     const { response, error } = extractCronResponse(output.content);
-                    if (!response && !error) return null;
+                    if (!response && !error) {
+                      // Raw fallback: outputs with no ## Response / ## Error
+                      // section (raw script output, or a section cut by
+                      // backend truncation) must still show content when
+                      // expanded — an empty body reads as "cannot expand".
+                      return (
+                        <div className="border-t border-[var(--border2)] bg-[rgba(0,0,0,0.15)]">
+                          <div className="pb-4 text-base text-[var(--fg)]">
+                            <div className="px-4 pt-3 pb-2 mb-2 border-b border-[var(--border2)] text-[var(--muted)] text-base font-medium">{t('tasks.raw_output', 'Raw output')}</div>
+                            <div className="px-4 pt-3 pb-4 whitespace-pre-wrap font-mono">{output.content}</div>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <div className="border-t border-[var(--border2)] bg-[rgba(0,0,0,0.15)]">
                         <div className="pb-4 text-base text-[var(--fg)]">

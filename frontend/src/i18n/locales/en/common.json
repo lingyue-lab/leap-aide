@@ -320,6 +320,7 @@
     "no_history": "No execution records",
     "response_section": "Response",
     "error_section": "Error",
+    "raw_output": "Raw output",
     "error_inline": "Error: ",
     "job_id": "ID: "
   },
