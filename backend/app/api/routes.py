@@ -3808,7 +3808,17 @@ def _handle_cron_output(handler, parsed):
         for f in files:
             try:
                 txt = f.read_text(encoding="utf-8", errors="replace")
-                outputs.append({"filename": f.name, "content": txt[:8000]})
+                # Absolute instant with offset: the filename's wall clock is
+                # the container's zone (UTC by default), not the viewer's, so
+                # clients must not render it as-is (issue #159).
+                mtime = datetime.fromtimestamp(os.path.getmtime(str(f))).astimezone()
+                outputs.append({
+                    "filename": f.name,
+                    "time": mtime.isoformat(),
+                    # 16384 chars: fewer `## Response` sections cut off
+                    # mid-render (was 8000, issue #159).
+                    "content": txt[:16384],
+                })
             except Exception:
                 logger.debug("Failed to read cron output file %s", f)
     return j(handler, {"job_id": job_id, "outputs": outputs})

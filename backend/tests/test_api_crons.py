@@ -2,10 +2,26 @@
 Tests: cron API (list/output/pause/resume/run), skills API,
 memory API, session/workspace input validation.
 """
-import json, uuid, urllib.request, urllib.error
+import json, shutil, uuid, urllib.request, urllib.error
+from datetime import datetime
 
 from tests._pytest_port import TEST_ROUTABLE_MODEL
 from tests._test_helpers import get, post, make_session_tracked
+from tests.conftest import TEST_STATE_DIR
+
+
+def _make_cron_output(job_id, filename, content):
+    """Write a cron output file where the test server reads them.
+
+    conftest points HERMES_HOME at the isolated TEST_STATE_DIR, so the
+    server resolves cron.jobs.OUTPUT_DIR to TEST_STATE_DIR/cron/output.
+    Returns (output_dir, path) for cleanup and mtime assertions.
+    """
+    out_dir = TEST_STATE_DIR / 'cron' / 'output' / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / filename
+    path.write_text(content, encoding='utf-8')
+    return out_dir, path
 
 
 def test_crons_list():
@@ -34,6 +50,48 @@ def test_crons_output_real_job():
     out, status = get(f"/api/crons/output?job_id={job_id}&limit=3")
     assert status == 200
     assert "outputs" in out
+    for entry in out["outputs"]:
+        # F2: every entry carries an offset-bearing ISO instant.
+        assert datetime.fromisoformat(entry["time"]).utcoffset() is not None
+
+
+def test_crons_output_entries_carry_timezone_aware_time():
+    """`time` is an ISO instant with a UTC offset, tracking the file mtime."""
+    job_id = f"f1f2-time-{uuid.uuid4().hex[:8]}"
+    out_dir, src = _make_cron_output(
+        job_id, "2026-12-17_10-00-00.md", "## Response\nhello\n")
+    try:
+        data, status = get(f"/api/crons/output?job_id={job_id}")
+        assert status == 200
+        outputs = data["outputs"]
+        assert len(outputs) == 1
+        entry = outputs[0]
+        # Parses as ISO and carries a UTC offset so clients can render
+        # viewer-local time instead of the container's wall clock.
+        ts = datetime.fromisoformat(entry["time"])
+        assert ts.utcoffset() is not None
+        # The instant reflects the file's mtime, not the filename's zone.
+        assert abs(ts.timestamp() - src.stat().st_mtime) < 5
+        # Short content passes through untouched.
+        assert entry["content"] == "## Response\nhello\n"
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def test_crons_output_content_caps_at_16384():
+    """Content truncation caps at 16384 chars (was 8000, issue #159)."""
+    job_id = f"f1f2-trunc-{uuid.uuid4().hex[:8]}"
+    out_dir, _ = _make_cron_output(
+        job_id, "2026-12-17_10-01-00.md", "x" * 20000)
+    try:
+        data, status = get(f"/api/crons/output?job_id={job_id}")
+        assert status == 200
+        outputs = data["outputs"]
+        assert len(outputs) == 1
+        # Exact boundary: longer payloads are cut at 16384, not 8000.
+        assert len(outputs[0]["content"]) == 16384
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 def test_crons_pause_requires_job_id():
     result, status = post("/api/crons/pause", {})
