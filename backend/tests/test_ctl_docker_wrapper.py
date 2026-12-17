@@ -88,6 +88,15 @@ for a in "$@"; do
     mkdir -p "$HOME/.leap-aide-home"
     : >"$HOME/.leap-aide-home/.uid_probe"
   fi
+  # Stand-in for compose's interpolation of the edge service's
+  # `image: ${LEAP_AIDE_EDGE_IMAGE:-...}`: only a compose file that actually
+  # declares `  edge:` (and is not the generated userns overlay) launches it.
+  if [[ -f "$a" && "$a" == *.yml && "$a" != *userns* ]] \
+      && grep -q '^  edge:' "$a" 2>/dev/null; then
+    printf 'podman run --name leap-aide-edge %s\n' \
+      "${LEAP_AIDE_EDGE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-edge:0.1.0}" \
+      >>"${STUB_LOG:?}"
+  fi
 done
 exit 0
 """
@@ -413,6 +422,36 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn(
             f"working_dir={os.path.realpath(custom.parent)}", ps_line,
             "postflight must look up the container under the custom project dir")
+
+    # ── --edge-image (issue #159) ────────────────────────────────────────────
+
+    def test_edge_image_flag_reaches_the_edge_service(self):
+        # The sidecar topology declares `edge:`; the flag's value must reach
+        # the compose invocation so it overrides that service's image.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "--edge-image", "example/edge:9")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run_lines = [line for line in self.logged().splitlines()
+                     if line.startswith("podman run")]
+        self.assertTrue(run_lines, "sidecar compose must start the edge service")
+        self.assertTrue(any("example/edge:9" in line for line in run_lines),
+                        run_lines)
+
+    def test_edge_image_flag_is_harmless_in_mono_topology(self):
+        # docker-compose.mono.yml has no edge service: the flag is accepted
+        # and simply unused there.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "-f", "docker-compose.mono.yml",
+                              "--edge-image", "example/edge:9")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("example/edge:9", self.logged(),
+                         "mono topology must not start an edge service")
 
     # ── service account ──────────────────────────────────────────────────────
 

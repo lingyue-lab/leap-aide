@@ -549,7 +549,7 @@ _resolve_service_user() {
 
 # ── Command: start-docker ──
 cmd_start_docker() {
-  local image="" engine_opt="" service_user="" print_only=false pull=false follow=false
+  local image="" engine_opt="" service_user="" edge_image="" print_only=false pull=false follow=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -557,6 +557,13 @@ cmd_start_docker() {
         [[ -n "${2:-}" ]] || die "--engine needs a value (podman|docker)"
         engine_opt="$2"; shift 2 ;;
       --engine=*) engine_opt="${1#*=}"; [[ -n "$engine_opt" ]] || die "--engine needs a value (podman|docker)"; shift ;;
+      --edge-image)
+        [[ -n "${2:-}" ]] || die "--edge-image needs a value (image ref)"
+        edge_image="$2"; shift 2 ;;
+      --edge-image=*)
+        edge_image="${1#*=}"
+        [[ -n "$edge_image" ]] || die "--edge-image needs a value (image ref)"
+        shift ;;
       --service-user)
         [[ -n "${2:-}" ]] || die "--service-user needs a host account name"
         service_user="$2"; shift 2 ;;
@@ -575,6 +582,7 @@ cmd_start_docker() {
 Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
   IMAGE            container image (default: $LEAP_AIDE_IMAGE or the compose default)
   --engine ENGINE  podman | docker (default: auto-detect, podman first)
+  --edge-image REF edge service image (sidecar; default: compose's leap-aide-edge)
   --service-user NAME
                    run the service as this host account (created if missing;
                    root + rootful engine only)
@@ -599,6 +607,13 @@ USAGE
 
   if [[ -n "$image" ]]; then
     export LEAP_AIDE_IMAGE="$image"
+  fi
+
+  # --edge-image (issue #159): overrides the `edge` service image in the
+  # sidecar topology. The mono compose file has no edge service, so the
+  # export is simply unused there.
+  if [[ -n "$edge_image" ]]; then
+    export LEAP_AIDE_EDGE_IMAGE="$edge_image"
   fi
 
   # --service-user resolves (and, when needed, creates) the host account before
@@ -648,6 +663,9 @@ USAGE
     printf 'WANTED_UID=%s WANTED_GID=%s' "$WANTED_UID" "$WANTED_GID"
     if [[ -n "${LEAP_AIDE_IMAGE:-}" ]]; then
       printf ' LEAP_AIDE_IMAGE=%s' "$LEAP_AIDE_IMAGE"
+    fi
+    if [[ -n "${LEAP_AIDE_EDGE_IMAGE:-}" ]]; then
+      printf ' LEAP_AIDE_EDGE_IMAGE=%s' "$LEAP_AIDE_EDGE_IMAGE"
     fi
     printf ' (cd %s && %s %s up -d)\n' "$PROJECT_ROOT" "${_COMPOSE[*]}" "${files[*]}"
     return 0
