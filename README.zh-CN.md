@@ -94,9 +94,9 @@ Docker 容器启动成功后，用户直接访问 [http://localhost:8787](http:/
 
 当前配置让两个容器共享一个命名卷 `leap-aide-home`（在每个 compose 文件的顶层声明一次），并挂载到 `/home/leap-aide`。这一个持久化 home 承载全部运行数据——hermes 状态位于 `/home/leap-aide/.hermes`，另有会话数据和默认工作区 `/home/leap-aide/default-workspace`——确保服务重启能够正常恢复。它没有对应的宿主机目录：本机环境和 LeapAide 的数据交换通过容器进行（`podman cp`、容器终端，或 WebUI 自带的文件工具）。
 
-容器启动时会把该目录的所有者对齐到 `WANTED_UID`/`WANTED_GID`，因此即使宿主机目录此前属于其他用户，Workspace 的文件创建与保存也能正常工作。`scripts/ctl.sh start-docker` 会自动使用执行者的 UID/GID；直接使用 `docker compose up` 时，若宿主机用户不是 1000:1000，请设置 `WANTED_UID=$(id -u) WANTED_GID=$(id -g)`。
+容器启动时会把容器内 home 的所有者对齐到 `WANTED_UID`/`WANTED_GID`，因此两个容器与 Workspace 的文件创建、保存都一致使用执行者的 UID/GID。`scripts/ctl.sh start-docker` 会自动使用执行者的 UID/GID；直接使用 `docker compose up` 时，若宿主机用户不是 1000:1000，请设置 `WANTED_UID=$(id -u) WANTED_GID=$(id -g)`。
 
-`--service-user NAME` 是 rootful 场景下 `WANTED_UID`/`WANTED_GID` 的替代写法：它把容器内服务映射到指定宿主机账户的 UID/GID，账户不存在时会自动创建（仅限 root、Linux）。容器内的用户名仍然是 `leap-aide`，变化的只是数字 UID/GID。该选项要求 rootful 引擎——rootless podman 会把容器 uid 固定为执行者——优先级高于 `WANTED_UID`/`WANTED_GID`，挂载目录的所有者会在容器启动时由入口脚本重新对齐。
+`--service-user NAME` 是 rootful 场景下 `WANTED_UID`/`WANTED_GID` 的替代写法：它把容器内服务映射到指定宿主机账户的 UID/GID，账户不存在时会自动创建（仅限 root、Linux）。容器内的用户名仍然是 `leap-aide`，变化的只是数字 UID/GID。该选项要求 rootful 引擎——rootless podman 会把容器 uid 固定为执行者——优先级高于 `WANTED_UID`/`WANTED_GID`，home 的所有者会在容器启动时由入口脚本重新对齐。
 
 镜像内置 GitHub CLI(`gh`)以及 `gh token` 扩展，Agent 可以直接执行 `gh pr`、`gh issue`、`gh api` 等命令，也可以用 `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>` 签发短期有效的 GitHub App installation access token。在容器终端里执行一次 `gh auth login` 即可完成认证；凭据保存在 `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`，即持久化的 `leap-aide-home` 卷内（该卷在容器重启、镜像重建后依然保留），因此凭据同样有效。也可以在 `docker compose up` 之前导出 `GH_TOKEN`，通过环境变量传入令牌。
 
