@@ -682,60 +682,56 @@ USAGE
   # ── postflight: prove the mapping instead of assuming it ──
   # A successful `up -d` says nothing about file ownership, and nothing about
   # whether the container is even still alive (the entrypoint may have exited
-  # immediately — e.g. a uid collision). Write one file from inside the
-  # container, check who owns it on the host, and bail out the moment the
-  # container dies.
-  local probe="$HOME/.leap-aide-home/.uid_probe"
+  # immediately — e.g. a uid collision). Every step below runs inside the
+  # container: write one file as WANTED_UID, read its owner back there, and
+  # bail out the moment the container dies. Running it in-container covers
+  # both mount mechanisms — a host bind mount and the `leap-aide-home` named
+  # volume: `touch` proves WANTED_UID can write the shared home (the
+  # load-bearing check), `stat` proves no fs-level uid remap would break the
+  # containers sharing that volume. A host-side stat could only ever see a
+  # bind mount's file, which is why it is gone.
   local expected="$WANTED_UID"
   local actual="" cid=""
+  cid=$(_container_id "$project_dir")
+  if [[ -z "$cid" ]]; then
+    warn "postflight: no container found for service leap-aide"
+    warn "  check: $_ENGINE ps -a --filter label=com.docker.compose.service=leap-aide"
+    exit 1
+  fi
 
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    warn "postflight ownership check skipped on $(uname -s) (no stat -c)"
+  local postflight_timeout="${CTL_POSTFLIGHT_TIMEOUT:-30}"
+  local deadline=$((SECONDS + postflight_timeout))
+  while (( SECONDS < deadline )); do
+    # Exec as WANTED_UID — the uid the service actually runs as — not the
+    # image's default USER (leap-aide-init). The default user cannot write a
+    # 755 /home/leap-aide owned by another uid, so the probe fails and the
+    # check times out even when the service itself runs fine. The probe must
+    # land on the home every service shares (the `leap-aide-home` volume at
+    # /home/leap-aide), never on an unmounted path, so the stat below
+    # describes the real home.
+    if actual=$("$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /home/leap-aide/.uid_probe && stat -c %u /home/leap-aide/.uid_probe' 2>/dev/null) && [[ -n "$actual" ]]; then
+      break
+    elif ! _container_running "$cid"; then
+      warn "container exited during startup — recent logs:"
+      "$_ENGINE" logs --tail 40 "$cid" >&2 || true
+      warn "the container is left in place for inspection; remove it with: $0 stop-docker"
+      exit 1
+    fi
+    sleep 1
+  done
+  "$_ENGINE" exec "$cid" sh -c 'rm -f /home/leap-aide/.uid_probe' >/dev/null 2>&1 || true
+
+  if [[ -z "$actual" ]]; then
+    warn "postflight: could not verify /home/leap-aide ownership within ${postflight_timeout}s (container ${cid})"
+    warn "  check: $_ENGINE exec ${cid} stat -c '%u' /home/leap-aide"
+    exit 1
+  elif [[ "$actual" != "$expected" ]]; then
+    warn "ownership mismatch: container writes files as host uid ${actual}, expected ${expected}"
+    warn "rootless podman needs userns_mode=keep-id (install podman-compose); rootless docker needs daemon-level userns-remap"
+    warn "container left running for inspection; remove it with: $0 stop-docker"
+    exit 1
   else
-    cid=$(_container_id "$project_dir")
-    if [[ -z "$cid" ]]; then
-      warn "postflight: no container found for service leap-aide"
-      warn "  check: $_ENGINE ps -a --filter label=com.docker.compose.service=leap-aide"
-      exit 1
-    fi
-
-    local deadline=$((SECONDS + 30))
-    while (( SECONDS < deadline )); do
-      # Exec as WANTED_UID — the uid the service actually runs as — not the
-      # image's default USER (leap-aide-init). The default user cannot write a
-      # 755 /home/leap-aide owned by another uid, so the probe file never
-      # appears and the check times out even when the service itself runs fine.
-      # The probe must land on the mounted home (compose maps it to
-      # $HOME/.leap-aide-home), never on an unmounted path: only the bind mount
-      # makes the host-side stat below see the file.
-      if "$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /home/leap-aide/.uid_probe' >/dev/null 2>&1; then
-        actual=$(stat -c '%u' "$probe" 2>/dev/null || true)
-        if [[ -n "$actual" ]]; then
-          break
-        fi
-      elif ! _container_running "$cid"; then
-        warn "container exited during startup — recent logs:"
-        "$_ENGINE" logs --tail 40 "$cid" >&2 || true
-        warn "the container is left in place for inspection; remove it with: $0 stop-docker"
-        exit 1
-      fi
-      sleep 1
-    done
-    rm -f "$probe" 2>/dev/null || true
-
-    if [[ -z "$actual" ]]; then
-      warn "postflight: could not verify /home/leap-aide ownership within 30s (container ${cid})"
-      warn "  check: $_ENGINE exec ${cid} stat -c '%u' /home/leap-aide"
-      warn "  host probe path: $probe"
-      exit 1
-    elif [[ "$actual" != "$expected" ]]; then
-      warn "ownership mismatch: container writes files as host uid ${actual}, expected ${expected}"
-      warn "rootless podman needs userns_mode=keep-id (install podman-compose); rootless docker needs daemon-level userns-remap"
-      warn "container left running for inspection; remove it with: $0 stop-docker"
-      exit 1
-    else
-      info "postflight OK: files written by the container are owned by host uid ${actual}"
-    fi
+    info "postflight OK: files written by the container are owned by host uid ${actual}"
   fi
 
   # ── wait for /health (issue #3) ──

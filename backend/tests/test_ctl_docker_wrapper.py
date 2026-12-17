@@ -24,9 +24,10 @@ CTL = REPO_ROOT / "scripts" / "ctl.sh"
 COMPOSE = REPO_ROOT / "docker-compose.yml"
 
 # Every stub appends its argv to $STUB_LOG, so tests can assert both "which
-# engine ran" and "with which arguments". Podman-compose/docker additionally
-# simulate `exec ... touch` by creating the probe file the postflight check
-# stats on the host side.
+# engine ran" and "with which arguments". Podman/docker additionally simulate
+# the postflight probe: their `exec` branch prints the uid the in-container
+# `stat -c %u` would report ($STUB_STAT_UID), i.e. what the container says the
+# probe file is owned by — no host-side file is involved anymore.
 _PODMAN_STUB = r"""#!/usr/bin/env bash
 printf 'podman %s\n' "$*" >>"${STUB_LOG:?}"
 case "${1:-}" in
@@ -43,7 +44,7 @@ case "${1:-}" in
     exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
-    mkdir -p "$HOME/.leap-aide-home"; : >"$HOME/.leap-aide-home/.uid_probe"; exit 0 ;;
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"; exit 0 ;;
   logs)    printf 'stub container log: boom\n'; exit 0 ;;
   compose)
     if [[ "${2:-}" == "version" ]]; then exit "${STUB_PODMAN_COMPOSE_OK:-1}"; fi
@@ -68,7 +69,7 @@ case "${1:-}" in
     exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
-    mkdir -p "$HOME/.leap-aide-home"; : >"$HOME/.leap-aide-home/.uid_probe"; exit 0 ;;
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"; exit 0 ;;
   logs)    printf 'stub container log: boom\n'; exit 0 ;;
   compose)
     if [[ "${2:-}" == "version" ]]; then exit "${STUB_DOCKER_COMPOSE_OK:-0}"; fi
@@ -85,8 +86,7 @@ for a in "$@"; do
     cp "$a" "${STUB_OVERRIDE_CAPTURE:?}"
   fi
   if [[ "$a" == "exec" ]]; then
-    mkdir -p "$HOME/.leap-aide-home"
-    : >"$HOME/.leap-aide-home/.uid_probe"
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"
   fi
   # Stand-in for compose's interpolation of the edge service's
   # `image: ${LEAP_AIDE_EDGE_IMAGE:-...}`: only a compose file that actually
@@ -127,13 +127,6 @@ printf 'useradd %s\n' "$*" >>"${STUB_LOG:?}"
 : >"${STUB_USER_EXISTS:?}"
 exit 0
 """
-
-# The postflight check stats the probe file on the host; decouple it from the
-# test runner's uid so --service-user's chosen ids can be verified.
-_STAT_STUB = r"""#!/usr/bin/env bash
-printf '%s\n' "${STUB_STAT_UID:-0}"
-"""
-
 
 class _HealthHandler(BaseHTTPRequestHandler):
     """Minimal /health responder so the wrapper's host-side probe can pass."""
@@ -183,6 +176,10 @@ class CtlDockerWrapperTest(unittest.TestCase):
             # start-docker waits for /health on the host (issue #3); the stub
             # engines below never serve one, so skip the wait in these tests.
             "CTL_HEALTH_WAIT_TIMEOUT": "0",
+            # The postflight probe runs `stat -c %u` INSIDE the container and
+            # the engine stubs print this value for it. Defaulting to the
+            # runner's uid mirrors WANTED_UID's default, i.e. the happy path.
+            "STUB_STAT_UID": str(os.getuid()),
         }
 
     def tearDown(self):
@@ -321,6 +318,9 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertNotIn("up -d", self.logged(), "print mode must not start anything")
 
     def test_ownership_mismatch_exits_nonzero(self):
+        # The uid the in-container `stat` prints for the probe differs from
+        # WANTED_UID → the postflight must warn and exit 1 (the stub keeps
+        # reporting the runner's uid while the service asks for 4242).
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
 
@@ -329,7 +329,47 @@ class CtlDockerWrapperTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("ownership mismatch", result.stderr)
+        self.assertIn("expected 4242", result.stderr)
         self.assertIn("stop-docker", result.stderr)
+
+    def test_postflight_probe_runs_and_cleans_up_inside_the_container(self):
+        # Success path: the probe is written and stat'ed inside the container
+        # (so it works for the named volume too — no host-side stat), and the
+        # probe file is removed inside the container afterwards.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.logged()
+        probe_lines = [line for line in log.splitlines()
+                       if "touch /home/leap-aide/.uid_probe" in line]
+        self.assertTrue(probe_lines, log)
+        self.assertIn("stat -c %u /home/leap-aide/.uid_probe", probe_lines[0])
+        self.assertIn(f"exec -u {os.getuid()}", probe_lines[0])
+        cleanup = [line for line in log.splitlines()
+                   if "rm -f /home/leap-aide/.uid_probe" in line]
+        self.assertTrue(cleanup, f"probe must be cleaned up in-container:\n{log}")
+        self.assertIn("postflight OK", result.stdout)
+
+    def test_postflight_gives_up_after_the_deadline(self):
+        # exec keeps failing while the container stays alive: the loop must
+        # run to the deadline and then fail with the explicit warning, not
+        # hang forever and not report success.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        started = time.monotonic()
+        result = self.run_ctl("start-docker", "example/img:1",
+                              STUB_EXEC_FAIL="1", STUB_RUNNING="true",
+                              CTL_POSTFLIGHT_TIMEOUT="2")
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("could not verify /home/leap-aide ownership", result.stderr)
+        self.assertIn("within 2s", result.stderr)
+        self.assertLess(elapsed, 20, f"took {elapsed:.1f}s; deadline not honoured")
 
     def test_container_exit_is_reported_early_with_logs(self):
         self.stub("podman", _PODMAN_STUB)
@@ -460,7 +500,6 @@ class CtlDockerWrapperTest(unittest.TestCase):
         # whose existence is controlled by the marker file.
         self.stub("id", _ID_STUB)
         self.stub("useradd", _USERADD_STUB)
-        self.stub("stat", _STAT_STUB)
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         return {"STUB_USER_EXISTS": str(exists), "STUB_STAT_UID": "1234"}

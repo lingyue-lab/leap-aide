@@ -70,10 +70,35 @@ def test_api_server_env_is_injected_in_both_topologies():
 
 
 def test_sidecar_defines_edge_service_sharing_home_mount():
-    edge = _load("docker-compose.yml")["services"]["edge"]
-    assert "${HOME}/.leap-aide-home:/home/leap-aide" in edge["volumes"]
+    side = _load("docker-compose.yml")
+    edge = side["services"]["edge"]
+    assert "leap-aide-home:/home/leap-aide" in edge["volumes"]
+    # The edge container reaches the same home as the WebUI: one named
+    # volume declared at the top of the file, not a host path.
+    assert "leap-aide-home" in (side.get("volumes") or {})
     assert "ports" not in edge, "api_server must not be published to the host"
     assert edge["restart"] == "unless-stopped"
+
+
+def test_every_service_mounts_the_shared_named_volume():
+    # Anti-drift guard (spec amendment, Plan B): the shared home is the ONE
+    # named volume `leap-aide-home` declared at the top of each compose file
+    # with a null value (a string there is invalid compose syntax), and every
+    # service of every topology mounts exactly that volume at /home/leap-aide.
+    # A service drifting back to a host bind — or to a second volume — would
+    # silently split the containers' state while all other tests stay green.
+    for name in ("docker-compose.yml", "docker-compose.mono.yml"):
+        doc = _load(name)
+        volumes = doc.get("volumes") or {}
+        assert "leap-aide-home" in volumes, f"{name} must declare the volume"
+        assert volumes["leap-aide-home"] is None, (
+            f"{name}: leap-aide-home must be a null volume (no host path)")
+        for svc_name, svc in doc["services"].items():
+            mounts = svc.get("volumes") or []
+            home_mounts = [v for v in mounts if v.endswith(":/home/leap-aide")]
+            assert home_mounts == ["leap-aide-home:/home/leap-aide"], (
+                f"{name}:{svc_name} must mount leap-aide-home:/home/leap-aide "
+                f"exactly once, got {mounts}")
 
 
 def test_sidecar_edge_binds_all_interfaces_without_publishing():
