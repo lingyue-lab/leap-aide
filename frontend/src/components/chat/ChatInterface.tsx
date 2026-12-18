@@ -198,18 +198,13 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
           });
         }
       }
-      // Never downgrade the live buffer with a backend snapshot that lags it.
-      // Delegated subagent sessions are written by the child process, so a
-      // session read can be older than the replay buffer already on screen
-      // (and the DB may not have persisted the newest tool call yet). Blindly
-      // replacing messages here made the last tool card vanish after
-      // refreshFromBackend while the subagent session was being viewed.
-      const liveMessageCount =
-        StreamManager.getSessionStreamState(sid)?.messages.length ?? 0;
-      const applySnapshot = shouldApplyBackendSnapshot(
-        liveMessageCount,
-        msgs.length,
-      );
+      // A live stream owns the screen: never replace its messages with a
+      // snapshot that races it (keeps the #130 protection and covers a
+      // reload in flight when a new stream starts). Once no stream is
+      // live, the persisted snapshot is authoritative (issue #166).
+      const streamIsLive =
+        StreamManager.getSessionStreamState(sid)?.streaming ?? false;
+      const applySnapshot = shouldApplyBackendSnapshot(streamIsLive, msgs.length);
       if (msgs.length && applySnapshot) setMessages(msgs);
       // The backend tool_calls list is empty by design (session.tool_calls is
       // not persisted); keep the live tool state when we keep the live
@@ -291,6 +286,26 @@ export default function ChatInterface({ sessionId: propSessionId }: ChatInterfac
     // 1. Check if there is a live background stream for this session.
     const bgState = StreamManager.getSessionStreamState(sessionId);
     if (bgState) {
+      // The stream ended while this session was in the background: retire
+      // the live buffer — a viewing artifact that can structurally lack
+      // the final reply — reset the chat area, and take the clean load
+      // path. The overlay raised above stays up until refreshFromBackend
+      // applies the persisted snapshot, so the transcript draws once with
+      // no rearrangement and no old cache is painted (issue #166).
+      // Idempotent: clearSessionStream is a no-op once the state is gone,
+      // and the next entry finds no stream state and falls through to the
+      // cache / clean-load branches. The session cache and queuedMessages
+      // are deliberately untouched so queued messages survive the reload.
+      if (!bgState.streaming) {
+        StreamManager.clearSessionStream(sessionId);
+        useChatStore.setState({
+          messages: [],
+          toolCalls: [],
+          activeStreamId: null,
+        });
+        loadAndRefresh(sessionId);
+        return;
+      }
       // Restore from the most up-to-date StreamManager state (not the older cache).
       // Merge ghost messages (queued/steered) from the cache so they survive
       // session switches — StreamManager state lacks frontend-only markers.
