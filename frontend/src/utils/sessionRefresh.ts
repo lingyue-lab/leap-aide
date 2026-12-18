@@ -1,22 +1,28 @@
 /**
- * Decide whether a backend session snapshot may replace the message list that
- * is currently on screen for the same session.
+ * Decide whether a backend session snapshot may replace the message list
+ * that is currently on screen for the same session.
  *
- * A snapshot can lag the live stream buffer: delegated subagent sessions are
- * written to state.db by the child agent process, and a session read can
- * return an older copy than the replay buffer already on screen (or omit
- * events the buffer has but the DB has not persisted yet). Replacing a longer
- * live buffer with such a snapshot makes the newest tool card vanish from the
- * subagent session view.
+ * - An empty snapshot (count <= 0) never replaces anything: callers
+ *   already show persisted messages, and an empty payload must not blank
+ *   or backfill the view.
+ * - A live stream owns the screen: while the session is streaming, its
+ *   replay buffer is the newest content (this keeps the #130 protection
+ *   and covers a reload that is in flight when a new stream starts).
+ * - Otherwise the snapshot is authoritative: once the stream has ended
+ *   the persisted transcript is the source of record (issue #166),
+ *   including as a fallback when a live buffer was not cleared.
  *
- * Keep the live buffer unless the snapshot is at least as complete. An empty
- * snapshot never replaces anything — callers already show persisted messages
- * in that case.
+ * The previous message-count comparison is gone: the replay buffer and
+ * the persisted transcript are structurally different row sets for the
+ * same conversation (one assistant row per streamed tool event vs the
+ * store's merged rows), so "more messages wins" always misjudges which
+ * side is newer.
  */
 export function shouldApplyBackendSnapshot(
-  liveMessageCount: number,
+  streamIsLive: boolean,
   snapshotMessageCount: number,
 ): boolean {
   if (snapshotMessageCount <= 0) return false;
-  return liveMessageCount <= snapshotMessageCount;
+  if (streamIsLive) return false;
+  return true;
 }

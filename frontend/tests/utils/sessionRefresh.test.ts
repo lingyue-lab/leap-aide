@@ -2,32 +2,33 @@ import { describe, it, expect } from 'vitest';
 import { shouldApplyBackendSnapshot } from '@/utils/sessionRefresh';
 
 /**
- * Regression tests for the session-switch refresh guard.
+ * Regression tests for the snapshot-vs-screen decision (issue #166).
  *
- * refreshFromBackend() used to replace the on-screen messages with the backend
- * snapshot unconditionally. For a delegated subagent session the snapshot can
- * lag the live replay buffer (the child process writes state.db; the session
- * read may be an older copy, or omit events not yet persisted), which made the
- * newest tool card disappear from the session view.
+ * Once a stream has ended, the persisted transcript is the source of
+ * record: the retired live buffer is gone and the snapshot must be
+ * applied. While a stream is live it owns the screen — replacing its
+ * messages with a racing snapshot would make the newest tool card
+ * vanish (the #130 regression). An empty snapshot never replaces
+ * anything, so an empty session renders empty instead of being
+ * backfilled with another session's leftovers.
  */
 describe('shouldApplyBackendSnapshot', () => {
-  it('rejects a snapshot shorter than the live buffer', () => {
-    // 59 persisted messages must not erase a 110-message live transcript.
-    expect(shouldApplyBackendSnapshot(110, 59)).toBe(false);
+  it('never applies an empty snapshot (count <= 0)', () => {
+    expect(shouldApplyBackendSnapshot(false, 0)).toBe(false);
+    expect(shouldApplyBackendSnapshot(true, 0)).toBe(false);
+    expect(shouldApplyBackendSnapshot(false, -1)).toBe(false);
   });
 
-  it('applies a snapshot that is at least as complete as the live buffer', () => {
-    expect(shouldApplyBackendSnapshot(59, 110)).toBe(true);
-    expect(shouldApplyBackendSnapshot(110, 110)).toBe(true);
+  it('yields the screen to a live stream', () => {
+    expect(shouldApplyBackendSnapshot(true, 116)).toBe(false);
+    expect(shouldApplyBackendSnapshot(true, 1)).toBe(false);
   });
 
-  it('applies the snapshot when there is no live buffer', () => {
-    expect(shouldApplyBackendSnapshot(0, 1)).toBe(true);
-    expect(shouldApplyBackendSnapshot(0, 110)).toBe(true);
-  });
-
-  it('never applies an empty snapshot', () => {
-    expect(shouldApplyBackendSnapshot(0, 0)).toBe(false);
-    expect(shouldApplyBackendSnapshot(10, 0)).toBe(false);
+  it('applies the snapshot when no live stream owns the screen', () => {
+    // No stream state at all, or a stream that already ended: the
+    // snapshot is authoritative (including as a fallback when a live
+    // buffer was not cleared).
+    expect(shouldApplyBackendSnapshot(false, 116)).toBe(true);
+    expect(shouldApplyBackendSnapshot(false, 1)).toBe(true);
   });
 });
