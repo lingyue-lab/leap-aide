@@ -457,8 +457,14 @@ def test_cron_update_probes_effective_stored_values():
         stored_before = get_job(job_id)
         assert stored_before.get("model") == "existing-model-xyz"
         handler = _FakeCronHandler()
+        # Guard neutralized: the effective pair here (fake provider +
+        # stored off-host base_url) is one the real guard blocks by
+        # design — this test asserts the PROBE sees the effective values,
+        # not the guard (covered by the dedicated guard tests).
         with mock.patch.dict(
             os.environ, {"HERMES_MODEL": "env-model-must-not-leak"}
+        ), mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=None
         ), mock.patch(
             "hermes_cli.runtime_provider.resolve_runtime_provider",
             return_value={"provider": "pinned-provider-ok"},
@@ -522,7 +528,13 @@ def test_cron_create_translates_gateway_variant_provider():
     handler = _FakeCronHandler()
     job_id = None
     try:
+        # Guard neutralized (return_value=None): this test asserts the
+        # Task-11 translation, and the translated pair (xiaomi + variant
+        # endpoint) is exactly what the real guard blocks — the guard's
+        # own behavior is covered by the dedicated guard tests below.
         with mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=None
+        ), mock.patch(
             "hermes_cli.runtime_provider.resolve_runtime_provider",
             return_value={"provider": "xiaomi"},
         ) as resolver:
@@ -557,7 +569,11 @@ def test_cron_create_variant_keeps_explicit_body_base_url():
     handler = _FakeCronHandler()
     job_id = None
     try:
+        # Guard neutralized: this test asserts base_url priority in the
+        # translation, not the guard (covered by the dedicated guard tests).
         with mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=None
+        ), mock.patch(
             "hermes_cli.runtime_provider.resolve_runtime_provider",
             return_value={"provider": "xiaomi"},
         ) as resolver:
@@ -593,7 +609,11 @@ def test_cron_update_translates_gateway_variant_provider():
     job_id = job["id"]
     try:
         handler = _FakeCronHandler()
+        # Guard neutralized: this test asserts the update-side translation,
+        # not the guard (covered by the dedicated guard tests).
         with mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=None
+        ), mock.patch(
             "hermes_cli.runtime_provider.resolve_runtime_provider",
             return_value={"provider": "xiaomi"},
         ) as resolver:
@@ -674,6 +694,202 @@ def test_cron_create_keeps_non_translatable_card_unchanged():
         if job_id:
             from cron.jobs import remove_job
             remove_job(job_id)
+
+
+# ── Save-time base_url guard + translation keep-rule (issue #159 round 2) ──
+
+_GUARD_MSG = (
+    "base_url 'https://evil.example/v1' is not allowed for provider 'xiaomi'."
+)
+
+
+@requires_agent_modules
+def test_cron_create_guard_rejects_then_proceeds_on_none():
+    """Guard error → 400 verbatim with nothing stored; guard None proceeds.
+
+    Phase 1 patches the SDK's ``_validate_cron_base_url`` to reject the
+    EFFECTIVE post-translation pair: the handler must answer 400 with the
+    guard's message unchanged, never reach the resolve probe, and store
+    nothing. Phase 2 returns None from the guard so the save falls through
+    to the probe (issue #159 B).
+    """
+    from app.api import routes
+
+    before = _cron_job_ids()
+    handler = _FakeCronHandler()
+    with mock.patch(
+        "tools.cronjob_tools._validate_cron_base_url", return_value=_GUARD_MSG
+    ) as guard, mock.patch(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        return_value={"provider": "xiaomi"},
+    ) as resolver:
+        routes._handle_cron_create(handler, {
+            "prompt": "test prompt",
+            "schedule": "every 30m",
+            "provider": "xiaomi-token-plan",
+        })
+    assert handler.status == 400, handler.payload()
+    # Verbatim guard message, nothing stored, probe never reached.
+    assert handler.payload()["error"] == _GUARD_MSG
+    assert _cron_job_ids() == before
+    resolver.assert_not_called()
+    # The guard saw the EFFECTIVE (post-translation) pair.
+    assert guard.call_args.args == (
+        "xiaomi",
+        "https://token-plan-cn.xiaomimimo.com/v1",
+    )
+
+    # Guard returns None → the save proceeds and stores the translated pair.
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=None
+        ) as guard, mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "xiaomi-token-plan",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "xiaomi"
+        job_id = job["id"]
+        resolver.assert_called_once()
+        guard.assert_called_once()
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_update_guard_rejects_leaves_job_unchanged():
+    """Update runs the same guard before the probe; a reject changes nothing."""
+    from app.api import routes
+    from cron.jobs import create_job, get_job, remove_job
+
+    job = create_job(
+        prompt="test prompt", schedule="every 30m", provider="old-provider"
+    )
+    job_id = job["id"]
+    try:
+        handler = _FakeCronHandler()
+        with mock.patch(
+            "tools.cronjob_tools._validate_cron_base_url", return_value=_GUARD_MSG
+        ) as guard, mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_update(handler, {
+                "job_id": job_id,
+                "provider": "xiaomi-token-plan",
+            })
+        assert handler.status == 400, handler.payload()
+        assert handler.payload()["error"] == _GUARD_MSG
+        # Stored job untouched: probed/stored values never diverge.
+        stored = get_job(job_id)
+        assert stored.get("provider") == "old-provider"
+        assert not stored.get("base_url")
+        resolver.assert_not_called()
+        # Guard saw the effective translated pair (variant endpoint fill).
+        assert guard.call_args.args == (
+            "xiaomi",
+            "https://token-plan-cn.xiaomimimo.com/v1",
+        )
+    finally:
+        remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_pure_variant_fails_fast_with_guard_message():
+    """A pure variant (no config entry) is blocked at save by the REAL guard.
+
+    No guard patch: the Task-11-translated pair (``xiaomi`` + the variant
+    endpoint) is exactly the shape the SDK's exfiltration guard rejects, so
+    the save now fails fast with its actionable message instead of
+    surviving to fire time (issue #159 B + C.2).
+    """
+    from app.api import routes
+
+    before = _cron_job_ids()
+    handler = _FakeCronHandler()
+    with mock.patch(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        return_value={"provider": "xiaomi"},
+    ) as resolver:
+        routes._handle_cron_create(handler, {
+            "prompt": "test prompt",
+            "schedule": "every 30m",
+            "provider": "xiaomi-token-plan",
+        })
+    assert handler.status == 400, handler.payload()
+    err = handler.payload()["error"]
+    assert "is not allowed for provider 'xiaomi'" in err
+    assert _cron_job_ids() == before
+    resolver.assert_not_called()
+
+
+@requires_agent_modules
+def test_cron_create_keeps_configured_named_custom_slug():
+    """A slug with a configured named-custom entry is stored verbatim.
+
+    With ``providers.xiaomi-token-plan`` present in config.yaml the
+    keep-rule wins over catalog translation: the job stores the ORIGINAL
+    slug (not ``xiaomi``), no endpoint is filled, and the probe runs with
+    the original slug — the entry resolves through
+    ``_resolve_named_custom_runtime`` and the real guard accepts the pair
+    against its OWN configured endpoint (issue #159 C).
+    """
+    from app.api import config as app_config
+    from app.api import routes
+
+    cfg_path = TEST_STATE_DIR / "config.yaml"
+    original = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+    augmented = (original or "") + (
+        "\nproviders:\n"
+        "  xiaomi-token-plan:\n"
+        "    base_url: https://token-plan-cn.xiaomimimo.com/v1\n"
+        "    api_key: test-entry-key-not-real\n"
+    )
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        # conftest points HERMES_HOME/HERMES_BASE_HOME at TEST_STATE_DIR, so
+        # this one file is the config BOTH leap-aide and the SDK read.
+        cfg_path.write_text(augmented, encoding="utf-8")
+        app_config.reload_config()
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "custom"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "xiaomi-token-plan",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        # Stored AND probed as the original slug — no squashing to xiaomi.
+        assert job["provider"] == "xiaomi-token-plan"
+        assert not job.get("base_url")
+        job_id = job["id"]
+        resolver.assert_called_once()
+        kwargs = resolver.call_args.kwargs
+        assert kwargs["requested"] == "xiaomi-token-plan"
+        assert "explicit_base_url" not in kwargs
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+        if original is None:
+            cfg_path.unlink(missing_ok=True)
+        else:
+            cfg_path.write_text(original, encoding="utf-8")
+        app_config.reload_config()
 
 
 def _hint_after(err):

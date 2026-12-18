@@ -94,6 +94,27 @@ def _provider_card_models(card_id: str) -> list[dict]:
     return out
 
 
+def _gateway_variant_endpoint(provider_id: str) -> str | None:
+    """Return the chat endpoint declared by a gateway-variant card, else None.
+
+    A gateway-variant card declares ``provider_in_sdk`` differing from its
+    own slug AND its own ``endpoint.inference_url`` (pattern:
+    ``xiaomi-token-plan`` → ``provider_in_sdk: xiaomi`` +
+    ``https://token-plan-cn.xiaomimimo.com/v1``). Such cards are configured
+    through a named-custom ``providers.<slug>`` config entry (issue #159),
+    so they must be key-settable from the Settings UI even when the catalog
+    declares no env-var mapping. Returns None for every non-variant card,
+    keeping their behavior unchanged.
+    """
+    try:
+        sdk = model_catalog.provider_in_sdk(provider_id)
+        if not sdk or sdk == "none" or sdk == provider_id:
+            return None
+        return model_catalog.provider_inference_url(provider_id)
+    except Exception:
+        return None
+
+
 # Providers that use OAuth or token flows — their credentials are managed
 # through the Hermes CLI, not via API keys.  The WebUI cannot set these.
 _OAUTH_PROVIDERS = frozenset({
@@ -679,7 +700,13 @@ def get_providers() -> dict[str, Any]:
             "id": pid,
             "display_name": display_name,
             "has_key": has_key,
-            "configurable": not is_oauth and bool(_provider_env_vars(pid)),
+            # Gateway-variant cards are configurable through their
+            # named-custom config entry even without an env-var mapping
+            # (issue #159); every other card keeps the env-var-only rule.
+            "configurable": not is_oauth and (
+                bool(_provider_env_vars(pid))
+                or bool(_gateway_variant_endpoint(pid))
+            ),
             "is_oauth": is_oauth,
             "key_source": key_source,
             "auth_error": auth_error,
@@ -704,11 +731,91 @@ def get_providers() -> dict[str, Any]:
     }
 
 
+def _upsert_variant_config_entry(
+    provider_id: str, base_url: str, api_key: str | None
+) -> str | None:
+    """Upsert ``providers.<provider_id>`` in config.yaml (issue #159).
+
+    Gateway-variant cards are configured through a named-custom config
+    entry: ``base_url`` carries the card's own chat endpoint — the field
+    the cron base_url exfiltration guard reads — and the inline
+    ``api_key`` is the key the SDK's named-custom resolver reads for the
+    entry (``hermes_cli.runtime_provider`` falls back to the entry's
+    ``api_key`` when the entry declares no ``key_env``). With
+    ``api_key=None`` only the key is cleared; ``base_url`` stays so the
+    entry keeps pointing at the variant endpoint (a keyless entry then
+    fails the cron save's resolve probe with a clear message).
+
+    The key value is never logged or echoed. Lock discipline mirrors
+    ``_clean_provider_key_from_config``: read/modify/save under
+    ``_cfg_lock``, reload the config cache after releasing it
+    (``reload_config`` acquires the same non-reentrant lock).
+
+    Returns an error string on failure, None on success.
+    """
+    from app.api.config import _cfg_lock
+
+    try:
+        config_path = _get_config_path()
+    except Exception as exc:
+        return f"Failed to save API key: {exc}"
+    try:
+        import yaml as _yaml
+
+        with _cfg_lock:
+            cfg: dict = {}
+            if config_path.exists():
+                loaded = _yaml.safe_load(config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            providers_cfg = cfg.get("providers")
+            if providers_cfg is None:
+                providers_cfg = {}
+                cfg["providers"] = providers_cfg
+            elif not isinstance(providers_cfg, dict):
+                # Never clobber a malformed section we did not create.
+                return (
+                    "Failed to save API key: config.yaml 'providers' is not a "
+                    "mapping; fix it manually and retry."
+                )
+            entry = providers_cfg.get(provider_id)
+            if entry is None:
+                entry = {}
+                providers_cfg[provider_id] = entry
+            elif not isinstance(entry, dict):
+                return (
+                    f"Failed to save API key: config.yaml "
+                    f"providers.{provider_id} is not a mapping; fix it "
+                    f"manually and retry."
+                )
+            entry["base_url"] = base_url
+            if api_key:
+                entry["api_key"] = api_key
+            else:
+                entry.pop("api_key", None)
+            _save_yaml_config_file(config_path, cfg)
+    except Exception:
+        # Never log the key — the traceback carries no payload values.
+        logger.exception(
+            "Failed to write config entry for gateway variant %s", provider_id
+        )
+        return f"Failed to save API key: could not update config.yaml for '{provider_id}'."
+    # Sync the in-memory config cache. MUST run outside _cfg_lock.
+    try:
+        reload_config()
+    except Exception:
+        logger.debug("reload_config after variant entry write failed", exc_info=True)
+    return None
+
+
 def set_provider_key(provider_id: str, api_key: str | None) -> dict[str, Any]:
     """Set or update the API key for a provider.
 
     Writes the key to ``~/.hermes/.env`` using the standard env var name.
-    If ``api_key`` is None or empty, the key is removed.
+    Gateway-variant cards additionally upsert a named-custom
+    ``providers.<slug>`` entry in ``config.yaml`` carrying the card's own
+    chat endpoint (issue #159). If ``api_key`` is None or empty, the key
+    is removed.
 
     Returns a status dict with the operation result.
     """
@@ -725,7 +832,10 @@ def set_provider_key(provider_id: str, api_key: str | None) -> dict[str, Any]:
         }
 
     env_vars = _provider_env_vars(provider_id)
-    if not env_vars:
+    # Gateway-variant cards are configured through a named-custom config
+    # entry even when the catalog declares no env-var mapping (issue #159).
+    variant_endpoint = _gateway_variant_endpoint(provider_id)
+    if not env_vars and not variant_endpoint:
         return {
             "ok": False,
             "error": f"Cannot configure API key for '{model_catalog.provider_display(provider_id)}'. "
@@ -733,7 +843,7 @@ def set_provider_key(provider_id: str, api_key: str | None) -> dict[str, Any]:
         }
     # Multi-var providers write to the first declared name; the remaining
     # names are alternate spellings scanned for key detection only.
-    env_var = env_vars[0]
+    env_var = env_vars[0] if env_vars else None
 
     # Validate API key format (basic sanity check)
     if api_key:
@@ -762,13 +872,25 @@ def set_provider_key(provider_id: str, api_key: str | None) -> dict[str, Any]:
             }
 
     env_path = _get_hermes_home() / ".env"
-    try:
-        _write_env_file(env_path, {env_var: api_key})
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
-    except Exception as exc:
-        logger.exception("Failed to write env file for provider %s", provider_id)
-        return {"ok": False, "error": f"Failed to save API key: {exc}"}
+    if env_var:
+        try:
+            _write_env_file(env_path, {env_var: api_key})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            logger.exception("Failed to write env file for provider %s", provider_id)
+            return {"ok": False, "error": f"Failed to save API key: {exc}"}
+
+    # Gateway variants are ALSO configured through a named-custom config
+    # entry: base_url carries the card's own chat endpoint (the only field
+    # the cron base_url exfiltration guard reads) and api_key is the key
+    # the SDK's named-custom resolver reads for the entry (issue #159).
+    if variant_endpoint:
+        _entry_error = _upsert_variant_config_entry(
+            provider_id, variant_endpoint, api_key
+        )
+        if _entry_error:
+            return {"ok": False, "error": _entry_error}
 
     # Invalidate the model cache so the dropdown refreshes on next request.
     # Using invalidate_models_cache() instead of reload_config() to avoid

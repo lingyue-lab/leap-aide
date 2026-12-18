@@ -4716,9 +4716,26 @@ def _translate_cron_provider(provider, base_url=None):
     ``"none"``, or equal to the slug pass through untouched, and a
     base_url the request already carries always wins (no endpoint is
     invented).
+
+    Keep-rule (issue #159): a slug that already resolves to a configured
+    named-custom entry (``has_named_custom_provider``) is KEPT verbatim —
+    no provider swap, no endpoint fill. Such a slug resolves through
+    ``_resolve_named_custom_runtime`` and the cron base_url guard accepts
+    it against its OWN configured endpoint; translating it would break
+    both.
     """
     if not provider:
         return provider, base_url
+    try:
+        from hermes_cli.runtime_provider import has_named_custom_provider
+
+        if has_named_custom_provider(provider):
+            return provider, base_url
+    except Exception:
+        # Resolver unavailable → fall through to the catalog translation
+        # (previous behavior); has_named_custom_provider itself fail-opens
+        # to False on any config/scan error.
+        pass
     try:
         from app.api import model_catalog
 
@@ -4819,6 +4836,20 @@ def _handle_cron_create(handler, body):
             )
             if not _store_base_url:
                 _store_base_url = _variant_base
+            # Save-time exfiltration guard (issue #159): run the SDK's own
+            # base_url validation on the EFFECTIVE pair this job would
+            # store, BEFORE the resolve probe, so an illegal provider +
+            # base_url combination fails now with the guard's actionable
+            # message instead of exploding at fire time. Called
+            # unconditionally with effective values — the guard's own
+            # ``if not bu: return None`` makes it free when absent, and no
+            # extra trigger condition is added. The guard fail-closes on
+            # its own import/validation errors by design: propagate.
+            from tools.cronjob_tools import _validate_cron_base_url
+
+            _guard_error = _validate_cron_base_url(_store_provider, _store_base_url)
+            if _guard_error:
+                return bad(handler, _guard_error, 400)
             _reject = _probe_cron_provider(
                 provider=_store_provider,
                 model=_model or None,
@@ -4891,6 +4922,17 @@ def _handle_cron_update(handler, body):
         if not _eff_base_url and _variant_base:
             updates["base_url"] = _variant_base
             _eff_base_url = _variant_base
+        # Save-time exfiltration guard (issue #159): same slot as create —
+        # after translation, before the resolve probe, with the EFFECTIVE
+        # pair update_job would store. A non-None error string is the
+        # guard's own actionable text and fails the save verbatim with
+        # nothing written; the guard fail-closes internally by design, so
+        # no fail-open wrapper is added here.
+        from tools.cronjob_tools import _validate_cron_base_url
+
+        _guard_error = _validate_cron_base_url(_store_provider, _eff_base_url)
+        if _guard_error:
+            return bad(handler, _guard_error, 400)
         _reject = _probe_cron_provider(
             provider=_store_provider,
             model=updates.get("model") or existing.get("model"),
