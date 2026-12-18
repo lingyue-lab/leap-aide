@@ -2,12 +2,14 @@
 Tests: cron API (list/output/pause/resume/run), skills API,
 memory API, session/workspace input validation.
 """
+import io
 import json, shutil, uuid, urllib.request, urllib.error
 from datetime import datetime
+from unittest import mock
 
 from tests._pytest_port import TEST_ROUTABLE_MODEL
 from tests._test_helpers import get, post, make_session_tracked
-from tests.conftest import TEST_STATE_DIR
+from tests.conftest import TEST_STATE_DIR, requires_agent_modules
 
 
 def _make_cron_output(job_id, filename, content):
@@ -266,3 +268,166 @@ def test_session_search_empty_query_returns_all():
 def test_session_search_no_results():
     data, status = get("/api/sessions/search?q=zzznomatchzzz9999")
     assert status == 200 and data["sessions"] == []
+
+
+# ── Cron create/update provider validation (issue #159) ─────────────────────
+
+class _FakeCronHandler:
+    """Minimal BaseHTTPRequestHandler stand-in for in-process route calls."""
+
+    def __init__(self):
+        self.status = None
+        self.headers = {}
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, *args):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def payload(self):
+        return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+def _cron_job_ids():
+    """Snapshot of every stored job id (shared jobs.json with the server)."""
+    from cron.jobs import list_jobs
+    return [j["id"] for j in list_jobs(include_disabled=True)]
+
+
+@requires_agent_modules
+def test_cron_create_rejects_unresolvable_explicit_provider():
+    """An unknown pinned provider 400s before anything hits jobs.json."""
+    from app.api import routes
+
+    before = _cron_job_ids()
+    handler = _FakeCronHandler()
+    routes._handle_cron_create(handler, {
+        "prompt": "test prompt",
+        "schedule": "every 30m",
+        "provider": "no-such-provider-xyz",
+    })
+    assert handler.status == 400, handler.payload()
+    err = handler.payload()["error"]
+    assert "provider unresolvable" in err
+    assert "Available providers:" in err
+    assert _cron_job_ids() == before
+
+
+@requires_agent_modules
+def test_cron_create_stores_provider_when_resolver_succeeds():
+    """A resolvable explicit provider creates the job (happy path)."""
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "test-provider-ok"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "test-provider-ok",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "test-provider-ok"
+        job_id = job["id"]
+        resolver.assert_called_once()
+        assert resolver.call_args.kwargs["requested"] == "test-provider-ok"
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_fails_open_on_non_auth_resolver_error():
+    """Non-auth resolution errors must not reject (mirrors preflight)."""
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=RuntimeError("network probe failed"),
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "flaky-provider",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "flaky-provider"
+        job_id = job["id"]
+        resolver.assert_called_once()
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_skips_probe_with_fallback_chain():
+    """A configured fallback chain skips the probe entirely (preflight parity)."""
+    from app.api import routes
+    from hermes_cli.auth import AuthError
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.fallback_config.get_fallback_chain",
+            return_value=[{"provider": "fallback", "model": "fallback-model"}],
+        ) as fallback, mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=AuthError("must not be called"),
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "would-fail-provider",
+            })
+        fallback.assert_called_once()
+        resolver.assert_not_called()
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "would-fail-provider"
+        job_id = job["id"]
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_update_rejects_unresolvable_explicit_provider():
+    """A bad provider pin on update 400s and leaves the stored job alone."""
+    from app.api import routes
+    from cron.jobs import create_job, get_job, remove_job
+
+    job = create_job(
+        prompt="test prompt", schedule="every 30m", provider="old-provider"
+    )
+    job_id = job["id"]
+    try:
+        handler = _FakeCronHandler()
+        routes._handle_cron_update(handler, {
+            "job_id": job_id,
+            "provider": "no-such-provider-xyz",
+        })
+        assert handler.status == 400, handler.payload()
+        assert "provider unresolvable" in handler.payload()["error"]
+        stored = get_job(job_id)
+        assert stored is not None
+        assert stored.get("provider") == "old-provider"
+    finally:
+        remove_job(job_id)

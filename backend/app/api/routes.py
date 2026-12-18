@@ -4666,6 +4666,67 @@ def _split_cron_model_identity(model: str) -> tuple[str, str | None, str | None]
     return value, None, None
 
 
+def _probe_cron_provider(provider, model=None, base_url=None):
+    """READ-ONLY provider probe for cron create/update (issue #159).
+
+    Mirrors the SDK runtime preflight (``cron/scheduler.py``
+    ``_preflight_check_provider_key``): a configured fallback chain
+    skips the probe entirely, only ``hermes_cli.auth.AuthError``
+    rejects, and every other resolution error fails open so the real
+    resolution path reports it as before. Returns ``None`` when the pin
+    is acceptable, otherwise a single-line reject message.
+    """
+    try:
+        from app.api.config import get_config
+        from hermes_cli.fallback_config import get_fallback_chain
+
+        cfg = get_config()
+        if get_fallback_chain(cfg):
+            return None
+    except Exception:
+        return None  # fail-open: never block on a preflight-internal error
+
+    _cron_cfg = cfg.get("cron") if isinstance(cfg.get("cron"), dict) else {}
+    requested = (
+        provider
+        or str((_cron_cfg or {}).get("model_provider") or "").strip()
+        or None
+    )
+    model = model or os.getenv("HERMES_MODEL", "")
+
+    try:
+        from hermes_cli.auth import AuthError
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+    except Exception:
+        return None  # fail-open: probe imports unavailable
+
+    try:
+        kwargs = {"requested": requested, "target_model": model}
+        if base_url:
+            kwargs["explicit_base_url"] = base_url
+        resolve_runtime_provider(**kwargs)
+    except AuthError as exc:
+        try:
+            from app.api.providers import get_providers
+
+            ids = ", ".join(
+                sorted(p["id"] for p in get_providers().get("providers", []))
+            )
+        except Exception:
+            ids = ""
+        return (
+            f"provider unresolvable: {exc} Available providers: {ids}. "
+            "Set the provider API key in .env (or `hermes setup`), "
+            "or pick a provider from the list."
+        )
+    except Exception:
+        # Non-auth resolution errors (bad config shapes, network probes,
+        # import issues) are NOT a missing-credential condition — let the
+        # real resolution path handle and report them as before.
+        return None
+    return None
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -4677,6 +4738,17 @@ def _handle_cron_create(handler, body):
         _model, _provider, _base_url = _split_cron_model_identity(
             body.get("model") or ""
         )
+        # Reject an unresolvable explicit provider before persisting
+        # (issue #159); unpinned creates keep today's behavior.
+        _pinned = body.get("provider") or _provider
+        if _pinned:
+            _reject = _probe_cron_provider(
+                provider=_pinned,
+                model=_model or None,
+                base_url=body.get("base_url") or _base_url,
+            )
+            if _reject:
+                return bad(handler, _reject)
         job = create_job(
             prompt=body["prompt"],
             schedule=body["schedule"],
@@ -4706,6 +4778,7 @@ def _handle_cron_update(handler, body):
     from cron.jobs import update_job
 
     updates = {k: v for k, v in body.items() if k != "job_id" and v is not None}
+    _provider = None
     if "model" in updates:
         try:
             _model, _provider, _base_url = _split_cron_model_identity(
@@ -4718,6 +4791,16 @@ def _handle_cron_update(handler, body):
             updates.setdefault("provider", _provider)
         if _base_url:
             updates.setdefault("base_url", _base_url)
+    # Reject an unresolvable explicit provider before persisting
+    # (issue #159); updates that pin no provider keep today's behavior.
+    if body.get("provider") or _provider:
+        _reject = _probe_cron_provider(
+            provider=updates.get("provider"),
+            model=updates.get("model"),
+            base_url=updates.get("base_url"),
+        )
+        if _reject:
+            return bad(handler, _reject)
     job = update_job(body["job_id"], updates)
     if not job:
         return bad(handler, "Job not found", 404)
