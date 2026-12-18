@@ -10,7 +10,7 @@ title: Glossary
 
 # Glossary
 
-The vocabulary LeapAide uses when it talks about Agent Bus, GateAura, MCP servers, and the agentgateway connection.
+The vocabulary LeapAide uses when it talks about Agent Bus, GateAura, MCP servers, the agentgateway connection, and the session-stream viewing model behind the chat UI.
 
 ## GateAura
 
@@ -63,3 +63,19 @@ A LeapAide-local audit record of an Agent Bus gateway ensure attempt and its pha
 ## Tool Call
 
 A recorded invocation of an MCP tool by the local Hermes agent, attributable to the target that provides the tool through the gateway.
+
+## Live Buffer
+
+The in-memory transcript view accumulated while a session's stream is active: the history present when the stream started plus everything that arrived by streaming afterwards. It is a viewing artifact, not the source of record — once the stream ends, the persisted transcript replaces it and the buffer is retired.
+
+## Replay Stream
+
+The ordered event history of a session's stream, kept so a late or reconnecting viewer can rebuild the stream from its first event.
+
+## Done Event
+
+Emitted exactly once when a stream ends, declaring that no further events will arrive and that the persisted transcript is authoritative.
+
+## Child Session
+
+A session derived from another session's agent, identified by its parent link and written to the store by the child process itself.

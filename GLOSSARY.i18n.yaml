@@ -7,8 +7,8 @@
   en: 73a9911d29bba24e
   zh: edd134ade562dea2
 /glossary:
-  en: a2bec7553dfad089
-  zh: 484a76a4abf8621f
+  en: 91b65cd80d71f268
+  zh: a39041ecf53d8496
 /glossary/gateaura:
   en: a745408d65097c49
   zh: 57448c319024dbd6
@@ -48,3 +48,15 @@
 /glossary/tool-call:
   en: 52bea5effbc2231a
   zh: c24deadf42bd9147
+/glossary/live-buffer:
+  en: 7ca12045542fb612
+  zh: 77b2419bf65c5032
+/glossary/replay-stream:
+  en: f4fbf53a2fe9ebe6
+  zh: 53be92051e1c8e08
+/glossary/done-event:
+  en: 9b051a0509d58c38
+  zh: 09b9a910e63b24a6
+/glossary/child-session:
+  en: 171e8fcee04036ef
+  zh: 983638ed89cfc0fe

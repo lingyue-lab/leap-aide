@@ -10,7 +10,7 @@ title: 术语表
 
 # 术语表
 
-LeapAide 在讨论 Agent Bus、GateAura、MCP server 与 agentgateway 连接时使用的术语。
+LeapAide 在讨论 Agent Bus、GateAura、MCP server、agentgateway 连接，以及聊天界面背后的会话流观看模型时使用的术语。
 
 ## GateAura
 
@@ -63,3 +63,19 @@ LeapAide 本地记录的 Agent Bus 网关 ensure 尝试及其阶段。
 ## 工具调用
 
 本地 Hermes agent 对 MCP 工具的一次已记录调用，可归属到通过网关提供该工具的 target。
+
+## 直播缓冲
+
+会话流活跃期间累积的内存转录视图：流启动时已有的历史，加上此后以流式到达的一切。它是观看产物而非记录之源——流结束后由持久化转录取代，缓冲随即退役。
+
+## 回放流
+
+某会话流的有序事件历史，保留给迟到或重连的观看者从第一个事件重建该流。
+
+## 完成事件
+
+在流结束时恰好发出一次，宣告不再有事件到达，且持久化转录为权威。
+
+## 子会话
+
+由另一会话的 agent 派生的会话，以父链接标识，由子进程自身写入 store。
