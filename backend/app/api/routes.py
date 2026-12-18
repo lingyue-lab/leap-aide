@@ -4666,6 +4666,73 @@ def _split_cron_model_identity(model: str) -> tuple[str, str | None, str | None]
     return value, None, None
 
 
+def _resolvable_provider_hint():
+    """Return the ``Available providers:`` id list for a reject message.
+
+    Only ids the RUNTIME resolver accepts are listed (issue #159): the
+    leap-aide catalog ∪ config ∪ oauth set contains gateway-variant cards
+    (e.g. ``xiaomi-token-plan``) the SDK registry rejects, so each id is
+    run through the SDK's own normalization (``hermes_cli.auth.
+    resolve_provider`` — the accept-test ``resolve_runtime_provider``
+    uses) and ids that raise are dropped. Falls back to the unfiltered
+    list when nothing survives (or the filter is unavailable) so the
+    message never renders an empty set.
+    """
+    try:
+        _ids = sorted(p["id"] for p in get_providers().get("providers", []))
+    except Exception:
+        return ""
+    if not _ids:
+        return ""
+    try:
+        from hermes_cli.auth import resolve_provider
+
+        resolvable = []
+        for _id in _ids:
+            try:
+                resolve_provider(_id)
+            except Exception:
+                continue
+            resolvable.append(_id)
+    except Exception:
+        # Filter unavailable — keep the raw list rather than lose the hint.
+        return ", ".join(_ids)
+    return ", ".join(resolvable or _ids)
+
+
+def _translate_cron_provider(provider, base_url=None):
+    """Translate a gateway-variant provider card to its SDK form (issue #159).
+
+    Returns ``(provider, base_url)`` — the id the SDK registry understands
+    plus the endpoint to persist — mirroring the chat layer's variant
+    assembly (``config.resolve_runtime_for_provider``): a card declaring
+    ``provider_in_sdk`` routes through that SDK provider, and a card that
+    also declares its own ``endpoint.inference_url`` keeps that endpoint as
+    the job's base_url. Cards whose ``provider_in_sdk`` is absent,
+    ``"none"``, or equal to the slug pass through untouched, and a
+    base_url the request already carries always wins (no endpoint is
+    invented).
+    """
+    if not provider:
+        return provider, base_url
+    try:
+        from app.api import model_catalog
+
+        sdk = model_catalog.provider_in_sdk(provider)
+    except Exception:
+        return provider, base_url
+    if not sdk or sdk == "none" or sdk == provider:
+        return provider, base_url
+    if not base_url:
+        try:
+            endpoint = model_catalog.provider_inference_url(provider)
+        except Exception:
+            endpoint = None
+        if endpoint:
+            return sdk, endpoint
+    return sdk, base_url
+
+
 def _probe_cron_provider(provider, model=None, base_url=None):
     """READ-ONLY provider probe for cron create/update (issue #159).
 
@@ -4707,11 +4774,7 @@ def _probe_cron_provider(provider, model=None, base_url=None):
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
         try:
-            from app.api.providers import get_providers
-
-            ids = ", ".join(
-                sorted(p["id"] for p in get_providers().get("providers", []))
-            )
+            ids = _resolvable_provider_hint()
         except Exception:
             ids = ""
         return (
@@ -4739,13 +4802,23 @@ def _handle_cron_create(handler, body):
             body.get("model") or ""
         )
         # Reject an unresolvable explicit provider before persisting
-        # (issue #159); unpinned creates keep today's behavior.
+        # (issue #159); unpinned creates keep today's behavior. Translate
+        # gateway-variant cards to their SDK form FIRST so the probe and
+        # the stored job both carry what the registry understands
+        # (probed == stored == runtime preflight).
         _pinned = body.get("provider") or _provider
+        _store_provider = body.get("provider") or _provider
+        _store_base_url = body.get("base_url") or _base_url
         if _pinned:
+            _store_provider, _variant_base = _translate_cron_provider(
+                _pinned, _store_base_url
+            )
+            if not _store_base_url:
+                _store_base_url = _variant_base
             _reject = _probe_cron_provider(
-                provider=_pinned,
+                provider=_store_provider,
                 model=_model or None,
-                base_url=body.get("base_url") or _base_url,
+                base_url=_store_base_url,
             )
             if _reject:
                 return bad(handler, _reject)
@@ -4756,8 +4829,8 @@ def _handle_cron_create(handler, body):
             deliver=body.get("deliver") or "local",
             skills=body.get("skills") or [],
             model=_model or None,
-            provider=body.get("provider") or _provider,
-            base_url=body.get("base_url") or _base_url,
+            provider=_store_provider,
+            base_url=_store_base_url,
             workdir=body.get("workdir") or None,
             script=body.get("script") or None,
             no_agent=bool(body.get("no_agent")),
@@ -4800,15 +4873,24 @@ def _handle_cron_update(handler, body):
             updates.setdefault("base_url", _base_url)
     # Reject an unresolvable explicit provider before persisting
     # (issue #159); updates that pin no provider keep today's behavior.
-    # Probe the EFFECTIVE values that update_job will store (body
-    # overrides the stored job, mirroring its {**job, **updates} merge)
-    # so probed == stored by construction and the probe can never
-    # diverge from the runtime preflight.
+    # Translate gateway-variant cards to their SDK form FIRST, then probe
+    # the EFFECTIVE values update_job will store (body overrides the
+    # stored job, mirroring its {**job, **updates} merge) so probed ==
+    # stored by construction and the probe can never diverge from the
+    # runtime preflight.
     if body.get("provider") or _provider:
+        _eff_base_url = updates.get("base_url") or existing.get("base_url")
+        _store_provider, _variant_base = _translate_cron_provider(
+            updates.get("provider"), _eff_base_url
+        )
+        updates["provider"] = _store_provider
+        if not _eff_base_url and _variant_base:
+            updates["base_url"] = _variant_base
+            _eff_base_url = _variant_base
         _reject = _probe_cron_provider(
-            provider=updates.get("provider"),
+            provider=_store_provider,
             model=updates.get("model") or existing.get("model"),
-            base_url=updates.get("base_url") or existing.get("base_url"),
+            base_url=_eff_base_url,
         )
         if _reject:
             return bad(handler, _reject)

@@ -503,3 +503,246 @@ def test_cron_update_missing_job_404_before_probe():
     assert handler.status == 404, handler.payload()
     assert "Job not found" in handler.payload()["error"]
     resolver.assert_not_called()
+
+
+# ── Gateway-variant translation at cron write + resolvable hint (issue #159) ──
+
+
+@requires_agent_modules
+def test_cron_create_translates_gateway_variant_provider():
+    """A variant card pin is stored AND probed as its SDK provider.
+
+    The card ``xiaomi-token-plan`` declares ``provider_in_sdk: xiaomi``
+    plus its own chat endpoint, so the stored job must carry the SDK
+    provider and the variant endpoint — the exact shape the runtime
+    preflight (and the chat layer per request) understands.
+    """
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "xiaomi-token-plan",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        # Stored == probed == what runtime preflight will see.
+        assert job["provider"] == "xiaomi"
+        assert job.get("base_url") == "https://token-plan-cn.xiaomimimo.com/v1"
+        job_id = job["id"]
+        resolver.assert_called_once()
+        kwargs = resolver.call_args.kwargs
+        assert kwargs["requested"] == "xiaomi"
+        assert kwargs.get("explicit_base_url") == (
+            "https://token-plan-cn.xiaomimimo.com/v1"
+        )
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_variant_keeps_explicit_body_base_url():
+    """A base_url supplied by the request wins over the variant endpoint."""
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "xiaomi-token-plan",
+                "base_url": "https://override.example/v1",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "xiaomi"
+        assert job.get("base_url") == "https://override.example/v1"
+        job_id = job["id"]
+        assert resolver.call_args.kwargs.get("explicit_base_url") == (
+            "https://override.example/v1"
+        )
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_update_translates_gateway_variant_provider():
+    """Updating a job with a variant pin translates it the same way."""
+    from app.api import routes
+    from cron.jobs import create_job, get_job, remove_job
+
+    job = create_job(
+        prompt="test prompt", schedule="every 30m", provider="old-provider"
+    )
+    job_id = job["id"]
+    try:
+        handler = _FakeCronHandler()
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_update(handler, {
+                "job_id": job_id,
+                "provider": "xiaomi-token-plan",
+            })
+        assert handler.status == 200, handler.payload()
+        stored = get_job(job_id)
+        assert stored.get("provider") == "xiaomi"
+        assert stored.get("base_url") == "https://token-plan-cn.xiaomimimo.com/v1"
+        resolver.assert_called_once()
+        kwargs = resolver.call_args.kwargs
+        assert kwargs["requested"] == "xiaomi"
+        assert kwargs.get("explicit_base_url") == (
+            "https://token-plan-cn.xiaomimimo.com/v1"
+        )
+    finally:
+        remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_keeps_plain_sdk_provider_unchanged():
+    """A plain SDK id (provider_in_sdk == slug) is stored as-is."""
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "xiaomi"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "xiaomi",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "xiaomi"
+        # No translation happened, so no variant endpoint is invented.
+        assert not job.get("base_url")
+        job_id = job["id"]
+        resolver.assert_called_once()
+        assert resolver.call_args.kwargs["requested"] == "xiaomi"
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_create_keeps_non_translatable_card_unchanged():
+    """A card with provider_in_sdk "none" (ollama) is stored as-is."""
+    from app.api import routes
+
+    handler = _FakeCronHandler()
+    job_id = None
+    try:
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "ollama"},
+        ) as resolver:
+            routes._handle_cron_create(handler, {
+                "prompt": "test prompt",
+                "schedule": "every 30m",
+                "provider": "ollama",
+            })
+        assert handler.status == 200, handler.payload()
+        job = handler.payload()["job"]
+        assert job["provider"] == "ollama"
+        assert not job.get("base_url")
+        job_id = job["id"]
+        resolver.assert_called_once()
+        assert resolver.call_args.kwargs["requested"] == "ollama"
+    finally:
+        if job_id:
+            from cron.jobs import remove_job
+            remove_job(job_id)
+
+
+def _hint_after(err):
+    """Extract the ``Available providers:`` id list from a reject message."""
+    return err.split("Available providers:", 1)[1].split(".", 1)[0].strip()
+
+
+@requires_agent_modules
+def test_cron_reject_hint_lists_only_resolvable_ids():
+    """The hint lists only ids the runtime resolver accepts.
+
+    ``get_providers`` is patched (routes module namespace) to a resolvable
+    id plus a fake one: the hint must be exactly ``xiaomi`` — proving both
+    that the patched set was used and that the fake id was filtered out.
+    """
+    from app.api import routes
+    from hermes_cli.auth import AuthError
+
+    handler = _FakeCronHandler()
+    fake_providers = {"providers": [
+        {"id": "definitely-not-a-real-provider-xyz"},
+        {"id": "xiaomi"},
+    ]}
+    with mock.patch.object(
+        routes, "get_providers", return_value=fake_providers
+    ), mock.patch(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        side_effect=AuthError(
+            "Unknown provider 'definitely-not-a-real-provider-xyz'."
+        ),
+    ):
+        routes._handle_cron_create(handler, {
+            "prompt": "test prompt",
+            "schedule": "every 30m",
+            "provider": "definitely-not-a-real-provider-xyz",
+        })
+    assert handler.status == 400, handler.payload()
+    err = handler.payload()["error"]
+    assert "provider unresolvable" in err
+    assert "Available providers:" in err
+    assert _hint_after(err) == "xiaomi"
+
+
+@requires_agent_modules
+def test_cron_reject_hint_falls_back_when_no_id_resolves():
+    """If every id is unresolvable the unfiltered list is kept (non-empty)."""
+    from app.api import routes
+    from hermes_cli.auth import AuthError
+
+    handler = _FakeCronHandler()
+    fake_providers = {"providers": [
+        {"id": "definitely-not-a-real-provider-xyz"},
+    ]}
+    with mock.patch.object(
+        routes, "get_providers", return_value=fake_providers
+    ), mock.patch(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        side_effect=AuthError(
+            "Unknown provider 'definitely-not-a-real-provider-xyz'."
+        ),
+    ):
+        routes._handle_cron_create(handler, {
+            "prompt": "test prompt",
+            "schedule": "every 30m",
+            "provider": "definitely-not-a-real-provider-xyz",
+        })
+    assert handler.status == 400, handler.payload()
+    err = handler.payload()["error"]
+    assert "Available providers:" in err
+    hint = _hint_after(err)
+    assert hint, "hint must never be empty"
+    assert hint == "definitely-not-a-real-provider-xyz"
