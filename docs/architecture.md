@@ -81,7 +81,7 @@ External dependencies: `pyyaml` only (plus the Hermes Agent SDK and its own deps
 
 ## Browser desktop
 
-A global shared browser desktop is provided, operated through the `x-browser-desktop` skill. The main purpose is to make browser operations visible; on top of that, the user can operate the desktop themselves — to store login information, so that the Agent's web tasks are not interrupted.
+A global shared browser desktop is provided, operated through the wiserkit plugin's `using-browser-desktop` skill. The main purpose is to make browser operations visible; on top of that, the user can operate the desktop themselves — to store login information, so that the Agent's web tasks are not interrupted.
 
 The desktop instance runs **one** Chrome (issue #37): every chat session shares it — the desktop panel shows the same "living room", not a private browser per conversation. Chrome's CDP control endpoint is unreachable on the network: it is started with `--remote-debugging-pipe`, so CDP frames travel over an inherited file descriptor (Chrome reads fd 3, writes fd 4) instead of a TCP port. Therefore `ps` and `ss` show no connectable direct-to-Chrome CDP entry.
 
