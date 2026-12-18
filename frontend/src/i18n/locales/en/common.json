@@ -159,6 +159,8 @@
       "session_ttl_hint": "How long login cookies remain valid",
       "session_poll_interval": "Session Poll Interval",
       "session_poll_interval_hint": "How often to check for externally added messages (seconds, 0=off)",
+      "redact_session_view": "Redact session view",
+      "redact_session_view_hint": "Redact credentials in the session view (GET /api/session) only. Exports, memory, session list titles, and streaming events are always redacted regardless of this setting.",
       "approval_timeout": "Approval Timeout",
       "approval_timeout_hint": "Auto-deny after N seconds. Backend default: 60s. Keep this ≤ backend timeout.",
       "clarify_timeout": "Clarify Timeout",

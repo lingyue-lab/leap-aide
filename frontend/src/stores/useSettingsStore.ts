@@ -35,6 +35,7 @@ const defaultSettings: Settings = {
   clarify_timeout_sec: '600',
   observer_tab_cleanup: 'session',
   session_ttl: '86400',
+  redact_session_view: false,
 };
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({

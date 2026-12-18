@@ -248,6 +248,9 @@ function SessionsGroup({ form, set }: GroupProps) {
           placeholder="10"
         />
       </FieldRow>
+      <FieldRow label={t('settings.fields.redact_session_view')} hint={t('settings.fields.redact_session_view_hint')}>
+        <Toggle checked={form.redact_session_view ?? false} onChange={(v) => set('redact_session_view', v)} />
+      </FieldRow>
       <FieldRow label={t('settings.fields.observer_tab_cleanup')} hint={t('settings.fields.observer_tab_cleanup_hint')}>
         <SelectField
           value={form.observer_tab_cleanup ?? 'session'}

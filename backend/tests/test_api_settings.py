@@ -55,6 +55,21 @@ def test_default_model_empty_returns_400():
     d, status = post("/api/default-model", {"model": ""})
     assert status == 400
 
+def test_redact_session_view_defaults_false_and_roundtrips():
+    """redact_session_view defaults to False and round-trips (issue #132)."""
+    d, status = get("/api/settings")
+    assert status == 200
+    assert d.get("redact_session_view") is False
+    try:
+        _, s = post("/api/settings", {"redact_session_view": True})
+        assert s == 200
+        d2, _ = get("/api/settings")
+        assert d2.get("redact_session_view") is True
+    finally:
+        post("/api/settings", {"redact_session_view": False})
+    d3, _ = get("/api/settings")
+    assert d3.get("redact_session_view") is False
+
 def test_settings_partial_update():
     """POST /api/settings with partial data doesn't clobber other fields."""
     d1, _ = get("/api/settings")
