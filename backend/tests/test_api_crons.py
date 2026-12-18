@@ -431,3 +431,75 @@ def test_cron_update_rejects_unresolvable_explicit_provider():
         assert stored.get("provider") == "old-provider"
     finally:
         remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_update_probes_effective_stored_values():
+    """A provider-only partial update probes the stored job's values.
+
+    The probe must see the EFFECTIVE values update_job will store (body
+    overrides stored job fields), never an env/default fallback — the
+    exact divergence that let a pin pass validation yet BLOCK at runtime.
+    """
+    import os
+
+    from app.api import routes
+    from cron.jobs import create_job, get_job, remove_job
+
+    job = create_job(
+        prompt="test prompt",
+        schedule="every 30m",
+        model="existing-model-xyz",
+        base_url="https://example.test/v1",
+    )
+    job_id = job["id"]
+    try:
+        stored_before = get_job(job_id)
+        assert stored_before.get("model") == "existing-model-xyz"
+        handler = _FakeCronHandler()
+        with mock.patch.dict(
+            os.environ, {"HERMES_MODEL": "env-model-must-not-leak"}
+        ), mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "pinned-provider-ok"},
+        ) as resolver:
+            routes._handle_cron_update(handler, {
+                "job_id": job_id,
+                "provider": "pinned-provider-ok",
+            })
+        assert handler.status == 200, handler.payload()
+        resolver.assert_called_once()
+        kwargs = resolver.call_args.kwargs
+        assert kwargs["requested"] == "pinned-provider-ok"
+        # Existing job's values, NOT the env/default fallback.
+        assert kwargs["target_model"] == "existing-model-xyz"
+        assert kwargs.get("explicit_base_url") == "https://example.test/v1"
+        stored = get_job(job_id)
+        assert stored.get("provider") == "pinned-provider-ok"
+        assert stored.get("model") == "existing-model-xyz"
+    finally:
+        remove_job(job_id)
+
+
+@requires_agent_modules
+def test_cron_update_missing_job_404_before_probe():
+    """A nonexistent job_id 404s BEFORE the provider probe runs.
+
+    Previously the probe fired first, so a missing id plus a bad
+    provider returned 400 instead of the handler's 404 Job not found.
+    """
+    from app.api import routes
+    from hermes_cli.auth import AuthError
+
+    handler = _FakeCronHandler()
+    with mock.patch(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        side_effect=AuthError("must not be called"),
+    ) as resolver:
+        routes._handle_cron_update(handler, {
+            "job_id": "no-such-job-id-fix1",
+            "provider": "no-such-provider-xyz",
+        })
+    assert handler.status == 404, handler.payload()
+    assert "Job not found" in handler.payload()["error"]
+    resolver.assert_not_called()

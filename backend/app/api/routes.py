@@ -4775,7 +4775,14 @@ def _handle_cron_update(handler, body):
         require(body, "job_id")
     except ValueError as e:
         return bad(handler, str(e))
-    from cron.jobs import update_job
+    from cron.jobs import get_job, update_job
+
+    # Load the stored job FIRST: a missing id must 404 before anything
+    # is probed (issue #159 fix round 1), and the stored fields are the
+    # fallback half of the effective-value merge below.
+    existing = get_job(body["job_id"])
+    if not existing:
+        return bad(handler, "Job not found", 404)
 
     updates = {k: v for k, v in body.items() if k != "job_id" and v is not None}
     _provider = None
@@ -4793,11 +4800,15 @@ def _handle_cron_update(handler, body):
             updates.setdefault("base_url", _base_url)
     # Reject an unresolvable explicit provider before persisting
     # (issue #159); updates that pin no provider keep today's behavior.
+    # Probe the EFFECTIVE values that update_job will store (body
+    # overrides the stored job, mirroring its {**job, **updates} merge)
+    # so probed == stored by construction and the probe can never
+    # diverge from the runtime preflight.
     if body.get("provider") or _provider:
         _reject = _probe_cron_provider(
             provider=updates.get("provider"),
-            model=updates.get("model"),
-            base_url=updates.get("base_url"),
+            model=updates.get("model") or existing.get("model"),
+            base_url=updates.get("base_url") or existing.get("base_url"),
         )
         if _reject:
             return bad(handler, _reject)
