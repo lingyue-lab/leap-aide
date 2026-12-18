@@ -4,7 +4,7 @@ import { useCronStore } from '@/stores/useCronStore';
 import { cronService } from '@/services/api';
 import type { CronSchedule } from '@/types';
 import { renderMarkdown } from '@/utils/markdown';
-import { ChevronRightIcon } from '@/components/common/Icons';
+import { ChevronRightIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 
 function parseTimestamp(val: string | number | null | undefined): Date | null {
@@ -390,8 +390,17 @@ export default function TaskDetail() {
 
       {/* Execution History */}
       <div>
-        <div className="text-base font-medium text-[var(--muted)] mb-2">
-          {t('tasks.execution_history', 'Execution History')}
+        <div className="text-base font-medium text-[var(--muted)] mb-2 flex items-center gap-1.5">
+          <span className="flex-1 min-w-0 truncate">
+            {t('tasks.execution_history', 'Execution History')}
+          </span>
+          <button
+            className="icon-btn"
+            onClick={() => void loadOutputs(selectedJob.id)}
+            title={String(t('tasks.refresh_history', 'Refresh'))}
+          >
+            <Icon name="refresh" size={18} />
+          </button>
         </div>
 
         {loadingOutputs && outputs.length === 0 && (

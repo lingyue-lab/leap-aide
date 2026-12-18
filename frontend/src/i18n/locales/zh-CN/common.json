@@ -323,6 +323,7 @@
     "response_section": "响应",
     "error_section": "错误",
     "raw_output": "原始输出",
+    "refresh_history": "刷新",
     "error_inline": "错误: ",
     "job_id": "ID: "
   },
