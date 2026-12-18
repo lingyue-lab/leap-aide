@@ -121,3 +121,57 @@ export function findCatalogModelId(
   }
   return null;
 }
+
+/**
+ * Reverse-map a stored cron job's model to the model picker's option id
+ * (issue #159).
+ *
+ * Cron storage keeps the BARE model plus a separate provider — the
+ * `@provider:` prefix is WebUI-only syntax (see `_split_cron_model_identity`
+ * in `backend/app/api/routes.py`) — while the picker's option ids are
+ * `@provider:model` composites. Reopening the edit form therefore has to
+ * upgrade the stored value to the id the select actually renders, trying
+ * in order:
+ *
+ *  1. the exact `@<provider>:<model>` composite;
+ *  2. an option on the job's provider card whose split model part matches;
+ *  3. any option whose split model part matches;
+ *  4. the bare stored id (today's behavior — validation still passes).
+ *
+ * `currentModel` is the form's live value: when it differs from the stored
+ * model the user has already re-picked, so it is returned untouched. When
+ * it is omitted the mapping applies unconditionally (pure reverse-map).
+ */
+export function pickerValueForJob(
+  job: { model?: string | null; provider?: string | null } | null | undefined,
+  groups: CatalogGroup[],
+  currentModel?: string | null,
+): string {
+  const stored = (job?.model || '').trim();
+  if (!stored) return currentModel ?? '';
+  // Untouched-state rule: a fresh user pick wins over the stored value.
+  if (currentModel != null && currentModel !== stored) return currentModel;
+  const provider = (job?.provider || '').trim();
+  const options = groups.flatMap((g) =>
+    g.models.map((m) => ({ id: m.id, card: g.provider_id || '' })),
+  );
+
+  // 1. Exact `@provider:model` composite.
+  if (provider) {
+    const exact = `@${provider}:${stored}`;
+    if (options.some((o) => o.id === exact)) return exact;
+  }
+  // 2. The job's provider card owns an option with this model part.
+  if (provider) {
+    const card = provider.toLowerCase();
+    const hit = options.find(
+      (o) => o.card.toLowerCase() === card && stripProviderHint(o.id) === stored,
+    );
+    if (hit) return hit.id;
+  }
+  // 3. Any card offering the model.
+  const any = options.find((o) => stripProviderHint(o.id) === stored);
+  if (any) return any.id;
+  // 4. Bare fallback — keep today's behavior.
+  return stored;
+}
