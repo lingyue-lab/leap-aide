@@ -81,7 +81,7 @@ hermes-agent SDK            AIAgent.run_conversation(), tools, gateway
 
 ## 浏览器桌面
 
-当前提供了一个全局共享的浏览器桌面，通过 `x-browser-desktop` skill 来操作。主要目的是可视化浏览器操作，另外，用户也可以操作这个桌面，用来保存登录信息，避免 Agent 网页任务被打断。
+当前提供了一个全局共享的浏览器桌面，通过 wiserkit 插件的 `using-browser-desktop` skill 来操作。主要目的是可视化浏览器操作，另外，用户也可以操作这个桌面，用来保存登录信息，避免 Agent 网页任务被打断。
 
 整个桌面实例只跑 **一个** Chrome（issue #37）：所有聊天会话共用它——桌面面板显示的是同一个"公共客厅"，而不是每个会话各开一个浏览器。Chrome 的 CDP 控制端点在网络上不可达：它以 `--remote-debugging-pipe` 启动，CDP 帧通过继承的文件描述符传递（Chrome 读 fd 3、写 fd 4），不占任何 TCP 端口。因此 `ps`、`ss` 里看不到任何可连接的 Chrome 直连 CDP 入口。
 
