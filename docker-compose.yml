@@ -9,9 +9,8 @@ services:
     ports:
       - "8787:8787"
     volumes:
-      # Single persistent home: hermes state, sessions and the default
-      # workspace all live under it, so no extra mount is needed.
-      - ${HOME}/.leap-aide-home:/home/leap-aide
+      # Single persistent home: hermes state, sessions and the default workspace all live under it, so no extra mount is needed. It lives in the `leap-aide-home` named volume declared at the bottom of this file, shared by every service in this file; host-side data exchange goes through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.
+      - leap-aide-home:/home/leap-aide
     environment:
       # You can set enviroments to override .env.
       # Set to your host user ID: run `id -u` and `id -g` to find them.
@@ -57,8 +56,7 @@ services:
       # PEM file (a private root CA) trusted in addition to the system bundle
       # by the GateAura client only, e.g. /home/leap-aide/.certs/rootCA.pem.
       - AGENT_BUS_CA_FILE=${AGENT_BUS_CA_FILE:-}
-      # Default workspace sits inside the mounted home, so it persists across
-      # rebuilds and is reachable from the host at ~/.leap-aide-home/default-workspace.
+      # Default workspace sits inside the shared `leap-aide-home` volume, so it persists across restarts and image rebuilds; the host reaches it through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.
       - HERMES_WEBUI_DEFAULT_WORKSPACE=/home/leap-aide/default-workspace
       # GitHub CLI token for the `gh` binary shipped in the image. Empty =
       # the agent falls back to the credentials written by `gh auth login`
@@ -71,6 +69,17 @@ services:
       - http_proxy=
       - https_proxy=
       - no_proxy=
+      # Sidecar proxy (issue #159): the gateway api_server runs in the edge
+      # container, so this WebUI reaches it over the compose network as `edge`.
+      - API_SERVER_HOST=edge
+      - API_SERVER_PORT=${LEAP_AIDE_GATEWAY_PORT:-8642}
+      # Same-value key for both processes; empty means "derive it in the entrypoint from /home/leap-aide/.hermes/.api_server_key".
+      # Set LEAP_AIDE_GATEWAY_KEY on the host to override.
+      # Same value is injected into both containers: the gateway is the server, the WebUI holds it as a client.
+      - API_SERVER_KEY=${LEAP_AIDE_GATEWAY_KEY:-}
+      # The gateway runs in the edge container (issue #159); starting a second
+      # one here would create a second cron ticker/executor.
+      - LEAP_AIDE_ROLE=webui
     # Support nested container launch: the agent runs its own container
     # runtime inside the workspace container.
     cap_add:
@@ -104,7 +113,51 @@ services:
       # only docker / podman-over-API runs them. `ctl.sh start-docker`
       # therefore waits on /health from the host side for podman users.
 
+  edge:
+    # Hermes gateway only: A2A inbound, IM inbound, and the full cron stack
+    # (ticker, execution, delivery, multiplex_profiles) — no workspace-side
+    # chat (issue #159, ADR-003).
+    image: ${LEAP_AIDE_EDGE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-edge:0.1.0}
+    volumes:
+      - leap-aide-home:/home/leap-aide
+    environment:
+      - WANTED_UID=${WANTED_UID:-1000}
+      - WANTED_GID=${WANTED_GID:-1000}
+      - HERMES_HOME=/home/leap-aide/.hermes
+      - HERMES_DISABLE_LAZY_INSTALLS=1
+      - HERMES_API_CALL_STALE_TIMEOUT=600
+      - GH_TOKEN=${GH_TOKEN:-}
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - NO_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - no_proxy=
+      # api_server binds inside the container only; no host port is published.
+      # The leap-aide container reaches it as `edge` on the compose network
+      # with the same API_SERVER_KEY/API_SERVER_PORT (issue #159 §9).
+      - API_SERVER_HOST=0.0.0.0
+      - API_SERVER_PORT=${LEAP_AIDE_GATEWAY_PORT:-8642}
+      - API_SERVER_KEY=${LEAP_AIDE_GATEWAY_KEY:-}
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    security_opt:
+      - unmask=/proc/*
+    # The single cron executor must come back on its own (issue #159 §14);
+    # the liveness probe belongs to the follow-up observability issue (§11).
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+# One named volume for the whole topology: the compose engine creates `leap-aide-home` and owns its data — there is no host-directory counterpart, so host-side access goes through the container (`podman cp`, the container terminal, or the WebUI's own file tools).
+volumes:
+  leap-aide-home:
+
 # Host-dependent settings (container MTU for uplinks below 1500, registry
 # mirrors, ...) do NOT belong here — put them in docker-compose.local.yml
-# (gitignored) and pass `-f docker-compose.local.yml` to ctl.sh start/stop.
+# (gitignored) and pass the explicit pair of -f flags to ctl.sh start/stop:
+#   bash scripts/ctl.sh start-docker -f docker-compose.yml -f docker-compose.local.yml [IMAGE] ...
+#   bash scripts/ctl.sh stop-docker -f docker-compose.yml -f docker-compose.local.yml
 # See docker-compose.local.yml.example for a starting point.

@@ -322,6 +322,8 @@
     "no_history": "No execution records",
     "response_section": "Response",
     "error_section": "Error",
+    "raw_output": "Raw output",
+    "refresh_history": "Refresh",
     "error_inline": "Error: ",
     "job_id": "ID: "
   },

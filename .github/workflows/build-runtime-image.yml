@@ -64,7 +64,9 @@ jobs:
       # only moves after a fully successful publish. Semver releases and
       # `latest` stay in release-runtime-image.yml. Single arch (linux/amd64) —
       # the runner's native arch, same as scripts/build.sh --docker-image.
-      - name: Build and push daily runtime image
+      # The edge image (issue #159) is published in the same step under the
+      # same tag scheme, from the same buildah store.
+      - name: Build and push daily runtime and edge images
         id: build
         env:
           # Point the buildah store at the host bind-mount (ext4). The job
@@ -105,6 +107,18 @@ jobs:
 
           # The report step below reads the image out of this store.
           echo "image=${image}:${archive_tag}" >> "$GITHUB_OUTPUT"
+
+          # Edge image (issue #159): the Dockerfile's `edge` stage is
+          # `FROM runtime AS edge` + one ENV, so it is built AFTER the runtime
+          # build in this same step — same buildah store, `--layers` still
+          # warm — and reuses every runtime layer, adding only the role layer
+          # (~2 steps incremental). Publish order mirrors runtime: the archive
+          # tag first, the moving `daily` tag last.
+          edge_image="ghcr.io/${{ github.repository_owner }}/leap-aide-edge"
+          ./scripts/build.sh --docker-image "${edge_image}:${archive_tag}" --docker-target edge
+          "${ba[@]}" tag "${edge_image}:${archive_tag}" "${edge_image}:daily"
+          "${ba[@]}" push "${edge_image}:${archive_tag}"
+          "${ba[@]}" push "${edge_image}:daily"
 
       # Per-layer size report (issue #40).
       #

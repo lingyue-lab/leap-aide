@@ -36,7 +36,8 @@ services:
       - <workspace>:/app
 ```
 
-- 在根目录下执行 `bash scripts/ctl.sh start-docker -f /path/to/docker-compose.debug.yml <image-name>` 启动容器，容器启动后 LeapAide 自动拉起。
+- 在根目录下执行 `bash scripts/ctl.sh start-docker -f docker-compose.yml -f /path/to/docker-compose.debug.yml <image-name>` 启动容器，容器启动后 LeapAide 自动拉起。
+- debug 文件叠加在 `docker-compose.yml` 之上，因此 `edge` 服务也会一并启动 —— 若镜像 `ghcr.io/lingyue-lab/leap-aide-edge` 尚未发布，请先用 `./scripts/build.sh --docker-image leap-aide-edge:0.1.0 --docker-target edge` 本地构建，或将 `LEAP_AIDE_EDGE_IMAGE` 指向本地引用。
 - 多个 session 可能同时启动调试容器，均绑定宿主机 8787 端口，注意避免端口冲突。
 
 可用镜像：

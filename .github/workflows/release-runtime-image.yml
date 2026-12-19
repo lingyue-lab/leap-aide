@@ -55,7 +55,9 @@ jobs:
       # a branch would publish `:<branch>` and move `latest` off a released
       # commit, and "Re-run all jobs" already retries this job with the
       # original tag ref.
-      - name: Build and push release runtime image
+      # The edge image (issue #159) is published in the same step under the
+      # same tag scheme, from the same buildah store.
+      - name: Build and push release runtime and edge images
         id: build
         env:
           # Point the buildah store at the host bind-mount (ext4). The job
@@ -115,6 +117,21 @@ jobs:
 
           # The report step below reads the image out of this store.
           echo "image=${image}:${version}" >> "$GITHUB_OUTPUT"
+
+          # Edge image (issue #159): the Dockerfile's `edge` stage is
+          # `FROM runtime AS edge` + one ENV, so it is built AFTER the runtime
+          # build in this same step — same buildah store, `--layers` still
+          # warm — and reuses every runtime layer, adding only the role layer
+          # (~2 steps incremental). Same shell as the runtime build above, so
+          # LEAP_AIDE_VERSION is already exported for it and the version
+          # cannot drift from the runtime image. Publish order mirrors
+          # runtime: the immutable version tag first, the moving `latest` tag
+          # last.
+          edge_image="ghcr.io/${{ github.repository_owner }}/leap-aide-edge"
+          ./scripts/build.sh --docker-image "${edge_image}:${version}" --docker-target edge
+          "${ba[@]}" tag "${edge_image}:${version}" "${edge_image}:latest"
+          "${ba[@]}" push "${edge_image}:${version}"
+          "${ba[@]}" push "${edge_image}:latest"
 
       # Per-layer size report (issue #40).
       #

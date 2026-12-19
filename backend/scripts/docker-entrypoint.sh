@@ -491,7 +491,7 @@ elif sudo touch "$HERMES_WEBUI_DEFAULT_WORKSPACE/.rw_probe" 2>/dev/null; then
   echo "!! WARNING: $HERMES_WEBUI_DEFAULT_WORKSPACE is a read-write mount but not writable by leap-aide."
   echo "!!          File create/save in the Workspace panel will fail with 'Permission denied'."
   echo "!!          Check host: stat -c '%u %g %a' <host-dir>; container: id -u (expected ${WANTED_UID})."
-  echo "!!          Prefer scripts/ctl.sh start-docker (sets WANTED_UID to the invoking user),"
+  echo "!!          Prefer scripts/ctl.sh start-docker -f <compose-file> (sets WANTED_UID to the invoking user),"
   echo "!!          or export WANTED_UID=\$(id -u) before 'docker compose up'."
 else
   echo "-- HERMES_WEBUI_DEFAULT_WORKSPACE is read-only — skipping write check (read-only workspace is supported)"
@@ -544,6 +544,21 @@ if [ ! -x "$_agent_python" ]; then
 fi
 echo "-- hermes-agent venv: $_agent_python"
 
+# Shared api_server key (issue #159): the gateway (api_server) and the WebUI
+# manual-run proxy must see the same value in both compose topologies.
+# /app hardcode matches the existing _ctl=/app/scripts/ctl.sh pattern.
+source /app/backend/scripts/ensure-api-server-key.sh
+ensure_api_server_key
+
+# Edge role (issue #159): the edge image runs only the gateway. The shared
+# prelude above (uid swap, env load, API_SERVER_KEY) is identical for both
+# roles; control then passes to scripts/edge/entrypoint.sh instead of the
+# WebUI server.
+if [[ "${LEAP_AIDE_ROLE:-mono}" == "edge" ]]; then
+  echo "== Running edge gateway (scripts/edge/entrypoint.sh)"
+  exec bash /app/scripts/edge/entrypoint.sh
+fi
+
 echo ""; echo "== Running leap-aide (via scripts/ctl.sh)"
 
 # Pin the interpreter to the agent venv (dev parity: bootstrap.py's
@@ -574,6 +589,27 @@ trap _graceful_shutdown SIGTERM SIGINT
 
 echo "-- Following server log: $_log"
 tail -n +1 -F "$_log" &
-wait
+
+# Mono watchdog (issue #159): if the in-container gateway dies, PID 1 must
+# die too so `restart: unless-stopped` brings the container back — otherwise
+# cron/IM delivery stops silently while the WebUI keeps serving. The helper
+# idles forever under LEAP_AIDE_ROLE=webui (that container has no in-container
+# gateway), so the sidecar topology is unaffected.
+bash /app/backend/scripts/watch-gateway.sh &
+_watch_pid=$!
+
+# `set -e`: capture the wait status instead of exiting on a non-zero wait
+# (same `|| _rc=$?` pattern as the re-exec waits above).
+_watch_rc=0
+wait -n "$_watch_pid" || _watch_rc=$?
+if [ "$_watch_rc" -eq 1 ]; then
+  # Watchdog: the gateway process is gone — exit so the restart policy fires.
+  exit 1
+fi
+if [ "$_watch_rc" -ge 128 ]; then
+  # Interrupted by a stop signal: the SIGTERM/SIGINT trap above owns the
+  # shutdown and exits 0 (a manual `docker stop` must stay clean).
+  exit 0
+fi
 
 ok_exit "Clean exit"

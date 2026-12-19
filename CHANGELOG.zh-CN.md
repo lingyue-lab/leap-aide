@@ -83,7 +83,7 @@ title: 更新日志
 
 ```bash
 podman pull ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
-bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 ```
 
 仅构建 `linux/amd64` —— arm64 主机需要模拟执行。`:latest` tag 也指向本次发布，`docker-compose.yml` 的默认镜像即为固定的 `0.1.0` 镜像。

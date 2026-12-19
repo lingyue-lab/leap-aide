@@ -24,9 +24,10 @@ CTL = REPO_ROOT / "scripts" / "ctl.sh"
 COMPOSE = REPO_ROOT / "docker-compose.yml"
 
 # Every stub appends its argv to $STUB_LOG, so tests can assert both "which
-# engine ran" and "with which arguments". Podman-compose/docker additionally
-# simulate `exec ... touch` by creating the probe file the postflight check
-# stats on the host side.
+# engine ran" and "with which arguments". Podman/docker additionally simulate
+# the postflight probe: their `exec` branch prints the uid the in-container
+# `stat -c %u` would report ($STUB_STAT_UID), i.e. what the container says the
+# probe file is owned by — no host-side file is involved anymore.
 _PODMAN_STUB = r"""#!/usr/bin/env bash
 printf 'podman %s\n' "$*" >>"${STUB_LOG:?}"
 case "${1:-}" in
@@ -43,7 +44,7 @@ case "${1:-}" in
     exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
-    mkdir -p "$HOME/.leap-aide-home"; : >"$HOME/.leap-aide-home/.uid_probe"; exit 0 ;;
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"; exit 0 ;;
   logs)    printf 'stub container log: boom\n'; exit 0 ;;
   compose)
     if [[ "${2:-}" == "version" ]]; then exit "${STUB_PODMAN_COMPOSE_OK:-1}"; fi
@@ -68,7 +69,7 @@ case "${1:-}" in
     exit 0 ;;
   exec)
     [[ "${STUB_EXEC_FAIL:-0}" == "1" ]] && exit 1
-    mkdir -p "$HOME/.leap-aide-home"; : >"$HOME/.leap-aide-home/.uid_probe"; exit 0 ;;
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"; exit 0 ;;
   logs)    printf 'stub container log: boom\n'; exit 0 ;;
   compose)
     if [[ "${2:-}" == "version" ]]; then exit "${STUB_DOCKER_COMPOSE_OK:-0}"; fi
@@ -85,8 +86,16 @@ for a in "$@"; do
     cp "$a" "${STUB_OVERRIDE_CAPTURE:?}"
   fi
   if [[ "$a" == "exec" ]]; then
-    mkdir -p "$HOME/.leap-aide-home"
-    : >"$HOME/.leap-aide-home/.uid_probe"
+    printf '%s\n' "${STUB_STAT_UID:?STUB_STAT_UID unset}"
+  fi
+  # Stand-in for compose's interpolation of the edge service's
+  # `image: ${LEAP_AIDE_EDGE_IMAGE:-...}`: only a compose file that actually
+  # declares `  edge:` (and is not the generated userns overlay) launches it.
+  if [[ -f "$a" && "$a" == *.yml && "$a" != *userns* ]] \
+      && grep -q '^  edge:' "$a" 2>/dev/null; then
+    printf 'podman run --name leap-aide-edge %s\n' \
+      "${LEAP_AIDE_EDGE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-edge:0.1.0}" \
+      >>"${STUB_LOG:?}"
   fi
 done
 exit 0
@@ -119,13 +128,6 @@ printf 'useradd %s\n' "$*" >>"${STUB_LOG:?}"
 exit 0
 """
 
-# The postflight check stats the probe file on the host; decouple it from the
-# test runner's uid so --service-user's chosen ids can be verified.
-_STAT_STUB = r"""#!/usr/bin/env bash
-printf '%s\n' "${STUB_STAT_UID:-0}"
-"""
-
-
 class _HealthHandler(BaseHTTPRequestHandler):
     """Minimal /health responder so the wrapper's host-side probe can pass."""
 
@@ -149,6 +151,8 @@ class CtlDockerWrapperTest(unittest.TestCase):
         (self.root / "scripts").mkdir()
         shutil.copy2(CTL, self.root / "scripts" / "ctl.sh")
         shutil.copy2(COMPOSE, self.root / "docker-compose.yml")
+        shutil.copy2(REPO_ROOT / "docker-compose.mono.yml",
+                     self.root / "docker-compose.mono.yml")
 
         self.home = self.root / "home"
         (self.home / ".leap-aide-home").mkdir(parents=True)
@@ -172,6 +176,10 @@ class CtlDockerWrapperTest(unittest.TestCase):
             # start-docker waits for /health on the host (issue #3); the stub
             # engines below never serve one, so skip the wait in these tests.
             "CTL_HEALTH_WAIT_TIMEOUT": "0",
+            # The postflight probe runs `stat -c %u` INSIDE the container and
+            # the engine stubs print this value for it. Defaulting to the
+            # runner's uid mirrors WANTED_UID's default, i.e. the happy path.
+            "STUB_STAT_UID": str(os.getuid()),
         }
 
     def tearDown(self):
@@ -184,7 +192,13 @@ class CtlDockerWrapperTest(unittest.TestCase):
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
 
-    def run_ctl(self, *args, **overrides):
+    def run_ctl(self, *args, no_f=False, **overrides):
+        # Issue #159: start/stop-docker require at least one explicit -f.
+        # Inject the repository compose file unless the caller passes its
+        # own -f (or opts out with no_f=True to test the refusal).
+        if (not no_f and args and args[0] in ("start-docker", "stop-docker")
+                and "-f" not in args):
+            args = (args[0], "-f", "docker-compose.yml", *args[1:])
         env = dict(self.env)
         env.update(overrides)
         return subprocess.run(
@@ -219,9 +233,23 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
         self.assertIn("userns_mode: keep-id", captured)
+        self.assertIn('leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
+        self.assertIn('edge:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
         up_lines = [line for line in self.logged().splitlines() if "up -d" in line]
         self.assertEqual(len(up_lines), 1, self.logged())
         self.assertEqual(up_lines[0].count(" -f "), 2, up_lines[0])
+
+    def test_rootless_keepid_override_omits_edge_for_mono(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1",
+                              "-f", "docker-compose.mono.yml", STUB_ROOTLESS="true")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        captured = pathlib.Path(self.env["STUB_OVERRIDE_CAPTURE"]).read_text(encoding="utf-8")
+        self.assertIn('leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"', captured)
+        self.assertNotIn("edge:", captured)
 
     def test_rootless_without_podman_compose_refuses_to_start(self):
         self.stub("podman", _PODMAN_STUB)
@@ -291,6 +319,9 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertNotIn("up -d", self.logged(), "print mode must not start anything")
 
     def test_ownership_mismatch_exits_nonzero(self):
+        # The uid the in-container `stat` prints for the probe differs from
+        # WANTED_UID → the postflight must warn and exit 1 (the stub keeps
+        # reporting the runner's uid while the service asks for 4242).
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
 
@@ -299,7 +330,47 @@ class CtlDockerWrapperTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("ownership mismatch", result.stderr)
+        self.assertIn("expected 4242", result.stderr)
         self.assertIn("stop-docker", result.stderr)
+
+    def test_postflight_probe_runs_and_cleans_up_inside_the_container(self):
+        # Success path: the probe is written and stat'ed inside the container
+        # (so it works for the named volume too — no host-side stat), and the
+        # probe file is removed inside the container afterwards.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.logged()
+        probe_lines = [line for line in log.splitlines()
+                       if "touch /home/leap-aide/.uid_probe" in line]
+        self.assertTrue(probe_lines, log)
+        self.assertIn("stat -c %u /home/leap-aide/.uid_probe", probe_lines[0])
+        self.assertIn(f"exec -u {os.getuid()}", probe_lines[0])
+        cleanup = [line for line in log.splitlines()
+                   if "rm -f /home/leap-aide/.uid_probe" in line]
+        self.assertTrue(cleanup, f"probe must be cleaned up in-container:\n{log}")
+        self.assertIn("postflight OK", result.stdout)
+
+    def test_postflight_gives_up_after_the_deadline(self):
+        # exec keeps failing while the container stays alive: the loop must
+        # run to the deadline and then fail with the explicit warning, not
+        # hang forever and not report success.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        started = time.monotonic()
+        result = self.run_ctl("start-docker", "example/img:1",
+                              STUB_EXEC_FAIL="1", STUB_RUNNING="true",
+                              CTL_POSTFLIGHT_TIMEOUT="2")
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("could not verify /home/leap-aide ownership", result.stderr)
+        self.assertIn("within 2s", result.stderr)
+        self.assertLess(elapsed, 20, f"took {elapsed:.1f}s; deadline not honoured")
 
     def test_container_exit_is_reported_early_with_logs(self):
         self.stub("podman", _PODMAN_STUB)
@@ -341,6 +412,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
 
         result = self.run_ctl("start-docker", "example/img:1",
+                              "-f", "docker-compose.yml",
                               "-f", "docker-compose.dev.yml")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -348,7 +420,18 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertIn("docker-compose.dev.yml", up_line)
         self.assertEqual(up_line.count(" -f "), 2, up_line)
 
-    def test_no_default_compose_file_uses_only_the_given_files(self):
+    def test_start_docker_requires_an_explicit_file(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "example/img:1", no_f=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("-f", result.stderr)
+        self.assertIn("docker-compose.mono.yml", result.stderr)
+        self.assertEqual(self.logged(), "", "compose must not run without a file")
+
+    def test_start_docker_uses_only_given_files(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -356,8 +439,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file", "-f", str(custom))
+        result = self.run_ctl("start-docker", "example/img:1", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         up_line = [line for line in self.logged().splitlines() if "up -d" in line][0]
@@ -365,18 +447,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertNotIn(str(self.root / "docker-compose.yml"), up_line)
         self.assertEqual(up_line.count(" -f "), 1, up_line)
 
-    def test_no_default_compose_file_requires_an_explicit_file(self):
-        self.stub("podman", _PODMAN_STUB)
-        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
-
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file")
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("--no-default-docker-compose-file", result.stderr)
-        self.assertEqual(self.logged(), "", "compose must not run without a file")
-
-    def test_no_default_compose_file_filters_by_the_custom_project_dir(self):
+    def test_start_docker_custom_project_dir(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -384,8 +455,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("start-docker", "example/img:1",
-                              "--no-default-docker-compose-file", "-f", str(custom))
+        result = self.run_ctl("start-docker", "example/img:1", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         ps_line = [line for line in self.logged().splitlines()
@@ -394,6 +464,36 @@ class CtlDockerWrapperTest(unittest.TestCase):
             f"working_dir={os.path.realpath(custom.parent)}", ps_line,
             "postflight must look up the container under the custom project dir")
 
+    # ── --edge-image (issue #159) ────────────────────────────────────────────
+
+    def test_edge_image_flag_reaches_the_edge_service(self):
+        # The sidecar topology declares `edge:`; the flag's value must reach
+        # the compose invocation so it overrides that service's image.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "--edge-image", "example/edge:9")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run_lines = [line for line in self.logged().splitlines()
+                     if line.startswith("podman run")]
+        self.assertTrue(run_lines, "sidecar compose must start the edge service")
+        self.assertTrue(any("example/edge:9" in line for line in run_lines),
+                        run_lines)
+
+    def test_edge_image_flag_is_harmless_in_mono_topology(self):
+        # docker-compose.mono.yml has no edge service: the flag is accepted
+        # and simply unused there.
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("start-docker", "-f", "docker-compose.mono.yml",
+                              "--edge-image", "example/edge:9")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("example/edge:9", self.logged(),
+                         "mono topology must not start an edge service")
+
     # ── service account ──────────────────────────────────────────────────────
 
     def _service_stubs(self, exists):
@@ -401,7 +501,6 @@ class CtlDockerWrapperTest(unittest.TestCase):
         # whose existence is controlled by the marker file.
         self.stub("id", _ID_STUB)
         self.stub("useradd", _USERADD_STUB)
-        self.stub("stat", _STAT_STUB)
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         return {"STUB_USER_EXISTS": str(exists), "STUB_STAT_UID": "1234"}
@@ -519,7 +618,18 @@ class CtlDockerWrapperTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("down --remove-orphans", self.logged())
 
-    def test_stop_docker_no_default_compose_file_uses_only_the_given_files(self):
+    def test_stop_docker_requires_an_explicit_file(self):
+        self.stub("podman", _PODMAN_STUB)
+        self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
+
+        result = self.run_ctl("stop-docker", no_f=True)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("-f", result.stderr)
+        self.assertIn("docker-compose.mono.yml", result.stderr)
+        self.assertEqual(self.logged(), "")
+
+    def test_stop_docker_uses_only_given_files(self):
         self.stub("podman", _PODMAN_STUB)
         self.stub("podman-compose", _PODMAN_COMPOSE_STUB)
         custom = self.root / "alt" / "custom-compose.yml"
@@ -527,8 +637,7 @@ class CtlDockerWrapperTest(unittest.TestCase):
         custom.write_text("services:\n  leap-aide:\n    image: example/img:1\n",
                           encoding="utf-8")
 
-        result = self.run_ctl("stop-docker", "--no-default-docker-compose-file",
-                              "-f", str(custom))
+        result = self.run_ctl("stop-docker", "-f", str(custom))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         down_line = [line for line in self.logged().splitlines()

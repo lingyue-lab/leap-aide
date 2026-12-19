@@ -4,6 +4,9 @@ import type { CronJob } from '@/types';
 interface CronOutput {
   filename: string;
   content: string;
+  /** ISO-8601 instant with UTC offset (backend mtime); optional for
+   *  responses produced before the field existed. */
+  time?: string;
 }
 
 interface CronState {
