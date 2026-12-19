@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCronStore } from '@/stores/useCronStore';
+import { useModelsStore } from '@/stores/useModelsStore';
 import { cronService } from '@/services/api';
 import type { CronSchedule } from '@/types';
+import { displayModelForJob } from '@/utils/modelSelection';
 import { renderMarkdown } from '@/utils/markdown';
 import { ChevronRightIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
@@ -97,6 +99,7 @@ export default function TaskDetail() {
   const selectJob = useCronStore((s) => s.selectJob);
   const setShowEditJobForm = useCronStore((s) => s.setShowEditJobForm);
   const setJobs = useCronStore((s) => s.setJobs);
+  const modelGroups = useModelsStore((s) => s.data?.groups ?? []);
 
   const [expandedOutputs, setExpandedOutputs] = useState<Set<string>>(new Set());
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -116,6 +119,14 @@ export default function TaskDetail() {
     }, 30000);
     return () => clearInterval(timer);
   }, [selectedJob?.id]);
+
+  // Load the shared model catalog (issue #16: store-deduped, TTL-cached) —
+  // the Model card needs the groups to upgrade a provider-pinned job's bare
+  // model to its @provider:model id (issue #159 Task 15). Same store and
+  // source TaskForm's edit mode reads, so both views agree.
+  useEffect(() => {
+    void useModelsStore.getState().load();
+  }, []);
 
   if (!selectedJob) return null;
 
@@ -319,7 +330,7 @@ export default function TaskDetail() {
         {selectedJob.model && (
           <div className="p-4 bg-[rgba(255,255,255,0.03)] border border-[var(--border2)] rounded-xl">
             <div className="text-base font-medium text-[var(--muted)] mb-0.5">{t('tasks.model', 'Model')}</div>
-            <div className="text-base text-[var(--fg)]">{selectedJob.model}</div>
+            <div className="text-base text-[var(--fg)]">{displayModelForJob(selectedJob, modelGroups)}</div>
           </div>
         )}
 

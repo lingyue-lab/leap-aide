@@ -175,3 +175,35 @@ export function pickerValueForJob(
   // 4. Bare fallback — keep today's behavior.
   return stored;
 }
+
+/**
+ * Display value for the cron detail panel's Model card (issue #159 Task 15).
+ *
+ * Storage keeps the BARE model plus a separate provider while edit mode
+ * shows the `@provider:model` composite the picker's option ids carry, so
+ * the detail card upgrades a provider-pinned job through the very mapping
+ * edit mode uses (`pickerValueForJob`): exact composite first, the job's
+ * provider card next, any card offering the model last.
+ *
+ * Two deliberate differences from the picker mapping:
+ *
+ *  - an UNPINNED job stays bare: it follows config at runtime, so
+ *    attributing it to some card's provider would be a lie (this deviates
+ *    from pickerValueForJob's rule-3 fallback, which serves form values);
+ *  - an empty/unloaded catalog stays bare for now — the component
+ *    re-renders (and upgrades) once the groups arrive.
+ *
+ * An empty `job.model` returns '' so the existing `selectedJob.model &&`
+ * guard keeps the card hidden.
+ */
+export function displayModelForJob(
+  job: { model?: string | null; provider?: string | null } | null | undefined,
+  groups: CatalogGroup[],
+): string {
+  const stored = (job?.model || '').trim();
+  if (!stored) return '';
+  const provider = (job?.provider || '').trim();
+  if (!provider) return stored;
+  if (!groups.length) return stored;
+  return pickerValueForJob(job, groups);
+}
