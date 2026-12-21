@@ -103,10 +103,12 @@ export default function TaskDetail() {
 
   const [expandedOutputs, setExpandedOutputs] = useState<Set<string>>(new Set());
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedJob) {
       setExpandedOutputs(new Set());
+      setActionError(null);
       loadOutputs(selectedJob.id);
     }
   }, [selectedJob?.id]);
@@ -162,30 +164,35 @@ export default function TaskDetail() {
   };
 
   const handlePause = async () => {
+    setActionError(null);
     setActionLoading('pause');
     try {
       await cronService.pause(selectedJob.id);
       await reloadJobs();
     } catch (err) {
       console.error('Failed to pause job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to pause job');
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleResume = async () => {
+    setActionError(null);
     setActionLoading('resume');
     try {
       await cronService.resume(selectedJob.id);
       await reloadJobs();
     } catch (err) {
       console.error('Failed to resume job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to resume job');
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleRun = async () => {
+    setActionError(null);
     setActionLoading('run');
     try {
       await cronService.run(selectedJob.id);
@@ -193,6 +200,7 @@ export default function TaskDetail() {
       loadOutputs(selectedJob.id);
     } catch (err) {
       console.error('Failed to run job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to run job');
     } finally {
       setActionLoading(null);
     }
@@ -200,6 +208,7 @@ export default function TaskDetail() {
 
   const handleDelete = async () => {
     if (!confirm(t('tasks.confirm_delete', 'Delete this job?'))) return;
+    setActionError(null);
     setActionLoading('delete');
     try {
       await cronService.delete(selectedJob.id);
@@ -207,6 +216,7 @@ export default function TaskDetail() {
       await reloadJobs();
     } catch (err) {
       console.error('Failed to delete job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to delete job');
     } finally {
       setActionLoading(null);
     }
@@ -278,6 +288,15 @@ export default function TaskDetail() {
 
       <div className="flex-1 overflow-y-auto p-4">
       <div className="max-w-2xl mx-auto">
+
+      {actionError && (
+        <div
+          role="alert"
+          className="mb-4 px-3.5 py-2.5 rounded-xl border border-[rgba(239,68,68,0.45)] bg-[rgba(239,68,68,0.1)] text-sm text-[var(--fg)]"
+        >
+          {actionError}
+        </div>
+      )}
 
       {/* Info Grid */}
       <div className="grid gap-3 mb-5">

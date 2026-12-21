@@ -7,13 +7,33 @@ request header -- never into logs, exception messages, or response bodies.
 """
 import json
 import os
+import re
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
+from pathlib import Path
 
 # Mirror the SDK gateway/platforms/api_server.py defaults.
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8642
+_KEY_FILE_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _resolve_api_server_key() -> str:
+    """Return API_SERVER_KEY from env, falling back to $HERMES_HOME/.api_server_key."""
+    key = os.environ.get("API_SERVER_KEY", "").strip()
+    if key:
+        return key
+    hermes_home = os.environ.get("HERMES_HOME", "").strip()
+    if not hermes_home:
+        return ""
+    key_file = Path(hermes_home) / ".api_server_key"
+    try:
+        content = key_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return content if _KEY_FILE_RE.fullmatch(content) else ""
 
 
 class EdgeProxyError(Exception):
@@ -38,14 +58,15 @@ def trigger_edge_job(job_id: str, *, timeout: float = 10.0) -> dict:
         port = int(port_raw)
     except ValueError:
         port = DEFAULT_PORT
-    key = os.environ.get("API_SERVER_KEY", "").strip()
+    key = _resolve_api_server_key()
     if not key:
         raise EdgeProxyError(
             "API_SERVER_KEY is not configured; the WebUI cannot reach the edge gateway",
             500,
         )
 
-    url = f"http://{host}:{port}/api/jobs/{job_id}/run"
+    encoded_job_id = urllib.parse.quote(job_id, safe="")
+    url = f"http://{host}:{port}/api/jobs/{encoded_job_id}/run"
     request = urllib.request.Request(
         url,
         data=b"{}",

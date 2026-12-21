@@ -4894,6 +4894,7 @@ def _handle_cron_update(handler, body):
 
     updates = {k: v for k, v in body.items() if k != "job_id" and v is not None}
     _provider = None
+    _base_url = None
     if "model" in updates:
         try:
             _model, _provider, _base_url = _split_cron_model_identity(
@@ -4914,14 +4915,31 @@ def _handle_cron_update(handler, body):
     # stored by construction and the probe can never diverge from the
     # runtime preflight.
     if body.get("provider") or _provider:
-        _eff_base_url = updates.get("base_url") or existing.get("base_url")
+        _explicit_base = bool(body.get("base_url") or _base_url)
+        _cand_provider = updates.get("provider")
+        _prev_provider = existing.get("provider")
+        _switched_provider = (
+            not _explicit_base
+            and bool(_prev_provider)
+            and bool(_cand_provider)
+            and _cand_provider != _prev_provider
+        )
+        _eff_base_url = (
+            None
+            if _switched_provider
+            else (updates.get("base_url") or existing.get("base_url"))
+        )
         _store_provider, _variant_base = _translate_cron_provider(
-            updates.get("provider"), _eff_base_url
+            _cand_provider, _eff_base_url
         )
         updates["provider"] = _store_provider
         if not _eff_base_url and _variant_base:
             updates["base_url"] = _variant_base
             _eff_base_url = _variant_base
+        elif _switched_provider and _store_provider != _prev_provider:
+            # Switching providers without an explicit base_url must not carry
+            # the old provider's custom/variant endpoint onto the new one.
+            updates["base_url"] = None
         # Save-time exfiltration guard (issue #159): same slot as create —
         # after translation, before the resolve probe, with the EFFECTIVE
         # pair update_job would store. A non-None error string is the

@@ -233,3 +233,19 @@ def test_trigger_edge_job_bypasses_http_proxy(edge_env, edge_stub, monkeypatch):
     result = trigger_edge_job("job-abc")
     assert result == {"job": {"id": "job-abc"}}
     assert len(edge_stub.records) == 1
+
+
+def test_trigger_edge_job_reads_key_from_hermes_home_fallback(
+    tmp_path, edge_stub, monkeypatch
+):
+    key = "a" * 64
+    (tmp_path / ".api_server_key").write_text(key + "\n", encoding="utf-8")
+    monkeypatch.setenv("API_SERVER_HOST", "127.0.0.1")
+    monkeypatch.setenv("API_SERVER_PORT", str(edge_stub.port))
+    monkeypatch.delenv("API_SERVER_KEY", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    result = trigger_edge_job("job/abc")
+    assert result == {"job": {"id": "job-abc"}}
+    rec = edge_stub.records[-1]
+    assert rec["path"] == "/api/jobs/job%2Fabc/run"
+    assert rec["auth"] == f"Bearer {key}"

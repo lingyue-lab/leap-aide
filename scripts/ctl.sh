@@ -166,6 +166,16 @@ cmd_start() {
 
   _stage "server_start"
 
+  # Re-export API_SERVER_KEY from $HERMES_HOME/.api_server_key when empty
+  # (e.g. `ctl.sh restart` run inside an exec shell without PID 1's env).
+  if [[ -z "${API_SERVER_KEY:-}" && -n "${HERMES_HOME:-}" && -r "${HERMES_HOME}/.api_server_key" ]]; then
+    local _key_from_file
+    _key_from_file=$(tr -d '[:space:]' < "${HERMES_HOME}/.api_server_key" 2>/dev/null || true)
+    if [[ "$_key_from_file" =~ ^[0-9a-f]{64}$ ]]; then
+      export API_SERVER_KEY="$_key_from_file"
+    fi
+  fi
+
   # 1. Rotate old log to old_logs/
   OLD_LOGS_DIR="$STATE_DIR/old_logs"
   mkdir -p "$OLD_LOGS_DIR"
@@ -463,18 +473,28 @@ _host_webui_port() {
 # re-exec), and the final `su leap-aide` stage lands on a named uid because
 # usermod has rewritten /etc/passwd — the same path podman 4.9 keep-id used
 # implicitly.
+_compose_has_edge() {
+  local f
+  for f in "$@"; do
+    [[ "$f" = /* ]] || f="$PROJECT_ROOT/$f"
+    if grep -qE '^  edge:' "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 _prepare_userns_override() {
   _OVERRIDE_FILE=""
   if [[ "$_COMPOSE_KIND" != "podman-compose" ]] || ! _engine_rootless; then
     return 0
   fi
-  local f first="$1"
-  [[ "$first" = /* ]] || first="$PROJECT_ROOT/$first"
+  local f
   f=$(mktemp "${TMPDIR:-/tmp}/leap-aide-userns.XXXXXX") || return 1
   printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >"$f" || return 1
   # Sidecar topology (issue #159): keep-id must cover every service that
-  # mounts the shared home — but only when the compose file defines it.
-  if grep -qE '^  edge:' "$first" 2>/dev/null; then
+  # mounts the shared home — check all -f files in case edge is in an overlay.
+  if _compose_has_edge "$@"; then
     printf '  edge:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >>"$f" || return 1
   fi
   _CTL_TMP_FILES+=("$f")
@@ -652,7 +672,7 @@ USAGE
   for ef in "${extra_files[@]}"; do
     files+=(-f "$ef")
   done
-  _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
+  _prepare_userns_override "${extra_files[@]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
     info "rootless podman detected: adding userns_mode=keep-id (container uid == host uid)"
@@ -794,6 +814,20 @@ USAGE
     info "healthy: /health ok after $((SECONDS - health_t0))s"
   fi
 
+  if _compose_has_edge "${extra_files[@]}"; then
+    local edge_cid=""
+    edge_cid=$("$_ENGINE" ps -aq \
+      --filter "label=com.docker.compose.service=edge" \
+      --filter "label=com.docker.compose.project.working_dir=${project_dir}" \
+      2>/dev/null | head -1 || true)
+    if [[ -n "$edge_cid" ]] && ! _container_running "$edge_cid"; then
+      warn "edge container exited during startup — recent logs:"
+      "$_ENGINE" logs --tail 40 "$edge_cid" >&2 || true
+      warn "the container is left in place for inspection; remove it with: $0 stop-docker"
+      exit 1
+    fi
+  fi
+
   if [[ "$follow" == "true" ]]; then
     _compose_run "${files[@]}" logs -f
   fi
@@ -827,7 +861,7 @@ cmd_stop_docker() {
   for ef in "${extra_files[@]}"; do
     files+=(-f "$ef")
   done
-  _prepare_userns_override "${files[1]}" || die "could not create the userns override file"
+  _prepare_userns_override "${extra_files[@]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
   fi

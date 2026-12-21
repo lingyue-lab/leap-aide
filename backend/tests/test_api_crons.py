@@ -962,3 +962,38 @@ def test_cron_reject_hint_falls_back_when_no_id_resolves():
     hint = _hint_after(err)
     assert hint, "hint must never be empty"
     assert hint == "definitely-not-a-real-provider-xyz"
+
+
+@requires_agent_modules
+def test_cron_update_clears_stale_base_url_when_switching_provider():
+    """Switching providers via @provider:model must not carry the old base_url."""
+    from app.api import routes
+    from cron.jobs import create_job, get_job, remove_job
+
+    job = create_job(
+        prompt="test prompt",
+        schedule="every 30m",
+        model="mimo-v2-pro",
+        provider="xiaomi",
+        base_url="https://token-plan-cn.xiaomimimo.com/v1",
+    )
+    job_id = job["id"]
+    try:
+        handler = _FakeCronHandler()
+        with mock.patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value={"provider": "deepseek"},
+        ) as resolver:
+            routes._handle_cron_update(handler, {
+                "job_id": job_id,
+                "model": "@deepseek:deepseek-chat",
+            })
+        assert handler.status == 200, handler.payload()
+        stored = get_job(job_id)
+        assert stored.get("provider") == "deepseek"
+        assert stored.get("model") == "deepseek-chat"
+        assert not stored.get("base_url")
+        resolver.assert_called_once()
+        assert "explicit_base_url" not in resolver.call_args.kwargs
+    finally:
+        remove_job(job_id)

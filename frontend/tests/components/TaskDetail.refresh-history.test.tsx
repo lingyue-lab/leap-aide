@@ -73,4 +73,24 @@ describe('TaskDetail — Execution History refresh button', () => {
     );
     expect(lastUrl).toContain('/api/crons/output?job_id=job-1');
   });
+
+  it('surfaces an error banner when Run now fails', async () => {
+    fetchMock.mockImplementation((url: unknown) => {
+      if (String(url).includes('/api/crons/run')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'edge gateway unreachable' }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return new Promise(() => {});
+    });
+
+    render(<TaskDetail />);
+    fireEvent.click(screen.getByTitle('Run now'));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('edge gateway unreachable');
+  });
 });
