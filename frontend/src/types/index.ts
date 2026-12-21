@@ -583,6 +583,8 @@ export interface CronJob {
   context_from?: string[];
   enabled_toolsets?: string[];
   repeat?: { times: number | null; completed: number };
+  /** Pinned provider stored alongside the bare model (null when unpinned). */
+  provider?: string | null;
 }
 
 export interface CronCreateRequest {

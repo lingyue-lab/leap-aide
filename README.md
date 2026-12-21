@@ -65,7 +65,7 @@ As everyone knows, production IT systems depend on a great deal of infrastructur
 - Create and browse Workspaces; if a Workspace is a git directory, recent git history can be shown.
 - Web Shell support.
 - Dark/Light appearance switching.
-- **Agent Bus panel:** browse the MCP targets managed by a GateAura service, inspect each target's probe status and recent local tool calls, and connect Hermes to agentgateway through one auto-ensured `agent_bus` MCP entry. The main area shows the Agent Bus API and gateway URL health and the managed gateway entry; targets are read-only catalog entries. Configure it with `AGENT_BUS_BASE_URL` and `AGENT_BUS_TOKEN` (a GateAura Admin Token, or a direct Management/UI session token such as `lsb_...`/`uss_...`). The gateway URL defaults to the same host on port `8788`; override it with `AGENT_BUS_GATEWAY_BASE_URL` if needed. `AGENT_BUS_GATEWAY_HOST` is an optional fixed-Host fallback for gateways that do not rewrite the Host per target; `AGENT_BUS_TIMEOUT_S` is optional. If the GateAura endpoint presents a certificate from a private CA, point `AGENT_BUS_CA_FILE` at its root PEM (recommended: `~/.leap-aide-home/.certs/rootCA.pem` on the host, i.e. `/home/leap-aide/.certs/rootCA.pem` in the container); it is trusted in addition to the system bundle, by the GateAura client only.
+- **Agent Bus panel:** browse the MCP targets managed by a GateAura service, inspect each target's probe status and recent local tool calls, and connect Hermes to agentgateway through one auto-ensured `agent_bus` MCP entry. The main area shows the Agent Bus API and gateway URL health and the managed gateway entry; targets are read-only catalog entries. Configure it with `AGENT_BUS_BASE_URL` and `AGENT_BUS_TOKEN` (a GateAura Admin Token, or a direct Management/UI session token such as `lsb_...`/`uss_...`). The gateway URL defaults to the same host on port `8788`; override it with `AGENT_BUS_GATEWAY_BASE_URL` if needed. `AGENT_BUS_GATEWAY_HOST` is an optional fixed-Host fallback for gateways that do not rewrite the Host per target; `AGENT_BUS_TIMEOUT_S` is optional. If the GateAura endpoint presents a certificate from a private CA, point `AGENT_BUS_CA_FILE` at its root PEM (recommended: `/home/leap-aide/.certs/rootCA.pem` in the container — the home lives in the `leap-aide-home` volume, so run `podman cp <container>:/home/leap-aide/.certs/rootCA.pem .` to get the file out for a host tool); it is trusted in addition to the system bundle, by the GateAura client only.
 
 ---
 
@@ -80,27 +80,27 @@ To start and run the web app:
 ```bash
 # Run the service as the invoking user's UID/GID — for rootless execution
 # (a normal, unprivileged account running the script)
-bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Run the service as the given UID/GID — for rootful execution (sudo or the
 # root account running the script)
-WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+WANTED_UID=1000 WANTED_GID=1000 bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # Rootful execution as a dedicated host account — created if missing (root only)
-bash scripts/ctl.sh start-docker --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml --service-user leap-aide ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 # compose down
-bash scripts/ctl.sh stop-docker
+bash scripts/ctl.sh stop-docker -f docker-compose.mono.yml
 ```
 
 After the Docker container starts successfully, open [http://localhost:8787](http://localhost:8787) to use the system. The default login password is `lingyue-lab`.
 
-The current configuration mounts `~/.leap-aide-home` to `/home/leap-aide`. This single persistent directory holds all runtime data — hermes state under `/home/leap-aide/.hermes`, sessions, and the default workspace at `/home/leap-aide/default-workspace` — so the service recovers properly across restarts. Data exchange between the host machine and LeapAide also goes through `~/.leap-aide-home`.
+The current configuration shares one named volume, `leap-aide-home`, declared at the top level of each compose file and mounted at `/home/leap-aide` by both containers. This single persistent home holds all runtime data — hermes state under `/home/leap-aide/.hermes`, sessions, and the default workspace at `/home/leap-aide/default-workspace` — so the service recovers properly across restarts. There is no host directory for it: data exchange between the host machine and LeapAide goes through the container (`podman cp`, the container terminal, or the WebUI's own file tools).
 
-On startup the container aligns the ownership of that directory with `WANTED_UID`/`WANTED_GID`, so Workspace file creation and saving also work when the host directory was previously owned by another user. `scripts/ctl.sh start-docker` uses the invoking user's IDs automatically; with plain `docker compose up`, set `WANTED_UID=$(id -u) WANTED_GID=$(id -g)` if the host user is not 1000:1000.
+On startup the container aligns the ownership of the home inside the container with `WANTED_UID`/`WANTED_GID`, so both containers and Workspace file creation consistently use the invoking user's IDs. `scripts/ctl.sh start-docker` uses the invoking user's IDs automatically; with plain `docker compose up`, set `WANTED_UID=$(id -u) WANTED_GID=$(id -g)` if the host user is not 1000:1000.
 
-`--service-user NAME` is the rootful alternative to exporting `WANTED_UID`/`WANTED_GID`: it maps the container service to the named host account's IDs and creates that account when it does not exist (root only, Linux). The in-container user name is still `leap-aide`; only the numeric IDs change. It requires a rootful engine — rootless podman pins the container uid to the invoking user — takes precedence over `WANTED_UID`/`WANTED_GID`, and leaves the mounted directories to be re-owned by the entrypoint at startup.
+`--service-user NAME` is the rootful alternative to exporting `WANTED_UID`/`WANTED_GID`: it maps the container service to the named host account's IDs and creates that account when it does not exist (root only, Linux). The in-container user name is still `leap-aide`; only the numeric IDs change. It requires a rootful engine — rootless podman pins the container uid to the invoking user — takes precedence over `WANTED_UID`/`WANTED_GID`, and leaves the home to be re-owned by the entrypoint at startup.
 
-The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent home mount (`~/.leap-aide-home` on the host), so they survive container restarts and image rebuilds. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
+The image ships the GitHub CLI (`gh`) together with the `gh token` extension, so the agent can run `gh pr`, `gh issue` and `gh api` commands directly, and mint short-lived GitHub App installation access tokens with `gh token generate --app-id <id> --key <private-key.pem> --installation-id <id>`. Authenticate once from the container terminal with `gh auth login`; the credentials are stored under `GH_CONFIG_DIR=/home/leap-aide/.hermes/gh`, inside the persistent `leap-aide-home` volume (which survives container restarts and image rebuilds), so the credentials survive with it. Alternatively, export `GH_TOKEN` before `docker compose up` to pass a token in through the environment.
 
-See `docker-compose.yml` for more detailed configuration; change the published port and the system configuration as needed. All system configuration is done through environment variables.
+See `docker-compose.mono.yml` (single container) and `docker-compose.yml` (sidecar) for more detailed configuration; change the published port and the system configuration as needed. All system configuration is done through environment variables.
 
 Building the Docker image:
 

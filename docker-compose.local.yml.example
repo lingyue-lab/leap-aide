@@ -2,11 +2,11 @@
 #
 #   cp docker-compose.local.yml.example docker-compose.local.yml
 #
-# docker-compose.local.yml is gitignored. Pass it as an extra -f on every
-# start/stop (ctl.sh appends -f flags to the base docker-compose.yml):
+# docker-compose.local.yml is gitignored. Pass it on every start/stop with an
+# explicit pair of -f flags (ctl.sh never appends a default compose file):
 #
-#   bash scripts/ctl.sh start-docker -f docker-compose.local.yml [IMAGE] ...
-#   bash scripts/ctl.sh stop-docker -f docker-compose.local.yml
+#   bash scripts/ctl.sh start-docker -f docker-compose.yml -f docker-compose.local.yml [IMAGE] ...
+#   bash scripts/ctl.sh stop-docker -f docker-compose.yml -f docker-compose.local.yml
 #
 # Use it for anything that depends on the deployment host — network MTU,
 # registry mirrors, proxies — so site specifics never leak into the
@@ -31,9 +31,9 @@
 # value, remove the network once so the next start recreates it with the
 # new MTU (the network is named <compose-project>_default, i.e. the repo
 # directory name; podman shown, `docker network rm` works the same):
-#   bash scripts/ctl.sh stop-docker -f docker-compose.local.yml
+#   bash scripts/ctl.sh stop-docker -f docker-compose.yml -f docker-compose.local.yml
 #   podman network rm leap-aide-internal_default
-#   bash scripts/ctl.sh start-docker -f docker-compose.local.yml [IMAGE] ...
+#   bash scripts/ctl.sh start-docker -f docker-compose.yml -f docker-compose.local.yml [IMAGE] ...
 
 networks:
   default:

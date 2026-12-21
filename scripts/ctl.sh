@@ -166,6 +166,16 @@ cmd_start() {
 
   _stage "server_start"
 
+  # Re-export API_SERVER_KEY from $HERMES_HOME/.api_server_key when empty
+  # (e.g. `ctl.sh restart` run inside an exec shell without PID 1's env).
+  if [[ -z "${API_SERVER_KEY:-}" && -n "${HERMES_HOME:-}" && -r "${HERMES_HOME}/.api_server_key" ]]; then
+    local _key_from_file
+    _key_from_file=$(tr -d '[:space:]' < "${HERMES_HOME}/.api_server_key" 2>/dev/null || true)
+    if [[ "$_key_from_file" =~ ^[0-9a-f]{64}$ ]]; then
+      export API_SERVER_KEY="$_key_from_file"
+    fi
+  fi
+
   # 1. Rotate old log to old_logs/
   OLD_LOGS_DIR="$STATE_DIR/old_logs"
   mkdir -p "$OLD_LOGS_DIR"
@@ -196,6 +206,14 @@ cmd_start() {
   #    hermes-agent modules concurrently (plugin scanning, logging setup),
   #    which can deadlock the server's import chain at stage 8.
   _stage "gateway_start"
+  # Sidecar topology (issue #159): with LEAP_AIDE_ROLE=webui the gateway runs
+  # in the edge container. Starting a second gateway here would create a
+  # second cron ticker/executor — an anti-goal of #159.
+  if [[ "${LEAP_AIDE_ROLE:-mono}" == "webui" ]]; then
+    info "LEAP_AIDE_ROLE=webui: gateway runs in the edge container; not starting it here"
+    _ok
+    return 0
+  fi
   hermes gateway 1>/dev/null 2>&1 &
   info "Gateway started (PID $!)"
 
@@ -374,19 +392,10 @@ _engine_rootless() {
   esac
 }
 
-# Every compose call runs from the repo root with an absolute -f, so the command
-# behaves the same no matter which directory the caller is in (project name,
-# .env lookup). We deliberately avoid `--project-directory`: podman-compose only
-# grew that flag in recent releases, while `cd` works everywhere.
-#
-# Pass "true" to skip the repository file: --no-default-docker-compose-file
-# makes the caller's -f files the complete file set. start and stop must use
-# the same set so both resolve the same compose project.
-_compose_files() {
-  if [[ "${1:-false}" != "true" ]]; then
-    printf '%s\n' "-f" "$PROJECT_ROOT/docker-compose.yml"
-  fi
-}
+# Compose files come only from explicit -f flags; there is no default file.
+# start-docker and stop-docker must receive the same set of -f files so both
+# resolve the same compose project. Relative -f paths resolve against the repo
+# root because every compose call runs from there (_compose_run's cd).
 
 _compose_run() {
   ( cd "$PROJECT_ROOT" && "${_COMPOSE[@]}" "$@" )
@@ -453,6 +462,28 @@ _host_webui_port() {
 # `WANTED_UID=$(id -u)` would write files the host user cannot modify.
 # userns_mode=keep-id pins the invoking uid 1:1 instead. Only podman-compose
 # understands keep-id; docker-compose accepts just `host`.
+#
+# K1 (issue #159): rootless keep-id on podman >=5 starts the container as the
+# nameless invoking uid by default, and the image entrypoint dies on
+# `whoami` under `set -e` (crash-loop; 391 restarts observed). So each
+# keep-id service starts as the image's designed entry user
+# (`user: "leap-aide-init"`, uid 1025): starting as root fails too — the
+# entrypoint rejects uid 0 unless WANTED_UID=0 — while leap-aide-init runs
+# the designed user-alignment flow (usermod leap-aide -> WANTED_UID, chown,
+# re-exec), and the final `su leap-aide` stage lands on a named uid because
+# usermod has rewritten /etc/passwd — the same path podman 4.9 keep-id used
+# implicitly.
+_compose_has_edge() {
+  local f
+  for f in "$@"; do
+    [[ "$f" = /* ]] || f="$PROJECT_ROOT/$f"
+    if grep -qE '^  edge:' "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 _prepare_userns_override() {
   _OVERRIDE_FILE=""
   if [[ "$_COMPOSE_KIND" != "podman-compose" ]] || ! _engine_rootless; then
@@ -460,7 +491,12 @@ _prepare_userns_override() {
   fi
   local f
   f=$(mktemp "${TMPDIR:-/tmp}/leap-aide-userns.XXXXXX") || return 1
-  printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n' >"$f" || return 1
+  printf 'services:\n  leap-aide:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >"$f" || return 1
+  # Sidecar topology (issue #159): keep-id must cover every service that
+  # mounts the shared home — check all -f files in case edge is in an overlay.
+  if _compose_has_edge "$@"; then
+    printf '  edge:\n    userns_mode: keep-id\n    user: "leap-aide-init"\n' >>"$f" || return 1
+  fi
   _CTL_TMP_FILES+=("$f")
   _OVERRIDE_FILE="$f"
 }
@@ -544,8 +580,7 @@ _resolve_service_user() {
 
 # ── Command: start-docker ──
 cmd_start_docker() {
-  local image="" engine_opt="" service_user="" print_only=false pull=false follow=false
-  local no_default_file=false
+  local image="" engine_opt="" service_user="" edge_image="" print_only=false pull=false follow=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -553,6 +588,13 @@ cmd_start_docker() {
         [[ -n "${2:-}" ]] || die "--engine needs a value (podman|docker)"
         engine_opt="$2"; shift 2 ;;
       --engine=*) engine_opt="${1#*=}"; [[ -n "$engine_opt" ]] || die "--engine needs a value (podman|docker)"; shift ;;
+      --edge-image)
+        [[ -n "${2:-}" ]] || die "--edge-image needs a value (image ref)"
+        edge_image="$2"; shift 2 ;;
+      --edge-image=*)
+        edge_image="${1#*=}"
+        [[ -n "$edge_image" ]] || die "--edge-image needs a value (image ref)"
+        shift ;;
       --service-user)
         [[ -n "${2:-}" ]] || die "--service-user needs a host account name"
         service_user="$2"; shift 2 ;;
@@ -566,21 +608,19 @@ cmd_start_docker() {
       --print)    print_only=true; shift ;;
       --pull)     pull=true; shift ;;
       --logs)     follow=true; shift ;;
-      --no-default-docker-compose-file) no_default_file=true; shift ;;
       -h|--help)
         cat <<'USAGE'
 Usage: ctl.sh start-docker [IMAGE] [OPTIONS]
   IMAGE            container image (default: $LEAP_AIDE_IMAGE or the compose default)
   --engine ENGINE  podman | docker (default: auto-detect, podman first)
+  --edge-image REF edge service image (sidecar; default: compose's leap-aide-edge)
   --service-user NAME
                    run the service as this host account (created if missing;
                    root + rootful engine only)
+  -f FILE          compose file; required, repeat for overlays
   --print          print the resolved command instead of running it
   --pull           pull the image before starting
   --logs           follow the container log after start
-  --no-default-docker-compose-file
-                   use only the -f files given (skip the repository
-                   docker-compose.yml; requires at least one -f)
 USAGE
         return 0 ;;
       -*) die "start-docker: unknown option '$1'" ;;
@@ -590,14 +630,21 @@ USAGE
     esac
   done
 
-  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
-    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  if [[ ${#extra_files[@]} -eq 0 ]]; then
+    die "start-docker requires at least one -f <compose-file> (e.g. -f docker-compose.mono.yml or -f docker-compose.yml)"
   fi
   _container_guard start-docker
   _detect_compose "$engine_opt"
 
   if [[ -n "$image" ]]; then
     export LEAP_AIDE_IMAGE="$image"
+  fi
+
+  # --edge-image (issue #159): overrides the `edge` service image in the
+  # sidecar topology. The mono compose file has no edge service, so the
+  # export is simply unused there.
+  if [[ -n "$edge_image" ]]; then
+    export LEAP_AIDE_EDGE_IMAGE="$edge_image"
   fi
 
   # --service-user resolves (and, when needed, creates) the host account before
@@ -620,15 +667,12 @@ USAGE
     warn "running as root (HOME=$HOME): the mounts come from root's home and the service runs as uid ${WANTED_UID}"
   fi
 
-  local -a files
-  mapfile -t files < <(_compose_files "$no_default_file")
-  if [[ ${#extra_files[@]} -gt 0 ]]; then
-    local ef
-    for ef in "${extra_files[@]}"; do
-      files+=(-f "$ef")
-    done
-  fi
-  _prepare_userns_override || die "could not create the userns override file"
+  local -a files=()
+  local ef
+  for ef in "${extra_files[@]}"; do
+    files+=(-f "$ef")
+  done
+  _prepare_userns_override "${extra_files[@]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
     info "rootless podman detected: adding userns_mode=keep-id (container uid == host uid)"
@@ -641,8 +685,8 @@ USAGE
   fi
 
   # The first -f file fixes the compose project dir, and therefore the
-  # working_dir label that _container_id matches on. Without the default file
-  # that directory is the caller's, not PROJECT_ROOT.
+  # working_dir label that _container_id matches on. Relative paths resolve
+  # against PROJECT_ROOT because _compose_run cds there first.
   local project_dir
   project_dir=$(_compose_project_dir "${files[1]}")
 
@@ -650,6 +694,9 @@ USAGE
     printf 'WANTED_UID=%s WANTED_GID=%s' "$WANTED_UID" "$WANTED_GID"
     if [[ -n "${LEAP_AIDE_IMAGE:-}" ]]; then
       printf ' LEAP_AIDE_IMAGE=%s' "$LEAP_AIDE_IMAGE"
+    fi
+    if [[ -n "${LEAP_AIDE_EDGE_IMAGE:-}" ]]; then
+      printf ' LEAP_AIDE_EDGE_IMAGE=%s' "$LEAP_AIDE_EDGE_IMAGE"
     fi
     printf ' (cd %s && %s %s up -d)\n' "$PROJECT_ROOT" "${_COMPOSE[*]}" "${files[*]}"
     return 0
@@ -666,60 +713,56 @@ USAGE
   # ── postflight: prove the mapping instead of assuming it ──
   # A successful `up -d` says nothing about file ownership, and nothing about
   # whether the container is even still alive (the entrypoint may have exited
-  # immediately — e.g. a uid collision). Write one file from inside the
-  # container, check who owns it on the host, and bail out the moment the
-  # container dies.
-  local probe="$HOME/.leap-aide-home/.uid_probe"
+  # immediately — e.g. a uid collision). Every step below runs inside the
+  # container: write one file as WANTED_UID, read its owner back there, and
+  # bail out the moment the container dies. Running it in-container covers
+  # both mount mechanisms — a host bind mount and the `leap-aide-home` named
+  # volume: `touch` proves WANTED_UID can write the shared home (the
+  # load-bearing check), `stat` proves no fs-level uid remap would break the
+  # containers sharing that volume. A host-side stat could only ever see a
+  # bind mount's file, which is why it is gone.
   local expected="$WANTED_UID"
   local actual="" cid=""
+  cid=$(_container_id "$project_dir")
+  if [[ -z "$cid" ]]; then
+    warn "postflight: no container found for service leap-aide"
+    warn "  check: $_ENGINE ps -a --filter label=com.docker.compose.service=leap-aide"
+    exit 1
+  fi
 
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    warn "postflight ownership check skipped on $(uname -s) (no stat -c)"
+  local postflight_timeout="${CTL_POSTFLIGHT_TIMEOUT:-30}"
+  local deadline=$((SECONDS + postflight_timeout))
+  while (( SECONDS < deadline )); do
+    # Exec as WANTED_UID — the uid the service actually runs as — not the
+    # image's default USER (leap-aide-init). The default user cannot write a
+    # 755 /home/leap-aide owned by another uid, so the probe fails and the
+    # check times out even when the service itself runs fine. The probe must
+    # land on the home every service shares (the `leap-aide-home` volume at
+    # /home/leap-aide), never on an unmounted path, so the stat below
+    # describes the real home.
+    if actual=$("$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /home/leap-aide/.uid_probe && stat -c %u /home/leap-aide/.uid_probe' 2>/dev/null) && [[ -n "$actual" ]]; then
+      break
+    elif ! _container_running "$cid"; then
+      warn "container exited during startup — recent logs:"
+      "$_ENGINE" logs --tail 40 "$cid" >&2 || true
+      warn "the container is left in place for inspection; remove it with: $0 stop-docker"
+      exit 1
+    fi
+    sleep 1
+  done
+  "$_ENGINE" exec "$cid" sh -c 'rm -f /home/leap-aide/.uid_probe' >/dev/null 2>&1 || true
+
+  if [[ -z "$actual" ]]; then
+    warn "postflight: could not verify /home/leap-aide ownership within ${postflight_timeout}s (container ${cid})"
+    warn "  check: $_ENGINE exec ${cid} stat -c '%u' /home/leap-aide"
+    exit 1
+  elif [[ "$actual" != "$expected" ]]; then
+    warn "ownership mismatch: container writes files as host uid ${actual}, expected ${expected}"
+    warn "rootless podman needs userns_mode=keep-id (install podman-compose); rootless docker needs daemon-level userns-remap"
+    warn "container left running for inspection; remove it with: $0 stop-docker"
+    exit 1
   else
-    cid=$(_container_id "$project_dir")
-    if [[ -z "$cid" ]]; then
-      warn "postflight: no container found for service leap-aide"
-      warn "  check: $_ENGINE ps -a --filter label=com.docker.compose.service=leap-aide"
-      exit 1
-    fi
-
-    local deadline=$((SECONDS + 30))
-    while (( SECONDS < deadline )); do
-      # Exec as WANTED_UID — the uid the service actually runs as — not the
-      # image's default USER (leap-aide-init). The default user cannot write a
-      # 755 /home/leap-aide owned by another uid, so the probe file never
-      # appears and the check times out even when the service itself runs fine.
-      # The probe must land on the mounted home (compose maps it to
-      # $HOME/.leap-aide-home), never on an unmounted path: only the bind mount
-      # makes the host-side stat below see the file.
-      if "$_ENGINE" exec -u "$WANTED_UID" "$cid" sh -c 'touch /home/leap-aide/.uid_probe' >/dev/null 2>&1; then
-        actual=$(stat -c '%u' "$probe" 2>/dev/null || true)
-        if [[ -n "$actual" ]]; then
-          break
-        fi
-      elif ! _container_running "$cid"; then
-        warn "container exited during startup — recent logs:"
-        "$_ENGINE" logs --tail 40 "$cid" >&2 || true
-        warn "the container is left in place for inspection; remove it with: $0 stop-docker"
-        exit 1
-      fi
-      sleep 1
-    done
-    rm -f "$probe" 2>/dev/null || true
-
-    if [[ -z "$actual" ]]; then
-      warn "postflight: could not verify /home/leap-aide ownership within 30s (container ${cid})"
-      warn "  check: $_ENGINE exec ${cid} stat -c '%u' /home/leap-aide"
-      warn "  host probe path: $probe"
-      exit 1
-    elif [[ "$actual" != "$expected" ]]; then
-      warn "ownership mismatch: container writes files as host uid ${actual}, expected ${expected}"
-      warn "rootless podman needs userns_mode=keep-id (install podman-compose); rootless docker needs daemon-level userns-remap"
-      warn "container left running for inspection; remove it with: $0 stop-docker"
-      exit 1
-    else
-      info "postflight OK: files written by the container are owned by host uid ${actual}"
-    fi
+    info "postflight OK: files written by the container are owned by host uid ${actual}"
   fi
 
   # ── wait for /health (issue #3) ──
@@ -771,6 +814,20 @@ USAGE
     info "healthy: /health ok after $((SECONDS - health_t0))s"
   fi
 
+  if _compose_has_edge "${extra_files[@]}"; then
+    local edge_cid=""
+    edge_cid=$("$_ENGINE" ps -aq \
+      --filter "label=com.docker.compose.service=edge" \
+      --filter "label=com.docker.compose.project.working_dir=${project_dir}" \
+      2>/dev/null | head -1 || true)
+    if [[ -n "$edge_cid" ]] && ! _container_running "$edge_cid"; then
+      warn "edge container exited during startup — recent logs:"
+      "$_ENGINE" logs --tail 40 "$edge_cid" >&2 || true
+      warn "the container is left in place for inspection; remove it with: $0 stop-docker"
+      exit 1
+    fi
+  fi
+
   if [[ "$follow" == "true" ]]; then
     _compose_run "${files[@]}" logs -f
   fi
@@ -779,7 +836,6 @@ USAGE
 # ── Command: stop-docker ──
 cmd_stop_docker() {
   local engine_opt=""
-  local no_default_file=false
   local -a extra_files=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -790,26 +846,22 @@ cmd_stop_docker() {
       -f|--file)
         [[ -n "${2:-}" ]] || die "$1 needs a compose file argument"
         extra_files+=("$2"); shift 2 ;;
-      --no-default-docker-compose-file) no_default_file=true; shift ;;
-      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] [-f file] [--no-default-docker-compose-file]"; return 0 ;;
+      -h|--help) echo "Usage: ctl.sh stop-docker [--engine podman|docker] -f FILE..."; return 0 ;;
       *) die "stop-docker: unknown option '$1'" ;;
     esac
   done
-  if [[ "$no_default_file" == "true" && ${#extra_files[@]} -eq 0 ]]; then
-    die "--no-default-docker-compose-file requires at least one -f <compose-file>"
+  if [[ ${#extra_files[@]} -eq 0 ]]; then
+    die "stop-docker requires at least one -f <compose-file> (e.g. -f docker-compose.mono.yml or -f docker-compose.yml)"
   fi
   _container_guard stop-docker
   _detect_compose "$engine_opt"
 
-  local -a files
-  mapfile -t files < <(_compose_files "$no_default_file")
-  if [[ ${#extra_files[@]} -gt 0 ]]; then
-    local ef
-    for ef in "${extra_files[@]}"; do
-      files+=(-f "$ef")
-    done
-  fi
-  _prepare_userns_override || die "could not create the userns override file"
+  local -a files=()
+  local ef
+  for ef in "${extra_files[@]}"; do
+    files+=(-f "$ef")
+  done
+  _prepare_userns_override "${extra_files[@]}" || die "could not create the userns override file"
   if [[ -n "$_OVERRIDE_FILE" ]]; then
     files+=(-f "$_OVERRIDE_FILE")
   fi
@@ -832,16 +884,16 @@ Server (inside the container / local dev):
 
 Container (host side, drives compose):
   start-docker [IMAGE] [--engine podman|docker] [--service-user NAME]
-              [--print] [--pull] [--logs]
-              [-f FILE]... [--no-default-docker-compose-file]
+              [--print] [--pull] [--logs] -f FILE...
               Start the container; podman is preferred over docker.
               --service-user runs the service as a host account (rootful
               engines only; the account is created when missing).
-              --no-default-docker-compose-file uses only the -f files given
-              instead of also loading the repository docker-compose.yml.
-  stop-docker [--engine podman|docker] [-f FILE]...
-              [--no-default-docker-compose-file]
-              Stop and remove the container (compose down)
+              At least one -f compose file is required — e.g.
+              -f docker-compose.mono.yml — and start and stop must be given
+              the same set; pass -f again for overlay files.
+  stop-docker [--engine podman|docker] -f FILE...
+              Stop and remove the container (compose down); requires the same
+              -f files as start-docker (e.g. -f docker-compose.mono.yml)
 
 For build operations, use: ./scripts/build.sh
 USAGE

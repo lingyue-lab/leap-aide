@@ -6,6 +6,7 @@ import { useCronStore } from '@/stores/useCronStore';
 import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useWorkspaceStore } from '@/stores/useWorkspaceStore';
 import { useModelsStore } from '@/stores/useModelsStore';
+import { pickerValueForJob } from '@/utils/modelSelection';
 import FormPage, { FormActions } from '@/components/common/FormPage';
 import { FormField, TextField, TextArea } from '@/components/common/FormField';
 import { ChevronDownIcon } from '@/components/common/Icons';
@@ -94,6 +95,16 @@ export default function TaskForm({ editJob, onSuccess, onCancel }: TaskFormProps
       loadWorkspaces().catch(() => {});
     }
   }, []);
+
+  // Restore the saved model's picker option on edit open and whenever the
+  // async catalog arrives (issue #159): storage keeps the bare model while
+  // option ids are `@provider:model` composites, so the select matched no
+  // option and rendered empty. The helper only upgrades a value that still
+  // equals the stored model — a fresh user pick is never clobbered.
+  useEffect(() => {
+    if (!editJob) return;
+    setFormModel((current) => pickerValueForJob(editJob, modelGroups, current));
+  }, [editJob, modelGroups]);
 
   // Close dropdowns on outside click
   useEffect(() => {

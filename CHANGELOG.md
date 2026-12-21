@@ -83,7 +83,7 @@ Pull the released image and start the service:
 
 ```bash
 podman pull ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
-bash scripts/ctl.sh start-docker ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
+bash scripts/ctl.sh start-docker -f docker-compose.mono.yml ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0
 ```
 
 Only `linux/amd64` is built — arm64 hosts need emulation. The `:latest` tag points at this release too, and `docker-compose.yml` defaults to the pinned `0.1.0` image.

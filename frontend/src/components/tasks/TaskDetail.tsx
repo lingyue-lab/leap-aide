@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCronStore } from '@/stores/useCronStore';
+import { useModelsStore } from '@/stores/useModelsStore';
 import { cronService } from '@/services/api';
 import type { CronSchedule } from '@/types';
+import { displayModelForJob } from '@/utils/modelSelection';
 import { renderMarkdown } from '@/utils/markdown';
-import { ChevronRightIcon } from '@/components/common/Icons';
+import { ChevronRightIcon, Icon } from '@/components/common/Icons';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 
 function parseTimestamp(val: string | number | null | undefined): Date | null {
@@ -97,13 +99,16 @@ export default function TaskDetail() {
   const selectJob = useCronStore((s) => s.selectJob);
   const setShowEditJobForm = useCronStore((s) => s.setShowEditJobForm);
   const setJobs = useCronStore((s) => s.setJobs);
+  const modelGroups = useModelsStore((s) => s.data?.groups ?? []);
 
   const [expandedOutputs, setExpandedOutputs] = useState<Set<string>>(new Set());
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedJob) {
       setExpandedOutputs(new Set());
+      setActionError(null);
       loadOutputs(selectedJob.id);
     }
   }, [selectedJob?.id]);
@@ -116,6 +121,14 @@ export default function TaskDetail() {
     }, 30000);
     return () => clearInterval(timer);
   }, [selectedJob?.id]);
+
+  // Load the shared model catalog (issue #16: store-deduped, TTL-cached) —
+  // the Model card needs the groups to upgrade a provider-pinned job's bare
+  // model to its @provider:model id (issue #159 Task 15). Same store and
+  // source TaskForm's edit mode reads, so both views agree.
+  useEffect(() => {
+    void useModelsStore.getState().load();
+  }, []);
 
   if (!selectedJob) return null;
 
@@ -151,30 +164,35 @@ export default function TaskDetail() {
   };
 
   const handlePause = async () => {
+    setActionError(null);
     setActionLoading('pause');
     try {
       await cronService.pause(selectedJob.id);
       await reloadJobs();
     } catch (err) {
       console.error('Failed to pause job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to pause job');
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleResume = async () => {
+    setActionError(null);
     setActionLoading('resume');
     try {
       await cronService.resume(selectedJob.id);
       await reloadJobs();
     } catch (err) {
       console.error('Failed to resume job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to resume job');
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleRun = async () => {
+    setActionError(null);
     setActionLoading('run');
     try {
       await cronService.run(selectedJob.id);
@@ -182,6 +200,7 @@ export default function TaskDetail() {
       loadOutputs(selectedJob.id);
     } catch (err) {
       console.error('Failed to run job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to run job');
     } finally {
       setActionLoading(null);
     }
@@ -189,6 +208,7 @@ export default function TaskDetail() {
 
   const handleDelete = async () => {
     if (!confirm(t('tasks.confirm_delete', 'Delete this job?'))) return;
+    setActionError(null);
     setActionLoading('delete');
     try {
       await cronService.delete(selectedJob.id);
@@ -196,6 +216,7 @@ export default function TaskDetail() {
       await reloadJobs();
     } catch (err) {
       console.error('Failed to delete job:', err);
+      setActionError(err instanceof Error ? err.message : 'Failed to delete job');
     } finally {
       setActionLoading(null);
     }
@@ -268,6 +289,15 @@ export default function TaskDetail() {
       <div className="flex-1 overflow-y-auto p-4">
       <div className="max-w-2xl mx-auto">
 
+      {actionError && (
+        <div
+          role="alert"
+          className="mb-4 px-3.5 py-2.5 rounded-xl border border-[rgba(239,68,68,0.45)] bg-[rgba(239,68,68,0.1)] text-sm text-[var(--fg)]"
+        >
+          {actionError}
+        </div>
+      )}
+
       {/* Info Grid */}
       <div className="grid gap-3 mb-5">
 
@@ -319,7 +349,7 @@ export default function TaskDetail() {
         {selectedJob.model && (
           <div className="p-4 bg-[rgba(255,255,255,0.03)] border border-[var(--border2)] rounded-xl">
             <div className="text-base font-medium text-[var(--muted)] mb-0.5">{t('tasks.model', 'Model')}</div>
-            <div className="text-base text-[var(--fg)]">{selectedJob.model}</div>
+            <div className="text-base text-[var(--fg)]">{displayModelForJob(selectedJob, modelGroups)}</div>
           </div>
         )}
 
@@ -390,8 +420,17 @@ export default function TaskDetail() {
 
       {/* Execution History */}
       <div>
-        <div className="text-base font-medium text-[var(--muted)] mb-2">
-          {t('tasks.execution_history', 'Execution History')}
+        <div className="text-base font-medium text-[var(--muted)] mb-2 flex items-center gap-1.5">
+          <span className="flex-1 min-w-0 truncate">
+            {t('tasks.execution_history', 'Execution History')}
+          </span>
+          <button
+            className="icon-btn"
+            onClick={() => void loadOutputs(selectedJob.id)}
+            title={String(t('tasks.refresh_history', 'Refresh'))}
+          >
+            <Icon name="refresh" size={18} />
+          </button>
         </div>
 
         {loadingOutputs && outputs.length === 0 && (
@@ -406,7 +445,11 @@ export default function TaskDetail() {
 
         {outputs.map((output) => {
           const isExpanded = expandedOutputs.has(output.filename);
-          const timeStr = parseFilenameTimestamp(output.filename);
+          // Prefer the backend's timezone-aware instant; fall back to the
+          // filename wall clock for outputs predating the `time` field.
+          const timeStr = output.time
+            ? formatDate(output.time)
+            : parseFilenameTimestamp(output.filename);
 
           return (
             <div
@@ -434,7 +477,20 @@ export default function TaskDetail() {
                 <div style={{ overflow: 'hidden' }}>
                   {(() => {
                     const { response, error } = extractCronResponse(output.content);
-                    if (!response && !error) return null;
+                    if (!response && !error) {
+                      // Raw fallback: outputs with no ## Response / ## Error
+                      // section (raw script output, or a section cut by
+                      // backend truncation) must still show content when
+                      // expanded — an empty body reads as "cannot expand".
+                      return (
+                        <div className="border-t border-[var(--border2)] bg-[rgba(0,0,0,0.15)]">
+                          <div className="pb-4 text-base text-[var(--fg)]">
+                            <div className="px-4 pt-3 pb-2 mb-2 border-b border-[var(--border2)] text-[var(--muted)] text-base font-medium">{t('tasks.raw_output', 'Raw output')}</div>
+                            <div className="px-4 pt-3 pb-4 whitespace-pre-wrap font-mono">{output.content}</div>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <div className="border-t border-[var(--border2)] bg-[rgba(0,0,0,0.15)]">
                         <div className="pb-4 text-base text-[var(--fg)]">

@@ -17,6 +17,7 @@ because test-side sqlite3 connections race with the server's read paths
 See api/_test_helpers.py for the write contract.
 """
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -146,6 +147,11 @@ def _reset_state_db():
         post('/api/_test/nuke_state_db', {})
     except Exception:
         pass
+    # Drop any SessionDB singleton opened earlier in the pytest process so it
+    # does not keep writing to the unlinked state.db inode across batches.
+    models_mod = sys.modules.get("app.api.models")
+    if models_mod is not None and hasattr(models_mod, "_close_session_db"):
+        models_mod._close_session_db()
     yield
 
 

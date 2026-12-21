@@ -36,7 +36,8 @@ services:
       - <workspace>:/app
 ```
 
-- From the repo root, run `bash scripts/ctl.sh start-docker -f /path/to/docker-compose.debug.yml <image-name>` to start the container; LeapAide comes up automatically once the container is running.
+- From the repo root, run `bash scripts/ctl.sh start-docker -f docker-compose.yml -f /path/to/docker-compose.debug.yml <image-name>` to start the container; LeapAide comes up automatically once the container is running.
+- The debug file layers onto `docker-compose.yml`, so the `edge` service starts too — while image `ghcr.io/lingyue-lab/leap-aide-edge` is not yet published, build it locally with `./scripts/build.sh --docker-image leap-aide-edge:0.1.0 --docker-target edge`, or set `LEAP_AIDE_EDGE_IMAGE=<local ref>`.
 - Multiple sessions may start debug containers at the same time; each one binds host port 8787, so take care to avoid port conflicts.
 
 Available images:

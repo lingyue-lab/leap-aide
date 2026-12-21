@@ -3812,7 +3812,17 @@ def _handle_cron_output(handler, parsed):
         for f in files:
             try:
                 txt = f.read_text(encoding="utf-8", errors="replace")
-                outputs.append({"filename": f.name, "content": txt[:8000]})
+                # Absolute instant with offset: the filename's wall clock is
+                # the container's zone (UTC by default), not the viewer's, so
+                # clients must not render it as-is (issue #159).
+                mtime = datetime.fromtimestamp(os.path.getmtime(str(f))).astimezone()
+                outputs.append({
+                    "filename": f.name,
+                    "time": mtime.isoformat(),
+                    # 16384 chars: fewer `## Response` sections cut off
+                    # mid-render (was 8000, issue #159).
+                    "content": txt[:16384],
+                })
             except Exception:
                 logger.debug("Failed to read cron output file %s", f)
     return j(handler, {"job_id": job_id, "outputs": outputs})
@@ -4660,6 +4670,147 @@ def _split_cron_model_identity(model: str) -> tuple[str, str | None, str | None]
     return value, None, None
 
 
+def _resolvable_provider_hint():
+    """Return the ``Available providers:`` id list for a reject message.
+
+    Only ids the RUNTIME resolver accepts are listed (issue #159): the
+    leap-aide catalog ∪ config ∪ oauth set contains gateway-variant cards
+    (e.g. ``xiaomi-token-plan``) the SDK registry rejects, so each id is
+    run through the SDK's own normalization (``hermes_cli.auth.
+    resolve_provider`` — the accept-test ``resolve_runtime_provider``
+    uses) and ids that raise are dropped. Falls back to the unfiltered
+    list when nothing survives (or the filter is unavailable) so the
+    message never renders an empty set.
+    """
+    try:
+        _ids = sorted(p["id"] for p in get_providers().get("providers", []))
+    except Exception:
+        return ""
+    if not _ids:
+        return ""
+    try:
+        from hermes_cli.auth import resolve_provider
+
+        resolvable = []
+        for _id in _ids:
+            try:
+                resolve_provider(_id)
+            except Exception:
+                continue
+            resolvable.append(_id)
+    except Exception:
+        # Filter unavailable — keep the raw list rather than lose the hint.
+        return ", ".join(_ids)
+    return ", ".join(resolvable or _ids)
+
+
+def _translate_cron_provider(provider, base_url=None):
+    """Translate a gateway-variant provider card to its SDK form (issue #159).
+
+    Returns ``(provider, base_url)`` — the id the SDK registry understands
+    plus the endpoint to persist — mirroring the chat layer's variant
+    assembly (``config.resolve_runtime_for_provider``): a card declaring
+    ``provider_in_sdk`` routes through that SDK provider, and a card that
+    also declares its own ``endpoint.inference_url`` keeps that endpoint as
+    the job's base_url. Cards whose ``provider_in_sdk`` is absent,
+    ``"none"``, or equal to the slug pass through untouched, and a
+    base_url the request already carries always wins (no endpoint is
+    invented).
+
+    Keep-rule (issue #159): a slug that already resolves to a configured
+    named-custom entry (``has_named_custom_provider``) is KEPT verbatim —
+    no provider swap, no endpoint fill. Such a slug resolves through
+    ``_resolve_named_custom_runtime`` and the cron base_url guard accepts
+    it against its OWN configured endpoint; translating it would break
+    both.
+    """
+    if not provider:
+        return provider, base_url
+    try:
+        from hermes_cli.runtime_provider import has_named_custom_provider
+
+        if has_named_custom_provider(provider):
+            return provider, base_url
+    except Exception:
+        # Resolver unavailable → fall through to the catalog translation
+        # (previous behavior); has_named_custom_provider itself fail-opens
+        # to False on any config/scan error.
+        pass
+    try:
+        from app.api import model_catalog
+
+        sdk = model_catalog.provider_in_sdk(provider)
+    except Exception:
+        return provider, base_url
+    if not sdk or sdk == "none" or sdk == provider:
+        return provider, base_url
+    if not base_url:
+        try:
+            endpoint = model_catalog.provider_inference_url(provider)
+        except Exception:
+            endpoint = None
+        if endpoint:
+            return sdk, endpoint
+    return sdk, base_url
+
+
+def _probe_cron_provider(provider, model=None, base_url=None):
+    """READ-ONLY provider probe for cron create/update (issue #159).
+
+    Mirrors the SDK runtime preflight (``cron/scheduler.py``
+    ``_preflight_check_provider_key``): a configured fallback chain
+    skips the probe entirely, only ``hermes_cli.auth.AuthError``
+    rejects, and every other resolution error fails open so the real
+    resolution path reports it as before. Returns ``None`` when the pin
+    is acceptable, otherwise a single-line reject message.
+    """
+    try:
+        from app.api.config import get_config
+        from hermes_cli.fallback_config import get_fallback_chain
+
+        cfg = get_config()
+        if get_fallback_chain(cfg):
+            return None
+    except Exception:
+        return None  # fail-open: never block on a preflight-internal error
+
+    _cron_cfg = cfg.get("cron") if isinstance(cfg.get("cron"), dict) else {}
+    requested = (
+        provider
+        or str((_cron_cfg or {}).get("model_provider") or "").strip()
+        or None
+    )
+    model = model or os.getenv("HERMES_MODEL", "")
+
+    try:
+        from hermes_cli.auth import AuthError
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+    except Exception:
+        return None  # fail-open: probe imports unavailable
+
+    try:
+        kwargs = {"requested": requested, "target_model": model}
+        if base_url:
+            kwargs["explicit_base_url"] = base_url
+        resolve_runtime_provider(**kwargs)
+    except AuthError as exc:
+        try:
+            ids = _resolvable_provider_hint()
+        except Exception:
+            ids = ""
+        return (
+            f"provider unresolvable: {exc} Available providers: {ids}. "
+            "Set the provider API key in .env (or `hermes setup`), "
+            "or pick a provider from the list."
+        )
+    except Exception:
+        # Non-auth resolution errors (bad config shapes, network probes,
+        # import issues) are NOT a missing-credential condition — let the
+        # real resolution path handle and report them as before.
+        return None
+    return None
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -4671,6 +4822,41 @@ def _handle_cron_create(handler, body):
         _model, _provider, _base_url = _split_cron_model_identity(
             body.get("model") or ""
         )
+        # Reject an unresolvable explicit provider before persisting
+        # (issue #159); unpinned creates keep today's behavior. Translate
+        # gateway-variant cards to their SDK form FIRST so the probe and
+        # the stored job both carry what the registry understands
+        # (probed == stored == runtime preflight).
+        _pinned = body.get("provider") or _provider
+        _store_provider = body.get("provider") or _provider
+        _store_base_url = body.get("base_url") or _base_url
+        if _pinned:
+            _store_provider, _variant_base = _translate_cron_provider(
+                _pinned, _store_base_url
+            )
+            if not _store_base_url:
+                _store_base_url = _variant_base
+            # Save-time exfiltration guard (issue #159): run the SDK's own
+            # base_url validation on the EFFECTIVE pair this job would
+            # store, BEFORE the resolve probe, so an illegal provider +
+            # base_url combination fails now with the guard's actionable
+            # message instead of exploding at fire time. Called
+            # unconditionally with effective values — the guard's own
+            # ``if not bu: return None`` makes it free when absent, and no
+            # extra trigger condition is added. The guard fail-closes on
+            # its own import/validation errors by design: propagate.
+            from tools.cronjob_tools import _validate_cron_base_url
+
+            _guard_error = _validate_cron_base_url(_store_provider, _store_base_url)
+            if _guard_error:
+                return bad(handler, _guard_error, 400)
+            _reject = _probe_cron_provider(
+                provider=_store_provider,
+                model=_model or None,
+                base_url=_store_base_url,
+            )
+            if _reject:
+                return bad(handler, _reject)
         job = create_job(
             prompt=body["prompt"],
             schedule=body["schedule"],
@@ -4678,8 +4864,8 @@ def _handle_cron_create(handler, body):
             deliver=body.get("deliver") or "local",
             skills=body.get("skills") or [],
             model=_model or None,
-            provider=body.get("provider") or _provider,
-            base_url=body.get("base_url") or _base_url,
+            provider=_store_provider,
+            base_url=_store_base_url,
             workdir=body.get("workdir") or None,
             script=body.get("script") or None,
             no_agent=bool(body.get("no_agent")),
@@ -4697,9 +4883,18 @@ def _handle_cron_update(handler, body):
         require(body, "job_id")
     except ValueError as e:
         return bad(handler, str(e))
-    from cron.jobs import update_job
+    from cron.jobs import get_job, update_job
+
+    # Load the stored job FIRST: a missing id must 404 before anything
+    # is probed (issue #159 fix round 1), and the stored fields are the
+    # fallback half of the effective-value merge below.
+    existing = get_job(body["job_id"])
+    if not existing:
+        return bad(handler, "Job not found", 404)
 
     updates = {k: v for k, v in body.items() if k != "job_id" and v is not None}
+    _provider = None
+    _base_url = None
     if "model" in updates:
         try:
             _model, _provider, _base_url = _split_cron_model_identity(
@@ -4712,6 +4907,57 @@ def _handle_cron_update(handler, body):
             updates.setdefault("provider", _provider)
         if _base_url:
             updates.setdefault("base_url", _base_url)
+    # Reject an unresolvable explicit provider before persisting
+    # (issue #159); updates that pin no provider keep today's behavior.
+    # Translate gateway-variant cards to their SDK form FIRST, then probe
+    # the EFFECTIVE values update_job will store (body overrides the
+    # stored job, mirroring its {**job, **updates} merge) so probed ==
+    # stored by construction and the probe can never diverge from the
+    # runtime preflight.
+    if body.get("provider") or _provider:
+        _explicit_base = bool(body.get("base_url") or _base_url)
+        _cand_provider = updates.get("provider")
+        _prev_provider = existing.get("provider")
+        _switched_provider = (
+            not _explicit_base
+            and bool(_prev_provider)
+            and bool(_cand_provider)
+            and _cand_provider != _prev_provider
+        )
+        _eff_base_url = (
+            None
+            if _switched_provider
+            else (updates.get("base_url") or existing.get("base_url"))
+        )
+        _store_provider, _variant_base = _translate_cron_provider(
+            _cand_provider, _eff_base_url
+        )
+        updates["provider"] = _store_provider
+        if not _eff_base_url and _variant_base:
+            updates["base_url"] = _variant_base
+            _eff_base_url = _variant_base
+        elif _switched_provider and _store_provider != _prev_provider:
+            # Switching providers without an explicit base_url must not carry
+            # the old provider's custom/variant endpoint onto the new one.
+            updates["base_url"] = None
+        # Save-time exfiltration guard (issue #159): same slot as create —
+        # after translation, before the resolve probe, with the EFFECTIVE
+        # pair update_job would store. A non-None error string is the
+        # guard's own actionable text and fails the save verbatim with
+        # nothing written; the guard fail-closes internally by design, so
+        # no fail-open wrapper is added here.
+        from tools.cronjob_tools import _validate_cron_base_url
+
+        _guard_error = _validate_cron_base_url(_store_provider, _eff_base_url)
+        if _guard_error:
+            return bad(handler, _guard_error, 400)
+        _reject = _probe_cron_provider(
+            provider=_store_provider,
+            model=updates.get("model") or existing.get("model"),
+            base_url=_eff_base_url,
+        )
+        if _reject:
+            return bad(handler, _reject)
     job = update_job(body["job_id"], updates)
     if not job:
         return bad(handler, "Job not found", 404)
@@ -4736,22 +4982,17 @@ def _handle_cron_run(handler, body):
     if not job_id:
         return bad(handler, "job_id required")
     from cron.jobs import get_job
-    from cron.scheduler import run_job
 
     job = get_job(job_id)
     if not job:
         return bad(handler, "Job not found", 404)
+    from app.api.edge_proxy import EdgeProxyError, trigger_edge_job
 
-    def _run_and_save(job):
-        try:
-            from cron.jobs import save_job_output, mark_job_run
-            success, output, final_response, error = run_job(job)
-            save_job_output(job["id"], output)
-            mark_job_run(job["id"], success, error)
-        except Exception as e:
-            logger.warning("Manual run_job failed for %s: %s", job.get("id"), e)
-
-    threading.Thread(target=_run_and_save, args=(job,), daemon=True).start()
+    try:
+        trigger_edge_job(job_id)
+    except EdgeProxyError as e:
+        logger.warning("Manual cron run proxy failed for %s: %s", job_id, e.message)
+        return bad(handler, e.message, e.status)
     return j(handler, {"ok": True, "job_id": job_id, "status": "triggered"})
 
 

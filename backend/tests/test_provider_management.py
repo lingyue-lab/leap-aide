@@ -578,6 +578,104 @@ class TestMinimaxGatewayVariantKeys:
             config._cfg_mtime = old_mtime
 
 
+class TestVariantConfigEntry:
+    """Gateway-variant set-key upserts a named-custom config entry (#159).
+
+    A variant card (``provider_in_sdk`` differs from the slug AND the card
+    declares ``endpoint.inference_url``) is configured through
+    ``providers.<slug>`` in config.yaml: the entry's ``base_url`` carries
+    the card's own chat endpoint — the only field the cron base_url
+    exfiltration guard reads — and its inline ``api_key`` is the key the
+    SDK's named-custom resolver reads for the entry. Cards that declare an
+    env var keep the legacy .env write as well. Config.yaml lives in the
+    isolated tmp home (``profiles.get_active_hermes_home`` feeds
+    ``api.config._get_config_path``; ``HERMES_HOME`` redirects the SDK's
+    own config discovery), so the real ~/.hermes is never touched.
+    """
+
+    @pytest.fixture
+    def variant_home(self, monkeypatch, tmp_path):
+        """Isolate config.yaml + .env in tmp_path and snapshot the cache."""
+        _install_fake_hermes_cli(monkeypatch)
+        monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        # No background connectivity probes from unit tests (issue #8).
+        monkeypatch.setenv("HERMES_WEBUI_CONNECTIVITY_PROBE", "0")
+        old_cfg = dict(config.cfg)
+        old_mtime = config._cfg_mtime
+        config.cfg.clear()
+        config.cfg["model"] = {}
+        try:
+            config._cfg_mtime = config.Path(config._get_config_path()).stat().st_mtime
+        except Exception:
+            config._cfg_mtime = 0.0
+        yield tmp_path
+        config.cfg.clear()
+        config.cfg.update(old_cfg)
+        config._cfg_mtime = old_mtime
+
+    def test_variant_set_key_upserts_named_custom_entry(self, variant_home):
+        tmp_path = variant_home
+        from app.api.providers import set_provider_key
+
+        result = set_provider_key("xiaomi-token-plan", "tp-entry-key-12345678")
+        assert result["ok"] is True, result
+
+        import yaml
+
+        cfg = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+        entry = cfg["providers"]["xiaomi-token-plan"]
+        # The entry carries the card's chat endpoint (the field the cron
+        # base_url guard reads) and the key the runtime resolves.
+        assert entry["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
+        assert entry["api_key"] == "tp-entry-key-12345678"
+        # The card declares its own env var, so the legacy .env write still
+        # happens alongside the config entry.
+        env_content = (tmp_path / ".env").read_text(encoding="utf-8")
+        assert "XIAOMI_TOKEN_PLAN_API_KEY=tp-entry-key-12345678" in env_content
+        # The key must never be echoed back to the caller.
+        assert "tp-entry-key-12345678" not in json.dumps(result)
+
+    def test_variant_key_removal_clears_entry_key_keeps_endpoint(self, variant_home):
+        tmp_path = variant_home
+        import yaml
+
+        from app.api.providers import set_provider_key
+
+        assert set_provider_key(
+            "xiaomi-token-plan", "tp-entry-key-12345678"
+        )["ok"] is True
+        result = set_provider_key("xiaomi-token-plan", None)
+        assert result["ok"] is True, result
+
+        cfg = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+        entry = cfg["providers"]["xiaomi-token-plan"]
+        # Removal clears api_key but keeps base_url (a keyless entry then
+        # fails the cron save's resolve probe with a clear message).
+        assert "api_key" not in entry
+        assert entry["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
+
+    def test_variant_card_is_configurable_in_get_providers(self, variant_home):
+        """The variant card surfaces a key input (configurable: true)."""
+        from app.api.providers import get_providers
+
+        rows = {p["id"]: p for p in get_providers()["providers"]}
+        assert rows["xiaomi-token-plan"]["configurable"] is True
+        # Non-variant cards keep the env-var-only rule byte-identically:
+        # no env mapping, not a gateway variant → still not configurable.
+        assert rows["ollama"]["configurable"] is False
+        assert rows["lmstudio"]["configurable"] is False
+
+    def test_non_variant_set_key_writes_no_config_entry(self, variant_home):
+        """Plain cards never touch config.yaml (behavior byte-identical)."""
+        tmp_path = variant_home
+        from app.api.providers import set_provider_key
+
+        result = set_provider_key("anthropic", "sk-ant-test-12345678")
+        assert result["ok"] is True, result
+        assert not (tmp_path / "config.yaml").exists()
+
+
 class TestSetProviderKeyLiveValidation:
     """Save-time validation: fetch models with the candidate key before writing.
 
