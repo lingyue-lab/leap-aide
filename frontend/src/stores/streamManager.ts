@@ -837,7 +837,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
     case 'error': {
       _dismissCompressing(sessionId);
-      const errMsg = 'Connection lost';
+      const errMsg = typeof data?.message === 'string' && data.message ? data.message : 'Stream error';
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,

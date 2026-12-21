@@ -102,7 +102,7 @@ describe('streamManager — apperror surfaces an error card (issue #38)', () => 
     StreamManager.handleReplayEvent(SESSION, 'error', {});
 
     const [, content] = vi.mocked(showInfoCard).mock.calls[0];
-    expect(content).toContain('Connection lost');
+    expect(content).toContain('Stream error');
     const state = StreamManager.getSessionStreamState(SESSION);
     expect(state!.busy).toBe(false);
     expect(state!.streaming).toBe(false);
