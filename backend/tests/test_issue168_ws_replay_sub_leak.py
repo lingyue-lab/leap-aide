@@ -1,0 +1,111 @@
+"""
+Regression tests for leap-aide issue #168: WS replay subscription slot leak.
+
+`_drain_queue` must reclaim its `replay_subs` slot when it consumes the
+`None` stream-close sentinel, so a closed stream can never pin a replay
+subscription slot forever.
+"""
+
+import queue
+
+import pytest
+
+import app.api.ws_events as ws_events
+from app.api.config import WS_MAX_REPLAY_SUBS
+from app.api.stream_manager import stream_manager
+
+
+class _FakeSession:
+    """Minimal session stub — `begin_stream` only reads `.session_id`.
+
+    The begin_stream notify failure is swallowed by stream_manager's own
+    try/except, so no other session attributes are needed.
+    """
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+
+
+@pytest.fixture(autouse=True)
+def _isolate_stream_state():
+    """Snapshot stream_manager maps, restore them after each test.
+
+    Prevents cross-test pollution from streams created by these cases.
+    """
+    streams_snapshot = dict(stream_manager._streams)
+    session_streams_snapshot = dict(stream_manager._session_streams)
+    yield
+    stream_manager._streams.clear()
+    stream_manager._streams.update(streams_snapshot)
+    stream_manager._session_streams.clear()
+    stream_manager._session_streams.update(session_streams_snapshot)
+
+
+def test_sentinel_reclaims_slot(monkeypatch):
+    frames = []
+    monkeypatch.setattr(ws_events, "_ws_send_json",
+                        lambda sock, obj: (frames.append(obj), True)[1])
+    replay_subs: dict[str, queue.Queue] = {}
+    stream_manager.begin_stream(_FakeSession("sess-168-a"))
+    ws_events._subscribe_replay(object(), "sess-168-a", replay_subs)
+    assert "sess-168-a" in replay_subs
+    q = replay_subs["sess-168-a"]
+    q.put(("token", {"text": "x"}))
+    q.put(None)                       # ReplayableStream.close() sentinel
+    count, closed = ws_events._drain_queue(q, object(), channel="replay",
+                                           session_id="sess-168-a",
+                                           replay_subs=replay_subs)
+    assert closed is True
+    assert count == 1                 # sentinel itself sends no frame
+    assert "sess-168-a" not in replay_subs
+    assert frames[-1]["event"] == "token"
+
+
+def test_drain_send_failure_is_not_stream_close(monkeypatch):
+    monkeypatch.setattr(ws_events, "_ws_send_json", lambda sock, obj: False)
+    replay_subs: dict[str, queue.Queue] = {}
+    stream_manager.begin_stream(_FakeSession("sess-168-b"))
+    ws_events._subscribe_replay(object(), "sess-168-b", replay_subs)
+    q = replay_subs["sess-168-b"]
+    q.put(("token", {"text": "x"}))
+    q.put(None)
+    count, closed = ws_events._drain_queue(q, object(), channel="replay",
+                                           session_id="sess-168-b",
+                                           replay_subs=replay_subs)
+    assert closed is False            # peer gone: loop finally cleans up, not the sentinel path
+    assert "sess-168-b" in replay_subs  # slot kept for the loop's finally cleanup
+
+
+def test_unsubscribe_unknown_session_is_idempotent(monkeypatch):
+    frames = []
+    monkeypatch.setattr(ws_events, "_ws_send_json",
+                        lambda sock, obj: (frames.append(obj), True)[1])
+    replay_subs: dict[str, queue.Queue] = {}
+    ws_events._handle_client_message(
+        object(), b'{"type":"unsubscribe_replay","session_id":"ghost"}', replay_subs)
+    assert replay_subs == {}
+    assert frames == []
+
+
+def test_sentinel_freed_slot_allows_new_subscription(monkeypatch):
+    frames = []
+    monkeypatch.setattr(ws_events, "_ws_send_json",
+                        lambda sock, obj: (frames.append(obj), True)[1])
+    replay_subs: dict[str, queue.Queue] = {}
+    for i in range(WS_MAX_REPLAY_SUBS):          # fill every slot
+        sid = f"sess-168-fill-{i}"
+        stream_manager.begin_stream(_FakeSession(sid))
+        ws_events._subscribe_replay(object(), sid, replay_subs)
+    assert len(replay_subs) == WS_MAX_REPLAY_SUBS
+    # close one stream: close() puts the None sentinel into its queue
+    stream_manager.get_stream("sess-168-fill-0").close()
+    q = replay_subs["sess-168-fill-0"]
+    ws_events._drain_queue(q, object(), channel="replay",
+                           session_id="sess-168-fill-0", replay_subs=replay_subs)
+    assert "sess-168-fill-0" not in replay_subs
+    # the freed slot makes room for a brand-new session
+    stream_manager.begin_stream(_FakeSession("sess-168-new"))
+    ws_events._subscribe_replay(object(), "sess-168-new", replay_subs)
+    assert "sess-168-new" in replay_subs
+    assert len(replay_subs) <= WS_MAX_REPLAY_SUBS
+    assert not any(f.get("event") == "error" for f in frames)

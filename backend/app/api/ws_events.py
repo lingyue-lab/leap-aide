@@ -163,8 +163,13 @@ def _drain_queue(
     sock: socket.socket,
     channel: str,
     session_id: str | None = None,
-) -> int:
-    """Drain all pending events from a queue and send them as WS frames."""
+    replay_subs: dict[str, queue.Queue] | None = None,
+) -> tuple[int, bool]:
+    """Drain all pending events from a queue and send them as WS frames.
+
+    Returns ``(frames_sent, stream_closed)`` where ``stream_closed`` is
+    True only when the ``None`` stream-close sentinel was consumed.
+    """
     count = 0
     while True:
         try:
@@ -173,18 +178,27 @@ def _drain_queue(
             break
 
         if item is None:
-            # Sentinel: stream closed
-            break
+            # Sentinel: stream closed — reclaim the subscription slot at
+            # this single point so a closed stream can no longer pin a
+            # replay_subs entry forever (issue #168).  The defensive
+            # unsubscribe is a no-op for an already-closed stream; the
+            # loop's finally still cleans up whatever is left.
+            if session_id and replay_subs is not None:
+                replay_subs.pop(session_id, None)
+                _unsubscribe_stream(session_id, q)
+            return count, True
 
         event, data = item
         msg = {"channel": channel, "event": event, "data": data}
         if session_id:
             msg["session_id"] = session_id
         if not _ws_send_json(sock, msg):
-            return count
+            # Send failure means the peer is gone — the loop's finally
+            # block owns cleanup, so the slot is not reclaimed here.
+            return count, False
         count += 1
 
-    return count
+    return count, False
 
 
 def _ws_events_loop(sock: socket.socket) -> None:
@@ -248,7 +262,8 @@ def _ws_events_loop(sock: socket.socket) -> None:
             #    events (especially 'done') are sent before any notify events,
             #    eliminating the end_stream/done race condition.
             for sid, q in list(replay_subs.items()):
-                count = _drain_queue(q, sock, channel="replay", session_id=sid)
+                count, _ = _drain_queue(q, sock, channel="replay",
+                                        session_id=sid, replay_subs=replay_subs)
                 msg_count += count
 
             # 2. Non-blocking check for client messages
