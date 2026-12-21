@@ -56,8 +56,11 @@ def trigger_edge_job(job_id: str, *, timeout: float = 10.0) -> dict:
         },
     )
 
+    # Bypass HTTP_PROXY/HTTPS_PROXY: edge is a local or compose-network sidecar
+    # whose hostname (e.g. "edge") is often absent from NO_PROXY.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as e:
         # Edge answered with an error: pass its status through verbatim.

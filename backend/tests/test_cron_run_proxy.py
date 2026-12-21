@@ -223,3 +223,13 @@ def test_error_messages_never_contain_the_api_key(edge_env, edge_stub):
         trigger_edge_job("job-abc")
     for exc in (http_exc, down_exc):
         assert TEST_KEY not in exc.value.message
+
+
+def test_trigger_edge_job_bypasses_http_proxy(edge_env, edge_stub, monkeypatch):
+    for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(var, "http://127.0.0.1:1")
+    for var in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    result = trigger_edge_job("job-abc")
+    assert result == {"job": {"id": "job-abc"}}
+    assert len(edge_stub.records) == 1
