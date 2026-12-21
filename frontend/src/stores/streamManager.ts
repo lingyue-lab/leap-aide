@@ -795,9 +795,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
           console.error(`[StreamManager] DONE: loadSession FAILED for session=${sessionId}`, err);
         });
       }
-      // Reset frontend subscription tracking — backend stream is done,
-      // the old subscription is dead (sentinel already unsubscribed the
-      // backend side). Next begin_stream needs a fresh subscribeReplay.
+      // Reset frontend subscription tracking — backend stream is done; the
+      // outgoing unsubscribe_replay below frees the slot (sentinel has not run yet).
       wsManager.clearSubscription(sessionId);
       break;
     }

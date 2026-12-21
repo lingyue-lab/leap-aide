@@ -6,6 +6,7 @@ Regression tests for leap-aide issue #168: WS replay subscription slot leak.
 subscription slot forever.
 """
 
+import pathlib
 import queue
 
 import pytest
@@ -150,3 +151,20 @@ def test_stale_entry_cleaned_on_resubscribe(monkeypatch):
     ws_events._subscribe_replay(object(), "sess-168-stale", replay_subs)
     assert any(f["event"] == "no_stream" for f in frames)
     assert "sess-168-stale" not in replay_subs   # residual slot reclaimed
+
+
+def test_ws_events_loop_wires_replay_subs_into_drain():
+    """The loop call site must forward `replay_subs` to `_drain_queue`.
+
+    Every case above calls `_drain_queue` directly, so they all stay green
+    even if a future edit drops the kwarg at the loop call site — which
+    would silently restore the issue #168 leak at runtime. This asserts
+    the wiring in `_ws_events_loop` itself, plus the sentinel's pop.
+    """
+    src = pathlib.Path(ws_events.__file__).read_text(encoding="utf-8")
+    loop_src = src.split("def _ws_events_loop", 1)[1]
+    drain_args = loop_src.split("_drain_queue(", 1)[1].split(")", 1)[0]
+    assert "replay_subs=replay_subs" in drain_args, \
+        "_ws_events_loop must pass replay_subs=replay_subs to _drain_queue"
+    assert "replay_subs.pop(session_id, None)" in src, \
+        "the stream-close sentinel branch must pop the subscription slot"
