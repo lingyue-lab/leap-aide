@@ -456,7 +456,9 @@ export async function startSessionStream(sessionId: string, streamId?: string): 
 
   // Diagnostic timeout: log a warning if done is never received.
   // Does NOT auto-clear state — subagent sessions can legitimately run for minutes.
-  // The clearSubscription fix (done/no_stream handlers) is the real fix.
+  // clearSubscription (done/no_stream handlers) is the real fix: it now also
+  // sends unsubscribe_replay, releasing the server-side replay slot immediately
+  // instead of waiting for the backend drain sentinel (issue #168).
   const _safetyTimeoutId = setTimeout(() => {
     const currentState = _sessionStates.get(sessionId);
     if (currentState?.busy && currentState?.streaming) {

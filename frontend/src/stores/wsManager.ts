@@ -171,13 +171,16 @@ class WsManager {
   }
 
   /**
-   * Remove a session from subscription tracking without sending unsubscribe_replay.
-   * Used when the backend stream is already done (sentinel already cleaned up
-   * the backend-side subscriber) and we just need to reset frontend state
-   * so the next subscribeReplay() call won't be skipped.
+   * Drop a session's subscription when its stream ends (done/no_stream/error).
+   * Delegates to unsubscribeReplay(), so a tracked session now gets a real
+   * unsubscribe_replay frame that releases the server-side replay slot
+   * immediately instead of waiting for the backend _drain_queue sentinel.
+   * The two paths are redundant by design and idempotent on both sides:
+   * the backend's `in replay_subs` guard makes a late frame a no-op.
+   * Sessions not tracked locally return early without sending a frame.
    */
   clearSubscription(sessionId: string): void {
-    this.subscriptions.delete(sessionId);
+    this.unsubscribeReplay(sessionId);
   }
 
   /**
