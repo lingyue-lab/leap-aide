@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "http://192.168.1.200:8790"
 DEFAULT_GATEWAY_PORT = 8788
 DEFAULT_GATEWAY_URL = "http://192.168.1.200:8788"
+DEFAULT_A2A_PORT = 9900
+A2A_POLL_S = 5.0
+A2A_SHUTDOWN_TIMEOUT_S = 2.0
 TARGET_POLL_S = 5.0
 EVENT_POLL_S = 10.0
 HEALTH_PROBE_S = 5.0
@@ -175,6 +178,94 @@ def _ca_file() -> str:
     return _env("AGENT_BUS_CA_FILE")
 
 
+def _env_bool(name: str, default: bool | None = None) -> bool | None:
+    raw = _env(name).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _a2a_enabled() -> bool:
+    explicit = _env_bool("AGENT_BUS_A2A_ENABLED", None)
+    if explicit is not None:
+        return explicit
+    return bool(_env("AGENT_BUS_BASE_URL") and _token())
+
+
+def _a2a_auto_register() -> bool:
+    val = _env_bool("AGENT_BUS_A2A_AUTO_REGISTER", True)
+    return True if val is None else val
+
+
+def _a2a_port() -> int:
+    raw = _env("A2A_PORT", str(DEFAULT_A2A_PORT))
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_A2A_PORT
+
+
+def _a2a_public_url() -> str:
+    return _env("A2A_PUBLIC_URL").rstrip("/")
+
+
+def _a2a_topology() -> str:
+    return "sidecar" if _env("LEAP_AIDE_ROLE") == "webui" else "mono"
+
+
+def _a2a_internal_base_url() -> str:
+    host = "edge" if _a2a_topology() == "sidecar" else "127.0.0.1"
+    return f"http://{host}:{_a2a_port()}"
+
+
+def _a2a_read_home_file(filename: str) -> str:
+    hermes_home = _env("HERMES_HOME")
+    if not hermes_home:
+        return ""
+    try:
+        return (Path(hermes_home) / filename).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _a2a_agent_name() -> str:
+    explicit = _env("AGENT_BUS_A2A_AGENT_NAME")
+    if explicit:
+        return explicit
+    return _a2a_read_home_file(".a2a_agent_id")
+
+
+def _a2a_bearer_token() -> str:
+    direct = _env("A2A_TOKEN")
+    if direct:
+        return direct
+    peers = _env("A2A_PEER_TOKENS")
+    if peers:
+        for entry in peers.split(","):
+            entry = entry.strip()
+            if ":" in entry:
+                _, tok = entry.split(":", 1)
+                tok = tok.strip()
+                if tok:
+                    return tok
+    return _a2a_read_home_file(".a2a_token")
+
+
+def _redact_a2a_secret(text: str) -> str:
+    out = str(text or "")
+    secret = _a2a_bearer_token()
+    if secret:
+        out = out.replace(secret, "[redacted]")
+    return out
+
+
 def _now_iso() -> str:
     return (
         datetime.now(timezone.utc)
@@ -291,6 +382,7 @@ def _http_json(
     path: str,
     payload: dict | None = None,
     token: str | None = None,
+    timeout_override: float | None = None,
 ) -> dict:
     headers = {"Accept": "application/json"}
     data = None
@@ -302,8 +394,9 @@ def _http_json(
     request = urllib.request.Request(
         base_url() + path, data=data, headers=headers, method=method
     )
+    timeout = timeout_override if timeout_override is not None else _timeout()
     try:
-        with _opener().open(request, timeout=_timeout()) as response:
+        with _opener().open(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -318,10 +411,14 @@ def _http_json(
             pass
         if exc.code == 401:
             raise GateAuraError("unauthorized", detail or "unauthorized", 401)
+        if exc.code == 403:
+            raise GateAuraError("forbidden", detail or "forbidden", 403)
         if exc.code == 429:
             raise GateAuraError("rate_limited", detail or "rate limited", 429)
         if exc.code == 404:
             raise GateAuraError("not_found", detail or "not found", 404)
+        if exc.code in (405, 501):
+            raise GateAuraError("unsupported", detail or f"HTTP {exc.code}", exc.code)
         if exc.code in (502, 504) or 500 <= exc.code < 600:
             raise GateAuraError("upstream", detail or f"upstream HTTP {exc.code}", exc.code)
         raise GateAuraError("invalid_request", detail or f"HTTP {exc.code}", exc.code)
@@ -437,17 +534,26 @@ def _drop_session() -> None:
         _session_expires_at = 0.0
 
 
-def _api_json(method: str, path: str, payload: dict | None = None) -> dict:
+def _api_json(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    timeout_override: float | None = None,
+) -> dict:
     token = _auth_token()
     try:
-        return _http_json(method, path, payload, token=token)
+        return _http_json(
+            method, path, payload, token=token, timeout_override=timeout_override
+        )
     except GateAuraError as exc:
         if exc.code != "unauthorized" or _direct_token():
             raise
         # A UI session expired or was revoked; log in once and retry.
         _drop_session()
         token = _auth_token()
-        return _http_json(method, path, payload, token=token)
+        return _http_json(
+            method, path, payload, token=token, timeout_override=timeout_override
+        )
 
 
 # ── Target normalization ────────────────────────────────────────────────────
@@ -592,12 +698,47 @@ _health_state: dict = {
 }
 
 _audit_lock = threading.Lock()
+_a2a_lock = threading.Lock()
+_a2a_agents: list = []
+_a2a_agents_error: str | None = None
+_a2a_agents_fetched_at: str | None = None
+_a2a_registered_once = False
+_a2a_inbound_state: dict = {
+    "registrationState": "idle",
+    "cardState": "unknown",
+    "cardMessage": "",
+    "errorCode": "",
+    "errorMessage": "",
+    "checkedAt": "",
+    "registeredAt": "",
+}
 _poller_thread: threading.Thread | None = None
 _poller_stop = threading.Event()
 _poller_wake = threading.Event()
 _action_thread: threading.Thread | None = None
 _action_queue: "queue.Queue[dict | None]" = queue.Queue()
 _action_stop = threading.Event()
+
+
+def _reset_a2a_state_for_test() -> None:
+    global _a2a_agents, _a2a_agents_error, _a2a_agents_fetched_at, _a2a_registered_once
+    with _a2a_lock:
+        _a2a_agents = []
+        _a2a_agents_error = None
+        _a2a_agents_fetched_at = None
+        _a2a_registered_once = False
+        _a2a_inbound_state.clear()
+        _a2a_inbound_state.update(
+            {
+                "registrationState": "idle",
+                "cardState": "unknown",
+                "cardMessage": "",
+                "errorCode": "",
+                "errorMessage": "",
+                "checkedAt": "",
+                "registeredAt": "",
+            }
+        )
 
 
 def _active_profile() -> str:
@@ -830,6 +971,285 @@ def _gateway_snapshot() -> dict:
     }
 
 
+def _a2a_set_state(**updates) -> None:
+    with _a2a_lock:
+        _a2a_inbound_state.update(updates)
+
+
+def _a2a_inbound_snapshot() -> dict:
+    with _a2a_lock:
+        state = dict(_a2a_inbound_state)
+    return {
+        "enabled": _a2a_enabled(),
+        "autoRegister": _a2a_auto_register(),
+        "topology": _a2a_topology(),
+        "agentName": _a2a_agent_name(),
+        "port": _a2a_port(),
+        "publicUrl": _a2a_public_url(),
+        "hasToken": bool(_a2a_bearer_token()),
+        "cardState": str(state.get("cardState") or "unknown"),
+        "cardMessage": _redact_a2a_secret(state.get("cardMessage") or ""),
+        "registrationState": str(state.get("registrationState") or "idle"),
+        "errorCode": str(state.get("errorCode") or ""),
+        "errorMessage": _redact_a2a_secret(state.get("errorMessage") or ""),
+        "checkedAt": str(state.get("checkedAt") or ""),
+        "registeredAt": str(state.get("registeredAt") or ""),
+    }
+
+
+def _normalize_a2a_agent(raw: dict) -> dict:
+    raw = _as_dict(raw)
+    auth_raw = _as_dict(raw.get("auth"))
+    auth_type = str(auth_raw.get("type") or "none")
+    has_token = bool(auth_raw.get("hasToken")) or bool(auth_raw.get("token"))
+    probe_raw = _as_dict(raw.get("probe"))
+    owner_raw = _as_dict(raw.get("owner"))
+    card_raw = raw.get("card")
+    card = None
+    if isinstance(card_raw, dict):
+        card = {
+            "name": str(card_raw.get("name") or ""),
+            "version": str(card_raw.get("version") or ""),
+            "description": str(card_raw.get("description") or ""),
+        }
+    return {
+        "id": str(raw.get("id") or raw.get("name") or ""),
+        "url": str(raw.get("url") or ""),
+        "agentCardUrl": str(raw.get("agentCardUrl") or ""),
+        "description": str(raw.get("description") or ""),
+        "auth": {"type": auth_type, "hasToken": has_token},
+        "card": card,
+        "probe": {
+            "state": str(probe_raw.get("state") or "unknown"),
+            "lastCheckedAt": _normalize_iso(probe_raw.get("lastCheckedAt")),
+            "consecutiveFailures": int(probe_raw.get("consecutiveFailures") or 0),
+            "lastError": str(probe_raw.get("lastError") or ""),
+        },
+        "owner": {
+            "channel": str(owner_raw.get("channel") or "unknown"),
+            "mine": bool(owner_raw.get("mine")),
+        },
+        "tags": [str(t) for t in (raw.get("tags") or []) if isinstance(t, str)],
+        "metadata": _as_dict(raw.get("metadata")),
+        "createdAt": _normalize_iso(raw.get("createdAt")),
+        "updatedAt": _normalize_iso(raw.get("updatedAt")),
+    }
+
+
+def _probe_a2a_card() -> tuple[bool, dict, str]:
+    url = f"{_a2a_internal_base_url()}/.well-known/agent-card.json"
+    headers = {"Accept": "application/json"}
+    public_url = _a2a_public_url()
+    if public_url:
+        parts = urllib.parse.urlsplit(public_url)
+        if parts.netloc:
+            # Satisfy Hermes A2A Host-header DNS-rebinding check on sidecar probes.
+            headers["Host"] = parts.netloc
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _opener().open(request, timeout=_timeout()) as response:
+            code = int(getattr(response, "status", 0) or 0)
+            raw = response.read()
+        if code >= 400:
+            return False, {}, f"HTTP {code}"
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return False, {}, "invalid agent card JSON"
+        return True, parsed, ""
+    except Exception as exc:
+        return False, {}, _redact_a2a_secret(_sanitize_error(exc) or str(exc))
+
+
+def _validate_public_url(url: str) -> bool:
+    if not url:
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+def register_a2a_now() -> bool:
+    global _a2a_registered_once
+    now = _now_iso()
+    if not _a2a_enabled():
+        _a2a_set_state(
+            registrationState="disabled",
+            errorCode="a2a_disabled",
+            errorMessage="A2A inbound is disabled",
+            checkedAt=now,
+        )
+        return False
+    if not is_configured():
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode="not_configured",
+            errorMessage="AGENT_BUS_TOKEN is not configured",
+            checkedAt=now,
+        )
+        return False
+    public_url = _a2a_public_url()
+    if not _validate_public_url(public_url):
+        msg = "A2A_PUBLIC_URL is required (http:// or https://) before registering to GateAura"
+        logger.warning("a2a self-registration refused: %s", msg)
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode="missing_public_url",
+            errorMessage=msg,
+            checkedAt=now,
+        )
+        return False
+    name = _a2a_agent_name()
+    if not name or not TARGET_ID_RE.fullmatch(name):
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode="invalid_agent_name",
+            errorMessage="AGENT_BUS_A2A_AGENT_NAME is missing or invalid",
+            checkedAt=now,
+        )
+        return False
+
+    card_ok, card, card_err = _probe_a2a_card()
+    if not card_ok:
+        _a2a_set_state(
+            cardState="failed",
+            cardMessage=card_err,
+            registrationState="failed",
+            errorCode="agent_card_unreachable",
+            errorMessage=f"A2A agent card unreachable: {card_err}",
+            checkedAt=now,
+        )
+        return False
+    _a2a_set_state(cardState="ok", cardMessage="", checkedAt=now)
+
+    token = _a2a_bearer_token()
+    auth_block: dict = {"type": "bearer", "token": token} if token else {"type": "none"}
+    description = str(card.get("description") or card.get("name") or "LeapAide A2A agent")
+    payload = {
+        "name": name,
+        "url": public_url,
+        "agentCardUrl": f"{public_url}/.well-known/agent-card.json",
+        "description": description,
+        "auth": auth_block,
+        "tags": ["leap-aide"],
+        "metadata": {"source": "leap-aide", "topology": _a2a_topology()},
+    }
+    try:
+        _api_json("PUT", f"/api/v1/a2a-agents/{urllib.parse.quote(name, safe='')}", payload)
+    except GateAuraError as exc:
+        msg = _redact_a2a_secret(exc.message)
+        logger.warning("a2a self-registration failed (%s): %s", exc.code, msg)
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode=exc.code,
+            errorMessage=msg,
+            checkedAt=_now_iso(),
+        )
+        return False
+
+    with _a2a_lock:
+        _a2a_registered_once = True
+    _a2a_set_state(
+        registrationState="registered",
+        errorCode="",
+        errorMessage="",
+        checkedAt=_now_iso(),
+        registeredAt=_now_iso(),
+    )
+    _fetch_a2a_agents()
+    _publish_snapshot(force=True)
+    return True
+
+
+def unregister_a2a_now(timeout: float | None = None) -> bool:
+    global _a2a_registered_once
+    now = _now_iso()
+    if not is_configured():
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode="not_configured",
+            errorMessage="AGENT_BUS_TOKEN is not configured",
+            checkedAt=now,
+        )
+        return False
+    name = _a2a_agent_name()
+    if not name or not TARGET_ID_RE.fullmatch(name):
+        _a2a_set_state(
+            registrationState="unregistered",
+            errorCode="",
+            errorMessage="",
+            checkedAt=now,
+        )
+        return False
+    eff_timeout = min(timeout, _timeout()) if timeout is not None else _timeout()
+    try:
+        _api_json(
+            "DELETE",
+            f"/api/v1/a2a-agents/{urllib.parse.quote(name, safe='')}",
+            timeout_override=eff_timeout,
+        )
+    except GateAuraError as exc:
+        if exc.code == "not_found":
+            with _a2a_lock:
+                _a2a_registered_once = False
+            _a2a_set_state(
+                registrationState="unregistered",
+                errorCode="",
+                errorMessage="",
+                checkedAt=_now_iso(),
+            )
+            return True
+        msg = _redact_a2a_secret(exc.message)
+        logger.warning("a2a deregistration failed (%s): %s", exc.code, msg)
+        _a2a_set_state(
+            registrationState="failed",
+            errorCode=exc.code,
+            errorMessage=msg,
+            checkedAt=_now_iso(),
+        )
+        return False
+
+    with _a2a_lock:
+        _a2a_registered_once = False
+    _a2a_set_state(
+        registrationState="unregistered",
+        errorCode="",
+        errorMessage="",
+        checkedAt=_now_iso(),
+    )
+    _publish_snapshot(force=True)
+    return True
+
+
+def _maybe_auto_register_a2a() -> bool:
+    if not _a2a_enabled() or not _a2a_auto_register() or not is_configured():
+        return False
+    with _a2a_lock:
+        if _a2a_inbound_state.get("registrationState") == "registered":
+            return False
+    return register_a2a_now()
+
+
+def _fetch_a2a_agents() -> bool:
+    global _a2a_agents, _a2a_agents_error, _a2a_agents_fetched_at
+    try:
+        data = _api_json("GET", "/api/v1/a2a-agents")
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise GateAuraError("invalid_response", "missing items")
+        normalized = [_normalize_a2a_agent(item) for item in items]
+        with _a2a_lock:
+            _a2a_agents = normalized
+            _a2a_agents_error = None
+            _a2a_agents_fetched_at = _now_iso()
+        return True
+    except GateAuraError as exc:
+        code = "unsupported" if exc.code in ("not_found", "unsupported") else exc.code
+        with _a2a_lock:
+            _a2a_agents_error = code
+            _a2a_agents_fetched_at = _now_iso()
+        logger.debug("gateaura a2a agents fetch failed: %s", code)
+        return False
+
+
 def _base_snapshot() -> dict:
     with _state_lock:
         targets = list(_targets)
@@ -838,11 +1258,15 @@ def _base_snapshot() -> dict:
         events_error = _events_error
         targets_fetched_at = _targets_fetched_at
         events_fetched_at = _events_fetched_at
+    with _a2a_lock:
+        a2a_agents = list(_a2a_agents)
+        a2a_agents_error = _a2a_agents_error
 
     configured = is_configured()
     if not configured:
         targets_error = targets_error or "not_configured"
         events_error = events_error or "not_configured"
+        a2a_agents_error = a2a_agents_error or "not_configured"
 
     servers = [_normalize_server(item) for item in targets]
     gateway = _gateway_snapshot()
@@ -863,10 +1287,16 @@ def _base_snapshot() -> dict:
         "baseUrl": base_url(),
         "profile": None,
         "servers": servers,
+        "a2aAgents": a2a_agents,
+        "a2aInbound": _a2a_inbound_snapshot(),
         "gateway": gateway,
         "health": _health_snapshot(),
         "events": events,
-        "sourceErrors": {"targets": targets_error, "events": events_error},
+        "sourceErrors": {
+            "targets": targets_error,
+            "events": events_error,
+            "a2aAgents": a2a_agents_error,
+        },
         "fetchedAt": fetched_at,
         "loading": configured and targets_fetched_at is None and targets_error is None,
     }
@@ -952,15 +1382,21 @@ def _poller_loop() -> None:
 
     next_targets = 0.0
     next_events = 0.0
+    next_a2a_agents = 0.0
+    next_a2a_reg = 0.0
     next_health = 0.0
     next_publish = 0.0
     target_backoff = 0.0
     event_backoff = 0.0
+    a2a_agents_backoff = 0.0
+    a2a_reg_backoff = 0.0
     while not _poller_stop.is_set():
         if _poller_wake.is_set():
             _poller_wake.clear()
             next_targets = 0.0
             next_events = 0.0
+            next_a2a_agents = 0.0
+            next_a2a_reg = 0.0
             next_health = 0.0
         now = time.monotonic()
 
@@ -1007,6 +1443,35 @@ def _poller_loop() -> None:
                 )
                 next_events = time.monotonic() + event_backoff
             next_publish = 0.0
+
+        if now >= next_a2a_agents:
+            ok = _fetch_a2a_agents()
+            if ok:
+                a2a_agents_backoff = 0.0
+                next_a2a_agents = time.monotonic() + A2A_POLL_S
+            else:
+                a2a_agents_backoff = min(
+                    MAX_BACKOFF_S,
+                    a2a_agents_backoff * 2 if a2a_agents_backoff else A2A_POLL_S,
+                )
+                next_a2a_agents = time.monotonic() + a2a_agents_backoff
+            next_publish = 0.0
+
+        if now >= next_a2a_reg and _a2a_enabled() and _a2a_auto_register():
+            with _a2a_lock:
+                already_registered = _a2a_inbound_state.get("registrationState") == "registered"
+            if not already_registered:
+                ok = _maybe_auto_register_a2a()
+                if ok:
+                    a2a_reg_backoff = 0.0
+                    next_a2a_reg = time.monotonic() + A2A_POLL_S
+                else:
+                    a2a_reg_backoff = min(
+                        MAX_BACKOFF_S,
+                        a2a_reg_backoff * 2 if a2a_reg_backoff else A2A_POLL_S,
+                    )
+                    next_a2a_reg = time.monotonic() + a2a_reg_backoff
+                next_publish = 0.0
 
         if time.monotonic() >= next_publish:
             _publish_snapshot()
@@ -1486,6 +1951,15 @@ def stop() -> None:
     worker = _action_thread
     if worker is not None:
         worker.join(timeout=5)
+    # Active deregistration on graceful SIGTERM with a strictly bounded timeout
+    # so shutdown never stalls stop_grace_period (issue #171, ADR-004).
+    with _a2a_lock:
+        should_deregister = _a2a_registered_once
+    if should_deregister and _a2a_auto_register() and is_configured():
+        try:
+            unregister_a2a_now(timeout=A2A_SHUTDOWN_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("a2a deregistration on shutdown failed: %s", _redact_a2a_secret(str(exc)))
 
 
 # ── HTTP routes ─────────────────────────────────────────────────────────────
@@ -1539,6 +2013,22 @@ def handle_post(handler, parsed) -> bool:
         _set_gateway_state("idle", "")
         wake_poller()
         return j(handler, {"status": "accepted"}, status=202)
+
+    if path == "/api/gateaura/a2a/register":
+        ok = register_a2a_now()
+        snap = _a2a_inbound_snapshot()
+        j(
+            handler,
+            {"ok": ok, "a2aInbound": snap},
+            status=200 if ok else 400 if snap.get("errorCode") in ("missing_public_url", "invalid_agent_name", "a2a_disabled", "not_configured") else 502,
+        )
+        return True
+
+    if path == "/api/gateaura/a2a/unregister":
+        ok = unregister_a2a_now()
+        snap = _a2a_inbound_snapshot()
+        j(handler, {"ok": ok, "a2aInbound": snap}, status=200 if ok else 502)
+        return True
 
     if path.startswith("/api/gateaura/"):
         return j(handler, {"error": "not found"}, status=404)

@@ -606,6 +606,16 @@ export const gateauraService = {
     api<import('@/types').GateAuraToolCallsResponse>(
       `/api/gateaura/servers/${encodeURIComponent(serverId)}/tool-calls?limit=${limit}`,
     ),
+
+  registerA2A: async () =>
+    api<import('@/types').GateAuraA2AActionResponse>('/api/gateaura/a2a/register', {
+      method: 'POST',
+    }),
+
+  unregisterA2A: async () =>
+    api<import('@/types').GateAuraA2AActionResponse>('/api/gateaura/a2a/unregister', {
+      method: 'POST',
+    }),
 };
 
 // Memory API 服务

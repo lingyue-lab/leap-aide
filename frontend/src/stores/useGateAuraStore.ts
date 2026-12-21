@@ -2,12 +2,31 @@ import { create } from 'zustand';
 import { gateauraService } from '@/services/api';
 import { wsManager } from '@/stores/wsManager';
 import type {
+  GateAuraA2AAgent,
+  GateAuraA2AInbound,
   GateAuraGateway,
   GateAuraHealth,
   GateAuraServer,
   GateAuraSnapshot,
   GateAuraToolCall,
 } from '@/types';
+
+const EMPTY_A2A_INBOUND: GateAuraA2AInbound = {
+  enabled: false,
+  autoRegister: true,
+  topology: 'sidecar',
+  agentName: '',
+  port: 9900,
+  publicUrl: '',
+  hasToken: false,
+  cardState: 'unknown',
+  cardMessage: '',
+  registrationState: 'idle',
+  errorCode: '',
+  errorMessage: '',
+  checkedAt: '',
+  registeredAt: '',
+};
 
 const EMPTY_GATEWAY: GateAuraGateway = {
   configured: false,
@@ -33,6 +52,8 @@ interface GateAuraState {
   baseUrl: string;
   profile: string | null;
   servers: GateAuraServer[];
+  a2aAgents: GateAuraA2AAgent[];
+  a2aInbound: GateAuraA2AInbound;
   gateway: GateAuraGateway;
   health: GateAuraHealth;
   events: GateAuraSnapshot['events'];
@@ -41,6 +62,9 @@ interface GateAuraState {
   loading: boolean;
   error: string | null;
   selectedServerId: string | null;
+  selectedA2AAgentId: string | null;
+  a2aActionBusy: boolean;
+  a2aActionError: string | null;
   pendingSnapshot: GateAuraSnapshot | null;
   toolCalls: Record<string, GateAuraToolCall[]>;
   toolCallsLoading: boolean;
@@ -51,8 +75,11 @@ interface GateAuraState {
   loadSnapshot: () => Promise<void>;
   applySnapshot: (snapshot: GateAuraSnapshot, fromWs?: boolean) => void;
   selectServer: (serverId: string | null) => void;
+  selectA2AAgent: (agentId: string | null) => void;
   clearSelection: () => void;
   refresh: () => Promise<void>;
+  registerA2A: () => Promise<void>;
+  unregisterA2A: () => Promise<void>;
   loadToolCalls: (serverId: string, force?: boolean) => Promise<void>;
 }
 
@@ -72,14 +99,19 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
   baseUrl: '',
   profile: null,
   servers: [],
+  a2aAgents: [],
+  a2aInbound: EMPTY_A2A_INBOUND,
   gateway: EMPTY_GATEWAY,
   health: EMPTY_HEALTH,
   events: [],
-  sourceErrors: { targets: null, events: null },
+  sourceErrors: { targets: null, events: null, a2aAgents: null },
   fetchedAt: null,
   loading: false,
   error: null,
   selectedServerId: null,
+  selectedA2AAgentId: null,
+  a2aActionBusy: false,
+  a2aActionError: null,
   pendingSnapshot: null,
   toolCalls: {},
   toolCallsLoading: false,
@@ -135,9 +167,15 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
     };
     const health = snapshot.health ?? EMPTY_HEALTH;
     const servers = snapshot.servers ?? [];
+    const a2aAgents = snapshot.a2aAgents ?? [];
+    const a2aInbound = snapshot.a2aInbound ?? EMPTY_A2A_INBOUND;
     const selected = get().selectedServerId;
     const selectionStillExists = selected
       ? servers.some((server) => server.id === selected)
+      : false;
+    const selectedA2A = get().selectedA2AAgentId;
+    const a2aSelectionStillExists = selectedA2A
+      ? a2aAgents.some((agent) => agent.id === selectedA2A)
       : false;
     const pending = fromWs ? null : get().pendingSnapshot;
 
@@ -146,14 +184,17 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
       baseUrl: snapshot.baseUrl,
       profile: effectiveProfile,
       servers,
+      a2aAgents,
+      a2aInbound,
       gateway,
       health,
       events: snapshot.events ?? [],
-      sourceErrors: snapshot.sourceErrors ?? { targets: null, events: null },
+      sourceErrors: snapshot.sourceErrors ?? { targets: null, events: null, a2aAgents: null },
       fetchedAt: snapshot.fetchedAt ?? null,
       loading: false,
       error: null,
       selectedServerId: selectionStillExists ? selected : null,
+      selectedA2AAgentId: a2aSelectionStillExists ? selectedA2A : null,
       pendingSnapshot: null,
     });
 
@@ -163,11 +204,15 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
   },
 
   selectServer: (serverId) => {
-    set({ selectedServerId: serverId, toolCallsError: null });
+    set({ selectedServerId: serverId, selectedA2AAgentId: null, toolCallsError: null });
+  },
+
+  selectA2AAgent: (agentId) => {
+    set({ selectedA2AAgentId: agentId, selectedServerId: null, toolCallsError: null });
   },
 
   clearSelection: () => {
-    set({ selectedServerId: null, toolCallsError: null });
+    set({ selectedServerId: null, selectedA2AAgentId: null, toolCallsError: null });
   },
 
   refresh: async () => {
@@ -175,6 +220,28 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
       await gateauraService.refresh();
     } catch (error) {
       set({ error: errorMessage(error) });
+    }
+    await get().loadSnapshot();
+  },
+
+  registerA2A: async () => {
+    set({ a2aActionBusy: true, a2aActionError: null });
+    try {
+      const response = await gateauraService.registerA2A();
+      set({ a2aInbound: response.a2aInbound, a2aActionBusy: false });
+    } catch (error) {
+      set({ a2aActionBusy: false, a2aActionError: errorMessage(error) });
+    }
+    await get().loadSnapshot();
+  },
+
+  unregisterA2A: async () => {
+    set({ a2aActionBusy: true, a2aActionError: null });
+    try {
+      const response = await gateauraService.unregisterA2A();
+      set({ a2aInbound: response.a2aInbound, a2aActionBusy: false });
+    } catch (error) {
+      set({ a2aActionBusy: false, a2aActionError: errorMessage(error) });
     }
     await get().loadSnapshot();
   },

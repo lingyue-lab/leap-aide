@@ -84,7 +84,26 @@ export default function GateAuraOverview() {
   const baseUrl = useGateAuraStore((s) => s.baseUrl);
   const profile = useGateAuraStore((s) => s.profile);
   const sourceErrors = useGateAuraStore((s) => s.sourceErrors);
+  const a2aInbound = useGateAuraStore((s) => s.a2aInbound);
+  const a2aActionBusy = useGateAuraStore((s) => s.a2aActionBusy);
+  const a2aActionError = useGateAuraStore((s) => s.a2aActionError);
+  const registerA2A = useGateAuraStore((s) => s.registerA2A);
+  const unregisterA2A = useGateAuraStore((s) => s.unregisterA2A);
   const refresh = useGateAuraStore((s) => s.refresh);
+
+  const a2aRegTone: GateAuraTone =
+    a2aInbound.registrationState === 'registered'
+      ? 'success'
+      : a2aInbound.registrationState === 'failed'
+        ? 'error'
+        : a2aInbound.registrationState === 'disabled'
+          ? 'warn'
+          : 'neutral';
+  const a2aRegLabel = String(
+    t(`gateaura.a2a_reg_states.${a2aInbound.registrationState}`, {
+      defaultValue: a2aInbound.registrationState,
+    }),
+  );
 
   const failed =
     health.bus.state === 'failed' || health.gateway.state === 'failed';
@@ -208,6 +227,71 @@ export default function GateAuraOverview() {
                   style={{ color: 'var(--md-error)' }}
                 >
                   {gateway.message}
+                </div>
+              )}
+            </InfoCard>
+
+            <InfoCard label={String(t('gateaura.a2a_inbound_title'))}>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <StatusChip tone={a2aRegTone} label={a2aRegLabel} />
+                <div className="flex items-center gap-2">
+                  <button
+                    className="cron-btn text-sm"
+                    disabled={a2aActionBusy || !a2aInbound.enabled}
+                    onClick={() => void registerA2A()}
+                  >
+                    {String(t('gateaura.a2a_register'))}
+                  </button>
+                  <button
+                    className="cron-btn text-sm"
+                    disabled={a2aActionBusy}
+                    onClick={() => void unregisterA2A()}
+                  >
+                    {String(t('gateaura.a2a_unregister'))}
+                  </button>
+                </div>
+              </div>
+              <div className="text-sm text-[var(--muted)] mt-2 flex flex-wrap gap-x-3 gap-y-1">
+                <span>
+                  {a2aInbound.enabled
+                    ? String(t('gateaura.a2a_enabled'))
+                    : String(t('gateaura.a2a_disabled'))}
+                </span>
+                <span>
+                  {String(t('gateaura.a2a_auto_register_label'))}:{' '}
+                  {a2aInbound.autoRegister ? 'on' : 'off'}
+                </span>
+                <span>
+                  {String(t('gateaura.a2a_port_label'))}: {a2aInbound.port}
+                </span>
+                {a2aInbound.agentName && (
+                  <span className="font-mono">{a2aInbound.agentName}</span>
+                )}
+              </div>
+              <div className="text-base text-[var(--text)] font-mono break-all mt-1">
+                {a2aInbound.publicUrl || '—'}
+              </div>
+              <div className="text-sm text-[var(--muted)] mt-1">
+                {String(t('gateaura.a2a_card_status'))}:{' '}
+                {String(
+                  t(`gateaura.health_states.${a2aInbound.cardState}`, {
+                    defaultValue: a2aInbound.cardState,
+                  }),
+                )}
+                {a2aInbound.checkedAt && (
+                  <>
+                    <span className="mx-2">·</span>
+                    {String(t('gateaura.last_checked'))}:{' '}
+                    {formatIso(a2aInbound.checkedAt)}
+                  </>
+                )}
+              </div>
+              {(a2aInbound.errorMessage || a2aActionError) && (
+                <div
+                  className="text-sm mt-1 break-words"
+                  style={{ color: 'var(--md-error)' }}
+                >
+                  {a2aActionError || a2aInbound.errorMessage}
                 </div>
               )}
             </InfoCard>

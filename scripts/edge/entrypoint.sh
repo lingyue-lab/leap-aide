@@ -8,6 +8,6 @@
 # stop_grace_period: 30s covers the shutdown.
 set -euo pipefail
 
-echo "== edge: starting hermes gateway (api_server ${API_SERVER_HOST:-127.0.0.1}:${API_SERVER_PORT:-8642})"
+echo "== edge: starting hermes gateway (api_server ${API_SERVER_HOST:-127.0.0.1}:${API_SERVER_PORT:-8642}, a2a enabled=${AGENT_BUS_A2A_ENABLED:-false} ${A2A_HOST:-127.0.0.1}:${A2A_PORT:-9900})"
 
 exec hermes gateway

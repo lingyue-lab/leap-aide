@@ -69,6 +69,10 @@ def test_api_server_env_is_injected_in_both_topologies():
     assert side["API_SERVER_HOST"] == "edge"
 
 
+def _port_specs(service: dict) -> list[str]:
+    return [str(p) for p in (service.get("ports") or [])]
+
+
 def test_sidecar_defines_edge_service_sharing_home_mount():
     side = _load("docker-compose.yml")
     edge = side["services"]["edge"]
@@ -76,8 +80,35 @@ def test_sidecar_defines_edge_service_sharing_home_mount():
     # The edge container reaches the same home as the WebUI: one named
     # volume declared at the top of the file, not a host path.
     assert "leap-aide-home" in (side.get("volumes") or {})
-    assert "ports" not in edge, "api_server must not be published to the host"
+    edge_ports = _port_specs(edge)
+    assert "${A2A_PORT:-9900}:${A2A_PORT:-9900}" in edge_ports
+    assert all("8642" not in p for p in edge_ports), "api_server 8642 must not be published"
     assert edge["restart"] == "unless-stopped"
+
+
+def test_mono_publishes_a2a_port_without_8642():
+    mono = _load("docker-compose.mono.yml")["services"]["leap-aide"]
+    ports = _port_specs(mono)
+    assert "${A2A_PORT:-9900}:${A2A_PORT:-9900}" in ports
+    assert all("8642" not in p for p in ports), "api_server 8642 must not be published"
+
+
+def test_a2a_env_contract_is_present_in_both_topologies():
+    mono_env = _env_keys(_load("docker-compose.mono.yml")["services"]["leap-aide"])
+    side_web_env = _env_keys(_load("docker-compose.yml")["services"]["leap-aide"])
+    side_edge_env = _env_keys(_load("docker-compose.yml")["services"]["edge"])
+    required = {
+        "AGENT_BUS_A2A_ENABLED",
+        "AGENT_BUS_A2A_AUTO_REGISTER",
+        "AGENT_BUS_A2A_AGENT_NAME",
+        "A2A_PORT",
+        "A2A_PUBLIC_URL",
+        "A2A_TOKEN",
+        "A2A_PEER_TOKENS",
+    }
+    assert required <= mono_env
+    assert required <= side_web_env
+    assert required <= side_edge_env
 
 
 def test_every_service_mounts_the_shared_named_volume():

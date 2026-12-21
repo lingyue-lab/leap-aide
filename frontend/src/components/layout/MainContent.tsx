@@ -15,6 +15,7 @@ import { useModelsStore } from '@/stores/useModelsStore';
 import SkillDetail from '@/components/skills/SkillDetail';
 import SkillForm from '@/components/skills/SkillForm';
 import GateAuraDetail from '@/components/gateaura/GateAuraDetail';
+import GateAuraA2ADetail from '@/components/gateaura/GateAuraA2ADetail';
 import GateAuraOverview from '@/components/gateaura/GateAuraOverview';
 import TaskDetail from '@/components/tasks/TaskDetail';
 import TaskForm from '@/components/tasks/TaskForm';
@@ -229,6 +230,7 @@ function NonTerminalContent({
 
   const gateauraTabActive = useGateAuraStore((s) => s.gateauraTabActive);
   const selectedGateAuraServerId = useGateAuraStore((s) => s.selectedServerId);
+  const selectedGateAuraA2AAgentId = useGateAuraStore((s) => s.selectedA2AAgentId);
 
   const tasksTabActive = useCronStore((s) => s.tasksTabActive);
   const selectedJob = useCronStore((s) => s.selectedJob);
@@ -336,6 +338,9 @@ function NonTerminalContent({
   }
   if (workspacesTabActive && currentWorkspace) {
     return <WorkspaceDetail />;
+  }
+  if (gateauraTabActive && selectedGateAuraA2AAgentId) {
+    return <GateAuraA2ADetail />;
   }
   if (gateauraTabActive && selectedGateAuraServerId) {
     return <GateAuraDetail />;
