@@ -109,3 +109,44 @@ def test_sentinel_freed_slot_allows_new_subscription(monkeypatch):
     assert "sess-168-new" in replay_subs
     assert len(replay_subs) <= WS_MAX_REPLAY_SUBS
     assert not any(f.get("event") == "error" for f in frames)
+
+
+def test_full_limit_still_allows_reuse_of_subscribed_session(monkeypatch):
+    frames = []
+    monkeypatch.setattr(ws_events, "_ws_send_json",
+                        lambda sock, obj: (frames.append(obj), True)[1])
+    replay_subs: dict[str, queue.Queue] = {}
+    for i in range(WS_MAX_REPLAY_SUBS):
+        sid = f"sess-168-r-{i}"
+        stream_manager.begin_stream(_FakeSession(sid))
+        ws_events._subscribe_replay(object(), sid, replay_subs)
+    assert len(replay_subs) == WS_MAX_REPLAY_SUBS
+    # a brand-new session is still rejected with the real message
+    stream_manager.begin_stream(_FakeSession("sess-168-r-new"))
+    frames.clear()
+    ws_events._subscribe_replay(object(), "sess-168-r-new", replay_subs)
+    assert len(replay_subs) == WS_MAX_REPLAY_SUBS
+    err = [f for f in frames if f["event"] == "error"]
+    assert err and err[0]["data"]["message"] == "max subscriptions exceeded"
+    # re-subscribing an ALREADY-SUBSCRIBED session reuses its slot: no limit check
+    frames.clear()
+    ws_events._subscribe_replay(object(), "sess-168-r-3", replay_subs)
+    assert not any(f["event"] == "error" for f in frames)
+    assert any(f["event"] == "replay_start" for f in frames)
+    assert len(replay_subs) == WS_MAX_REPLAY_SUBS
+
+
+def test_stale_entry_cleaned_on_resubscribe(monkeypatch):
+    frames = []
+    monkeypatch.setattr(ws_events, "_ws_send_json",
+                        lambda sock, obj: (frames.append(obj), True)[1])
+    replay_subs: dict[str, queue.Queue] = {}
+    stream_manager.begin_stream(_FakeSession("sess-168-stale"))
+    ws_events._subscribe_replay(object(), "sess-168-stale", replay_subs)
+    assert "sess-168-stale" in replay_subs
+    # stream ends WITHOUT the queue being drained: entry stays behind (the leak)
+    stream_manager.end_stream(_FakeSession("sess-168-stale"))
+    frames.clear()
+    ws_events._subscribe_replay(object(), "sess-168-stale", replay_subs)
+    assert any(f["event"] == "no_stream" for f in frames)
+    assert "sess-168-stale" not in replay_subs   # residual slot reclaimed

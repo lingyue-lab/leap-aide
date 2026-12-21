@@ -91,7 +91,26 @@ def _subscribe_replay(
     """Subscribe to a session's streaming replay."""
     from app.api.stream_manager import filter_replay_history, stream_manager
 
-    # Check subscription limit
+    # Find the stream for this session using stream_manager
+    stream = stream_manager.get_stream(session_id)
+
+    # Re-subscribe of an already-subscribed session reuses its existing
+    # slot: no limit check applies, and a stale entry (stream gone while
+    # the queue was never drained) is reclaimed here (issue #168).
+    if session_id in replay_subs:
+        old_q = replay_subs.pop(session_id)
+        if not stream:
+            _unsubscribe_stream(session_id, old_q)
+            _ws_send_json(sock, {
+                "channel": "replay",
+                "session_id": session_id,
+                "event": "no_stream",
+                "data": None,
+            })
+            return
+        stream.unsubscribe(old_q)
+
+    # Check subscription limit — only for sessions taking a NEW slot
     if len(replay_subs) >= WS_MAX_REPLAY_SUBS:
         _ws_send_json(sock, {
             "channel": "replay",
@@ -106,9 +125,6 @@ def _subscribe_replay(
         )
         return
 
-    # Find the stream for this session using stream_manager
-    stream = stream_manager.get_stream(session_id)
-
     if not stream:
         _ws_send_json(sock, {
             "channel": "replay",
@@ -117,11 +133,6 @@ def _subscribe_replay(
             "data": None,
         })
         return
-
-    # If already subscribed, unsubscribe old queue first
-    if session_id in replay_subs:
-        old_q = replay_subs[session_id]
-        stream.unsubscribe(old_q)
 
     q = stream.subscribe()
     replay_subs[session_id] = q
