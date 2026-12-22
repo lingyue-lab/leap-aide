@@ -3263,10 +3263,13 @@ class ReplayableStream:
                     pass  # slow consumer — drop the event rather than block
 
     def subscribe(self) -> 'queue.Queue':  # type: ignore[name-defined]
-        """Register a new SSE consumer and return a dedicated queue."""
+        """Register a new SSE/WS consumer and return a dedicated queue."""
         import queue as _queue
         sq: _queue.Queue = _queue.Queue()
         with self._lock:
+            if self._closed:
+                sq.put_nowait(None)  # stream already closed — signal consumer immediately
+                return sq
             self._subscribers.append(sq)
         return sq
 

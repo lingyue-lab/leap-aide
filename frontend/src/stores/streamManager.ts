@@ -456,7 +456,9 @@ export async function startSessionStream(sessionId: string, streamId?: string): 
 
   // Diagnostic timeout: log a warning if done is never received.
   // Does NOT auto-clear state — subagent sessions can legitimately run for minutes.
-  // The clearSubscription fix (done/no_stream handlers) is the real fix.
+  // clearSubscription (done/no_stream handlers) is the real fix: it now also
+  // sends unsubscribe_replay, releasing the server-side replay slot immediately
+  // instead of waiting for the backend drain sentinel (issue #168).
   const _safetyTimeoutId = setTimeout(() => {
     const currentState = _sessionStates.get(sessionId);
     if (currentState?.busy && currentState?.streaming) {
@@ -793,9 +795,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
           console.error(`[StreamManager] DONE: loadSession FAILED for session=${sessionId}`, err);
         });
       }
-      // Reset frontend subscription tracking — backend stream is done,
-      // the old subscription is dead (sentinel already unsubscribed the
-      // backend side). Next begin_stream needs a fresh subscribeReplay.
+      // Reset frontend subscription tracking — backend stream is done; the
+      // outgoing unsubscribe_replay below frees the slot (sentinel may not have run yet).
       wsManager.clearSubscription(sessionId);
       break;
     }
@@ -835,7 +836,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
     case 'error': {
       _dismissCompressing(sessionId);
-      const errMsg = 'Connection lost';
+      const rawMsg = typeof data?.message === 'string' ? data.message.trim() : '';
+      const errMsg = rawMsg || 'Stream error';
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,
@@ -863,6 +865,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       });
       _notifyImmediate(sessionId);
       window.dispatchEvent(new CustomEvent('bg-stream-done', { detail: { sessionId, streamId: s.streamId } }));
+      // Reset subscription tracking — stream ended via cancel
+      wsManager.clearSubscription(sessionId);
       break;
     }
 
