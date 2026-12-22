@@ -941,6 +941,11 @@ class Session:
             kwargs['_readonly'] = True
             kwargs['is_cli_session'] = True
             kwargs['source_tag'] = source
+            if not kwargs.get('workspace'):
+                # Mirror get_cli_sessions() and SessionWatcher so reloading a
+                # gateway/A2A session with cwd NULL never pushes workspace=''
+                # and moves the sidebar item into "No Workspace".
+                kwargs['workspace'] = _resolve_gateway_workspace()
         # Normalize: strip empty tool_calls (JSON "[]" stored in DB)
         # and convert None→absent. LLM APIs reject empty tool_calls arrays.
         for _m in kwargs['messages']:

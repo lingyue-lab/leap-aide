@@ -203,6 +203,43 @@ def test_gateway_sessions_without_messages_are_hidden_from_sidebar():
         post('/api/settings', {'show_cron_sessions': False})
 
 
+def test_from_db_row_resolves_gateway_workspace_when_cwd_null(monkeypatch):
+    """Clicking an A2A/gateway session reloads it via Session._from_db_row();
+    a NULL cwd must resolve via _resolve_gateway_workspace() so upsert_session
+    does not overwrite the sidebar group with '' (No Workspace)."""
+    import app.api.models as models
+
+    monkeypatch.setattr(
+        models, "_resolve_gateway_workspace", lambda: "/home/leap-aide"
+    )
+    gw = models.Session._from_db_row(
+        {
+            "id": "20261222_061424_6157fce8",
+            "source": "a2a",
+            "cwd": None,
+            "title": "A2A Test",
+            "started_at": 100.0,
+            "last_activity_at": 100.0,
+        },
+        messages=[],
+    )
+    assert gw.workspace == "/home/leap-aide"
+
+    # WebUI sessions must still keep '' when cwd is NULL (no DEFAULT_WORKSPACE fallback).
+    webui = models.Session._from_db_row(
+        {
+            "id": "webui_null_cwd_001",
+            "source": "webui",
+            "cwd": None,
+            "title": "WebUI Test",
+            "started_at": 100.0,
+            "last_activity_at": 100.0,
+        },
+        messages=[],
+    )
+    assert webui.workspace == ""
+
+
 def test_session_watcher_push_upsert_includes_workspace():
     """Regression: live upsert_session pushes must carry workspace so new
     gateway/A2A sessions group with HTTP-loaded rows instead of No Workspace."""
