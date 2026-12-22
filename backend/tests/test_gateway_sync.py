@@ -203,6 +203,37 @@ def test_gateway_sessions_without_messages_are_hidden_from_sidebar():
         post('/api/settings', {'show_cron_sessions': False})
 
 
+def test_resolve_gateway_workspace_ignores_live_terminal_cwd_env(monkeypatch):
+    """Regression: WebUI chat turns temporarily overwrite os.environ['TERMINAL_CWD']
+    with the active session workspace. _resolve_gateway_workspace() must not read
+    that mutated global env var and bounce A2A sessions into Default."""
+    from pathlib import Path
+
+    import app.api.config as app_config
+    import app.api.models as models
+
+    monkeypatch.setattr(models, "_BOOT_TERMINAL_CWD", "")
+    monkeypatch.setattr(
+        app_config, "get_config", lambda: {"terminal": {"cwd": "."}}
+    )
+    monkeypatch.setenv("TERMINAL_CWD", "/home/leap-aide/default-workspace")
+
+    assert models._resolve_gateway_workspace() == str(Path.home())
+
+    # Explicit config.yaml terminal.cwd takes precedence over boot-time TERMINAL_CWD.
+    monkeypatch.setattr(models, "_BOOT_TERMINAL_CWD", "/tmp/boot-gw")
+    monkeypatch.setattr(
+        app_config, "get_config", lambda: {"terminal": {"cwd": "/tmp/cfg-gw"}}
+    )
+    assert models._resolve_gateway_workspace() == str(Path("/tmp/cfg-gw").resolve())
+
+    # Placeholder config.yaml falls back to boot-time TERMINAL_CWD, not live env.
+    monkeypatch.setattr(
+        app_config, "get_config", lambda: {"terminal": {"cwd": "."}}
+    )
+    assert models._resolve_gateway_workspace() == str(Path("/tmp/boot-gw").resolve())
+
+
 def test_from_db_row_resolves_gateway_workspace_when_cwd_null(monkeypatch):
     """Clicking an A2A/gateway session reloads it via Session._from_db_row();
     a NULL cwd must resolve via _resolve_gateway_workspace() so upsert_session
