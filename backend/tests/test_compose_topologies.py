@@ -175,6 +175,6 @@ def test_edge_role_dispatch_is_pinned():
         encoding="utf-8"
     )
     assert 'if [[ "${LEAP_AIDE_ROLE:-mono}" == "edge" ]]; then' in shared
-    edge_entry = ROOT / "scripts" / "edge" / "entrypoint.sh"
+    edge_entry = ROOT / "scripts" / "edge" / "docker-entrypoint.sh"
     assert edge_entry.is_file()
     assert "exec hermes gateway" in edge_entry.read_text(encoding="utf-8")

@@ -1,5 +1,5 @@
 #!/bin/bash
-# edge entrypoint — run ONLY the Hermes gateway (issue #159 sidecar topology).
+# edge docker-entrypoint — run ONLY the Hermes gateway (issue #159 sidecar topology).
 #
 # Invoked by backend/scripts/docker-entrypoint.sh when LEAP_AIDE_ROLE=edge,
 # after the shared prelude (uid alignment, env load, API_SERVER_KEY export).

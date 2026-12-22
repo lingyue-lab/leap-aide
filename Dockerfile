@@ -1423,6 +1423,6 @@ ENTRYPOINT ["/leap-aide-entrypoint.sh"]
 # Same layers as runtime: the hermes-agent version lock-step with
 # leap-aide-runtime is structural (FROM runtime), only the role differs.
 # LEAP_AIDE_ROLE makes the shared entrypoint run only the gateway
-# (A2A/IM inbound + all cron); scripts/edge/entrypoint.sh does the exec.
+# (A2A/IM inbound + all cron); scripts/edge/docker-entrypoint.sh does the exec.
 FROM runtime AS edge
 ENV LEAP_AIDE_ROLE=edge
