@@ -75,13 +75,18 @@ class TestEnsureA2AConfig(unittest.TestCase):
             self.assertEqual(kv["PORT"], "9900")
             self.assertEqual(kv["HOST"], "0.0.0.0")
             self.assertRegex(kv["TOK"], r"^[0-9a-f]{64}$")
-            self.assertRegex(kv["NAME"], r"^leap-aide-[0-9a-f]{8}$")
+            # Auto-generated fallback id stays in the file (must NOT override
+            # A2A_AGENT_NAME from edge's Agent Card via AGENT_BUS_A2A_AGENT_NAME).
+            self.assertEqual(kv["NAME"], "")
 
             tok_file = home / ".a2a_token"
             id_file = home / ".a2a_agent_id"
             self.assertEqual(tok_file.read_text(encoding="utf-8").strip(), kv["TOK"])
             self.assertEqual(oct(tok_file.stat().st_mode & 0o777), "0o600")
-            self.assertEqual(id_file.read_text(encoding="utf-8").strip(), kv["NAME"])
+            self.assertRegex(
+                id_file.read_text(encoding="utf-8").strip(),
+                r"^leap-aide-[0-9a-f]{8}$",
+            )
             self.assertEqual(oct(id_file.stat().st_mode & 0o777), "0o600")
 
             cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
@@ -98,7 +103,12 @@ class TestEnsureA2AConfig(unittest.TestCase):
             first = _parse_kv(_run_ensure(home, env).stdout)
             second = _parse_kv(_run_ensure(home, env).stdout)
             self.assertEqual(first["TOK"], second["TOK"])
-            self.assertEqual(first["NAME"], second["NAME"])
+            self.assertEqual(first["NAME"], "")
+            self.assertEqual(second["NAME"], "")
+            self.assertRegex(
+                (home / ".a2a_agent_id").read_text(encoding="utf-8").strip(),
+                r"^leap-aide-[0-9a-f]{8}$",
+            )
 
     def test_explicit_token_and_name_win_without_creating_files(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -149,11 +149,12 @@ PY
       fi
       export AGENT_BUS_A2A_AGENT_NAME
     else
-      local id_val=""
-      if ! id_val="$(_a2a_atomic_file_value "${HERMES_HOME}/.a2a_agent_id" "agent_id")"; then
+      # Ensure the fallback id file exists on disk, but do NOT export it into
+      # AGENT_BUS_A2A_AGENT_NAME — otherwise gateaura.py treats it as an explicit
+      # override and ignores A2A_AGENT_NAME advertised on edge's Agent Card.
+      if ! _a2a_atomic_file_value "${HERMES_HOME}/.a2a_agent_id" "agent_id" >/dev/null; then
         return 1
       fi
-      export AGENT_BUS_A2A_AGENT_NAME="$id_val"
     fi
   fi
 
