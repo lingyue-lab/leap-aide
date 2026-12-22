@@ -8,6 +8,8 @@ services:
     image: ${LEAP_AIDE_IMAGE:-ghcr.io/lingyue-lab/leap-aide-runtime:0.1.0}
     ports:
       - "8787:8787"
+      # A2A inbound port (issue #171, ADR-004). Internal api_server 8642 stays unpublished.
+      - "${A2A_PORT:-9900}:${A2A_PORT:-9900}"
     volumes:
       # Single persistent home: hermes state, sessions and the default workspace all live under it, so no extra mount is needed. It lives in the `leap-aide-home` named volume declared at the bottom of this file, shared by every service in this file; host-side data exchange goes through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.
       - leap-aide-home:/home/leap-aide
@@ -56,6 +58,17 @@ services:
       # PEM file (a private root CA) trusted in addition to the system bundle
       # by the GateAura client only, e.g. /home/leap-aide/.certs/rootCA.pem.
       - AGENT_BUS_CA_FILE=${AGENT_BUS_CA_FILE:-}
+      # A2A inbound exposure & GateAura self-registration (issue #171, ADR-004).
+      - AGENT_BUS_A2A_ENABLED=${AGENT_BUS_A2A_ENABLED:-}
+      - AGENT_BUS_A2A_AUTO_REGISTER=${AGENT_BUS_A2A_AUTO_REGISTER:-true}
+      - AGENT_BUS_A2A_AGENT_NAME=${AGENT_BUS_A2A_AGENT_NAME:-}
+      - A2A_PORT=${A2A_PORT:-9900}
+      - A2A_PUBLIC_URL=${A2A_PUBLIC_URL:-}
+      - A2A_AGENT_NAME=${A2A_AGENT_NAME:-}
+      - A2A_AGENT_DESCRIPTION=${A2A_AGENT_DESCRIPTION:-}
+      - A2A_BEARER_TOKEN=${A2A_BEARER_TOKEN:-}
+      - A2A_TOKEN=${A2A_TOKEN:-}
+      - A2A_PEER_TOKENS=${A2A_PEER_TOKENS:-}
       # Default workspace sits inside the shared `leap-aide-home` volume, so it persists across restarts and image rebuilds; the host reaches it through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.
       - HERMES_WEBUI_DEFAULT_WORKSPACE=/home/leap-aide/default-workspace
       # GitHub CLI token for the `gh` binary shipped in the image. Empty =

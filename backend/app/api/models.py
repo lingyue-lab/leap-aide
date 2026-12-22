@@ -941,6 +941,11 @@ class Session:
             kwargs['_readonly'] = True
             kwargs['is_cli_session'] = True
             kwargs['source_tag'] = source
+            if not kwargs.get('workspace'):
+                # Mirror get_cli_sessions() and SessionWatcher so reloading a
+                # gateway/A2A session with cwd NULL never pushes workspace=''
+                # and moves the sidebar item into "No Workspace".
+                kwargs['workspace'] = _resolve_gateway_workspace()
         # Normalize: strip empty tool_calls (JSON "[]" stored in DB)
         # and convert None→absent. LLM APIs reject empty tool_calls arrays.
         for _m in kwargs['messages']:
@@ -1968,18 +1973,22 @@ def import_cli_session(
 
 # ── CLI session bridge ──────────────────────────────────────────────────────
 
+# Snapshot TERMINAL_CWD once at import time: active WebUI chat turns
+# temporarily mutate process-global os.environ['TERMINAL_CWD'] to the session
+# workspace (streaming.py / routes.py), which must never leak into gateway/A2A
+# session grouping on concurrent watcher polls or HTTP reads.
+import os as _os_boot
+_BOOT_TERMINAL_CWD = _os_boot.environ.get('TERMINAL_CWD', '').strip()
+
+
 def _resolve_gateway_workspace() -> str:
     """Resolve the actual working directory for gateway sessions (no cwd in state.db).
 
-    Priority: TERMINAL_CWD env var → config.yaml terminal.cwd → home directory.
-    This mirrors the gateway process's own cwd resolution in gateway/run.py.
+    Priority: config.yaml terminal.cwd → boot-time TERMINAL_CWD → home directory.
+    This mirrors the gateway process's own cwd resolution in gateway/run.py
+    while ignoring per-turn WebUI mutations of ``os.environ['TERMINAL_CWD']``.
     """
-    import os as _os
-    # 1. TERMINAL_CWD environment variable (set by .env or the gateway config bridge)
-    _env_cwd = _os.environ.get('TERMINAL_CWD', '').strip()
-    if _env_cwd and _env_cwd not in {'.', 'auto', 'cwd'}:
-        return str(Path(_env_cwd).expanduser().resolve())
-    # 2. config.yaml terminal.cwd (canonical source for the gateway) — use cached config
+    # 1. config.yaml terminal.cwd (canonical source for the gateway) — use cached config
     try:
         from app.api.config import get_config
         _cfg = get_config()
@@ -1990,6 +1999,9 @@ def _resolve_gateway_workspace() -> str:
                 return str(Path(_cfg_cwd).expanduser().resolve())
     except Exception:
         pass
+    # 2. Boot-time TERMINAL_CWD environment variable (never the live mutated os.environ)
+    if _BOOT_TERMINAL_CWD and _BOOT_TERMINAL_CWD not in {'.', 'auto', 'cwd'}:
+        return str(Path(_BOOT_TERMINAL_CWD).expanduser().resolve())
     # 3. Fall back to home directory
     return str(Path.home())
 

@@ -516,15 +516,80 @@ export interface GateAuraEvent {
   consecutiveFailures?: number;
 }
 
+export type GateAuraA2ARegistrationState =
+  | 'idle'
+  | 'registered'
+  | 'unregistered'
+  | 'disabled'
+  | 'failed';
+
+export interface GateAuraA2AAuth {
+  type: 'none' | 'bearer' | string;
+  hasToken: boolean;
+}
+
+export interface GateAuraA2ACard {
+  name: string;
+  version: string;
+  description: string;
+}
+
+export interface GateAuraA2AProbe {
+  state: GateAuraProbeState | string;
+  lastCheckedAt: string;
+  consecutiveFailures: number;
+  lastError: string;
+}
+
+export interface GateAuraA2AAgent {
+  id: string;
+  url: string;
+  agentCardUrl: string;
+  description: string;
+  auth: GateAuraA2AAuth;
+  hasLocalToken?: boolean;
+  card: GateAuraA2ACard | null;
+  probe: GateAuraA2AProbe;
+  owner: { channel: string; mine: boolean };
+  tags: string[];
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GateAuraA2AInbound {
+  enabled: boolean;
+  autoRegister: boolean;
+  topology: 'sidecar' | 'mono' | string;
+  agentName: string;
+  port: number;
+  publicUrl: string;
+  hasToken: boolean;
+  cardState: GateAuraUrlHealthState;
+  cardMessage: string;
+  registrationState: GateAuraA2ARegistrationState;
+  errorCode: string;
+  errorMessage: string;
+  checkedAt: string;
+  registeredAt: string;
+}
+
+export interface GateAuraA2AActionResponse {
+  ok: boolean;
+  a2aInbound: GateAuraA2AInbound;
+}
+
 export interface GateAuraSnapshot {
   configured: boolean;
   baseUrl: string;
   profile: string | null;
   servers: GateAuraServer[];
+  a2aAgents: GateAuraA2AAgent[];
+  a2aInbound: GateAuraA2AInbound;
   gateway: GateAuraGateway;
   health: GateAuraHealth;
   events: GateAuraEvent[];
-  sourceErrors: { targets: string | null; events: string | null };
+  sourceErrors: { targets: string | null; events: string | null; a2aAgents?: string | null };
   fetchedAt: string | null;
   loading: boolean;
 }

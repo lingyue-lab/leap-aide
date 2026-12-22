@@ -10,19 +10,19 @@ title: 术语表
 
 # 术语表
 
-LeapAide 在讨论 Agent Bus、GateAura、MCP server 与 agentgateway 连接时使用的术语。
+LeapAide 在讨论 Agent Bus、GateAura、MCP server、A2A agent 与 agentgateway 连接时使用的术语。
 
 ## GateAura
 
-通过 agentgateway 提供 MCP target 的管理平面。LeapAide 消费 GateAura 的目录与健康观测；它从不修改 GateAura 的配置。
+与 agentgateway 协同运行的 MCP target 与 A2A agent 管理平面。LeapAide 消费 GateAura 的目录与健康观测；它对 MCP target 严格保持只读，仅可注册、更新或注销自身的 A2A agent 条目。
 
 ## Agent Bus
 
-LeapAide 中承载 GateAura 集成的侧边栏界面。它展示 MCP target 目录、每个 target 的健康状态，以及唯一 agentgateway 连接的状态。
+LeapAide 中承载 GateAura 集成的侧边栏界面。它展示 MCP target 目录、A2A agent 目录、各条目的健康状态，以及 agentgateway 连接与 LeapAide 自身 A2A 入站暴露的状态。
 
 ## Agent Gateway
 
-位于 MCP target 前面的 agentgateway 数据平面。它把目录多路复用在同一个 MCP 端点之后，因此一个客户端连接即可暴露全部 target。
+位于 MCP target 与 A2A 路由前面的 agentgateway 数据平面。对于 MCP，它把目录多路复用在同一个 MCP 端点之后，因此一个客户端连接即可暴露全部 target。
 
 ## MCP Target
 
@@ -63,3 +63,15 @@ LeapAide 本地记录的 Agent Bus 网关 ensure 尝试及其阶段。
 ## 工具调用
 
 本地 Hermes agent 对 MCP 工具的一次已记录调用，可归属到通过网关提供该工具的 target。
+
+## A2A Agent
+
+注册在 GateAura 目录中的 A2A（Agent-to-Agent）协议对等节点，以 agent 名称标识。它描述一个可从外部调用的 agent 端点、其 Agent Card 地址以及认证方式。
+
+## A2A 入站
+
+由 LeapAide 自身 gateway 进程对外暴露的 A2A 服务端点，供 Agent Gateway 及其他 A2A 对等节点向 LeapAide 发送任务。
+
+## 自注册
+
+LeapAide 按自身生命周期在 GateAura 中自动注册、更新和注销自己对应的 A2A Agent 条目。它从不修改 MCP target 或归属其他实例的 A2A agent。

@@ -9,7 +9,32 @@ import {
   toneColor,
 } from '@/components/gateaura/GateAuraBadges';
 import { useGateAuraStore } from '@/stores/useGateAuraStore';
-import type { GateAuraServer } from '@/types';
+import type { GateAuraA2AAgent, GateAuraProbeState, GateAuraServer } from '@/types';
+
+function A2AAgentProbeStatus({ agent }: { agent: GateAuraA2AAgent }) {
+  const { t } = useTranslation('common');
+  const state = (agent.probe.state || 'unknown') as GateAuraProbeState;
+  const tone = probeTone(state);
+  const color = toneColor(tone);
+  const label = String(t(probeLabelKey(state), { defaultValue: agent.probe.state }));
+  return (
+    <span
+      className="sidebar-item-dot-wrap"
+      title={agent.probe.lastError || label}
+      aria-label={label}
+    >
+      <span
+        style={{
+          width: 7,
+          height: 7,
+          borderRadius: '50%',
+          background: color,
+          flex: 'none',
+        }}
+      />
+    </span>
+  );
+}
 
 function ServerProbeStatus({ server }: { server: GateAuraServer }) {
   const { t } = useTranslation('common');
@@ -51,8 +76,12 @@ function ServerProbeStatus({ server }: { server: GateAuraServer }) {
 export default function GateAuraPanel() {
   const { t } = useTranslation('common');
   const servers = useGateAuraStore((s) => s.servers);
+  const a2aAgents = useGateAuraStore((s) => s.a2aAgents);
+  const sourceErrors = useGateAuraStore((s) => s.sourceErrors);
   const selectedServerId = useGateAuraStore((s) => s.selectedServerId);
+  const selectedA2AAgentId = useGateAuraStore((s) => s.selectedA2AAgentId);
   const selectServer = useGateAuraStore((s) => s.selectServer);
+  const selectA2AAgent = useGateAuraStore((s) => s.selectA2AAgent);
   const loading = useGateAuraStore((s) => s.loading);
   const refresh = useGateAuraStore((s) => s.refresh);
 
@@ -61,6 +90,10 @@ export default function GateAuraPanel() {
   const sortedServers = useMemo(
     () => [...servers].sort((a, b) => a.id.localeCompare(b.id)),
     [servers],
+  );
+  const sortedA2AAgents = useMemo(
+    () => [...a2aAgents].sort((a, b) => a.id.localeCompare(b.id)),
+    [a2aAgents],
   );
 
   return (
@@ -126,12 +159,32 @@ export default function GateAuraPanel() {
           <span className="sidebar-items-group-label">
             {String(t('gateaura.a2a_agents'))}
           </span>
-          <span className="sidebar-items-group-count">0</span>
+          <span className="sidebar-items-group-count">{sortedA2AAgents.length}</span>
         </div>
 
-        {expanded.a2a && (
+        {expanded.a2a && sortedA2AAgents.map((agent) => (
+          <div
+            key={agent.id}
+            className={`sidebar-item${selectedA2AAgentId === agent.id ? ' active' : ''}`}
+            onClick={() => selectA2AAgent(agent.id)}
+          >
+            <div className="sidebar-item-text">
+              <div className="sidebar-item-title-row">
+                <span className="sidebar-item-title">{agent.id}</span>
+              </div>
+              <div className="text-sm text-[var(--muted)] mt-0.5 truncate">
+                {agent.description || agent.url}
+              </div>
+            </div>
+            <A2AAgentProbeStatus agent={agent} />
+          </div>
+        ))}
+
+        {expanded.a2a && !loading && sortedA2AAgents.length === 0 && (
           <div className="p-3 text-sm text-[var(--muted)] text-center italic">
-            {String(t('gateaura.a2a_empty'))}
+            {sourceErrors?.a2aAgents === 'unsupported'
+              ? String(t('gateaura.a2a_unsupported'))
+              : String(t('gateaura.a2a_none'))}
           </div>
         )}
       </CustomScrollbar>

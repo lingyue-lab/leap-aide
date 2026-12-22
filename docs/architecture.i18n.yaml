@@ -61,11 +61,14 @@
   en: 32e7c9eb31529388
   zh: 8576cef337afced8
 /leapaide-architecture-guide/architecture-decision-records-adr/adr-001-agent-bus-panel-read-only-catalog-over-a-single-agentgateway-connection:
-  en: 846148b20e4b0f9d
-  zh: 6b0210b64e908846
+  en: dc312d795463e2fd
+  zh: cf91373bc67322a1
 /leapaide-architecture-guide/architecture-decision-records-adr/adr-002-gateaura-client-scoped-additive-trust-for-a-private-root-ca:
   en: 37acd4165fb46cbb
   zh: 0348e1ab7a4690d1
 /leapaide-architecture-guide/architecture-decision-records-adr/adr-003-cron-ownership-humans-drive-the-webui-machines-run-on-the-edge-gateway:
   en: 227d2c71a205e237
   zh: cea221b09a744ecd
+/leapaide-architecture-guide/architecture-decision-records-adr/adr-004-scoped-a2a-agent-self-registration-into-gateaura-while-mcp-targets-stay-read-only:
+  en: a3bbec523f195302
+  zh: 72c2debcdc48c8f8

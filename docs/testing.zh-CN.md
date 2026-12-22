@@ -132,8 +132,9 @@ CI 在每个触及双语配对的 PR 上运行 `--check-all`、`--check-tree doc
 
 ### Agent Bus 面板
 
-- **导航与分组**: Agent Bus tab 位于技能之后。侧边栏显示 `MCP` 分组（默认展开，带数量）、每个 target 的探测状态，以及 `A2A agents` 分组（默认折叠，数量 0）；展开 A2A 显示“即将支持”。Agent Bus 的整体状态在主区域 Overview 中，不在侧边栏。
-- **Overview 与健康**: 未选择 target 时，主区域展示整体状态、Agent Bus API URL 健康、网关 `/mcp` URL 健康、受管的 `agent_bus` 条目状态、当前 profile，以及失败时的 Retry。
+- **导航与分组**: Agent Bus tab 位于技能之后。侧边栏显示 `MCP` 分组（默认展开，带数量）、每个 target 的探测状态，以及 `A2A agents` 分组（默认折叠，显示来自 GateAura 的已注册代理数量）；展开 A2A 后列出每个代理及其探测状态点，为空时显示“暂无已注册的 A2A 代理”，当 GateAura 对 `/api/v1/a2a-agents` 返回 404 时显示不支持提示。Agent Bus 的整体状态在主区域 Overview 中，不在侧边栏。
+- **Overview 与健康**: 未选择 target 时，主区域展示整体状态、Agent Bus API URL 健康、网关 `/mcp` URL 健康、受管的 `agent_bus` 条目状态、当前 profile、本实例 A2A 入站状态卡片（启用状态、自动注册开关、端口、实例名、`A2A_PUBLIC_URL`、Agent Card 探测状态、注册状态/报错，以及手动注册/重试与注销按钮），以及失败时的 Retry。
+- **A2A 入站与自注册**: 在 sidecar 或 mono 拓扑下无需手动编辑 `config.yaml`，设置 `AGENT_BUS_BASE_URL`、`AGENT_BUS_TOKEN`、`A2A_PUBLIC_URL` 启动后，应自动生成 `.a2a_token`（`0600`）与 `.a2a_agent_id`，仅合并 `gateway.platforms.a2a.enabled` 与 `extra.port`，发布 `${A2A_PORT:-9900}` 且保持 `8642` 不发布，探测 Agent Card（sidecar 下携带 `Host: <A2A_PUBLIC_URL netloc>`）后调用 `PUT /api/v1/a2a-agents/{name}` 完成注册。缺少 `A2A_PUBLIC_URL` 时拒绝注册并给出明确报错；设置 `AGENT_BUS_A2A_AUTO_REGISTER=false` 时跳过自动写请求；发送 `SIGTERM` 时以有限超时主动注销。点击侧边栏 A2A 代理可打开只读详情页且绝不显示明文 token。针对真实 GateAura 的完整端到端验收依赖 `lingyue-lab/gateaura#7`。
 - **网关连接**: 设置 `AGENT_BUS_BASE_URL` 与 `AGENT_BUS_TOKEN` 后，打开面板会幂等 ensure 当前 Hermes profile 中唯一的 `agent_bus` 条目，指向 gateway 的 `/mcp`；网关 URL 默认取同一主机的 `8788` 端口，可用 `AGENT_BUS_GATEWAY_BASE_URL` 覆盖。`AGENT_BUS_GATEWAY_HOST` 只是固定 Host 回退项，仅当 gateway 不会按 target 重写 Host 时需要。面板没有 per-target 的安装/卸载按钮。
 - **私有 CA**: 对接使用私有 CA 签发证书的 GateAura 端点时，未配置的面板会在 bus/gateway 健康上显示 `CERTIFICATE_VERIFY_FAILED`。把 `AGENT_BUS_CA_FILE` 指向根证书 PEM（如 `/home/leap-aide/.certs/rootCA.pem`），重启容器并刷新：两个 URL 均转为 ok，target 列表正常加载。变量未设置、文件缺失或非法时，面板最多只保留上述 TLS 报错——后端记一条 warning 并继续使用系统信任。
 - **只读详情**: 选择 target 后以卡片展示名称、类型、上游端点、网关端点、探测状态、协议代际、最近检查、失败次数与错误/原因；任一 URL 失败时显示健康提示。最近工具调用从唯一的 `agent_bus` 条目中按 target 的工具名前缀过滤，并以可折叠卡片展示（已解开 untrusted-result 包装）。展开后分为输入参数与输出两栏；不再有最近事件区块。

@@ -3220,10 +3220,16 @@ def _handle_sessions_search(handler, parsed):
                             row = None
                         row = row or {}
                         started_at = row.get('started_at') or match.get('session_started') or 0
+                        _cwd = row.get('cwd')
+                        if _cwd:
+                            _ws = str(Path(_cwd).expanduser().resolve())
+                        else:
+                            from app.api.models import _resolve_gateway_workspace
+                            _ws = _resolve_gateway_workspace()
                         item = {
                             'session_id': sid,
                             'title': row.get('title') or 'Untitled',
-                            'workspace': row.get('cwd') or '',
+                            'workspace': _ws,
                             'model': row.get('model') or match.get('model'),
                             'message_count': row.get('message_count') or match.get('message_count', 0),
                             'created_at': started_at,

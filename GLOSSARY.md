@@ -10,19 +10,19 @@ title: Glossary
 
 # Glossary
 
-The vocabulary LeapAide uses when it talks about Agent Bus, GateAura, MCP servers, and the agentgateway connection.
+The vocabulary LeapAide uses when it talks about Agent Bus, GateAura, MCP servers, A2A agents, and the agentgateway connection.
 
 ## GateAura
 
-A management plane for MCP targets served through agentgateway. LeapAide consumes GateAura's catalog and health observations; it never changes GateAura's configuration.
+A management plane for MCP targets and A2A agents served alongside agentgateway. LeapAide consumes GateAura's catalog and health observations; it keeps MCP targets strictly read-only and may only register, update, or remove its own A2A agent entry.
 
 ## Agent Bus
 
-The LeapAide sidebar surface for the GateAura integration. It shows the MCP target catalog, each target's health, and the status of the single agentgateway connection.
+The LeapAide sidebar surface for the GateAura integration. It shows the MCP target catalog, the A2A agent catalog, each entry's health, and the status of the agentgateway connection and LeapAide's own A2A inbound exposure.
 
 ## Agent Gateway
 
-The agentgateway data plane that fronts the MCP targets. It multiplexes the catalog behind one MCP endpoint, so one client connection exposes every target.
+The agentgateway data plane that fronts MCP targets and A2A routes. For MCP, it multiplexes the catalog behind one MCP endpoint, so one client connection exposes every target.
 
 ## MCP Target
 
@@ -63,3 +63,15 @@ A LeapAide-local audit record of an Agent Bus gateway ensure attempt and its pha
 ## Tool Call
 
 A recorded invocation of an MCP tool by the local Hermes agent, attributable to the target that provides the tool through the gateway.
+
+## A2A Agent
+
+An Agent-to-Agent (A2A) protocol peer registered in GateAura's catalog, identified by an agent name. It describes an externally callable agent endpoint, its Agent Card location, and its authentication mode.
+
+## A2A Inbound
+
+The A2A server endpoint exposed by LeapAide's own gateway process so Agent Gateway and other A2A peers can send tasks to LeapAide.
+
+## Self-Registration
+
+LeapAide registering, updating, and deregistering its own A2A Agent entry in GateAura automatically according to its lifecycle. It never modifies MCP targets or A2A agents owned by other instances.

@@ -42,7 +42,11 @@ def test_both_topologies_define_leap_aide_service():
 def test_sidecar_leap_aide_env_superset_of_mono():
     mono = _load("docker-compose.mono.yml")["services"]["leap-aide"]
     side = _load("docker-compose.yml")["services"]["leap-aide"]
-    missing = _env_keys(mono) - _env_keys(side)
+    # A2A_PUBLIC_URL, A2A_AGENT_NAME, and A2A_AGENT_DESCRIPTION belong solely
+    # to the gateway container (`edge` in sidecar topology); sidecar leap-aide
+    # discovers them from edge's Agent Card.
+    gateway_only = {"A2A_PUBLIC_URL", "A2A_AGENT_NAME", "A2A_AGENT_DESCRIPTION"}
+    missing = _env_keys(mono) - _env_keys(side) - gateway_only
     assert not missing, f"sidecar leap-aide env missing mono keys: {sorted(missing)}"
     # Value pin (R2): a flip to edge would ship a second cron executor
     # (spec §2 anti-goal) while keeping key-presence green.
@@ -69,6 +73,10 @@ def test_api_server_env_is_injected_in_both_topologies():
     assert side["API_SERVER_HOST"] == "edge"
 
 
+def _port_specs(service: dict) -> list[str]:
+    return [str(p) for p in (service.get("ports") or [])]
+
+
 def test_sidecar_defines_edge_service_sharing_home_mount():
     side = _load("docker-compose.yml")
     edge = side["services"]["edge"]
@@ -76,8 +84,49 @@ def test_sidecar_defines_edge_service_sharing_home_mount():
     # The edge container reaches the same home as the WebUI: one named
     # volume declared at the top of the file, not a host path.
     assert "leap-aide-home" in (side.get("volumes") or {})
-    assert "ports" not in edge, "api_server must not be published to the host"
+    edge_ports = _port_specs(edge)
+    assert "${A2A_PORT:-9900}:${A2A_PORT:-9900}" in edge_ports
+    assert all("8642" not in p for p in edge_ports), "api_server 8642 must not be published"
     assert edge["restart"] == "unless-stopped"
+
+
+def test_mono_publishes_a2a_port_without_8642():
+    mono = _load("docker-compose.mono.yml")["services"]["leap-aide"]
+    ports = _port_specs(mono)
+    assert "${A2A_PORT:-9900}:${A2A_PORT:-9900}" in ports
+    assert all("8642" not in p for p in ports), "api_server 8642 must not be published"
+
+
+def test_a2a_env_contract_is_present_in_both_topologies():
+    mono_env = _env_keys(_load("docker-compose.mono.yml")["services"]["leap-aide"])
+    side_web_env = _env_keys(_load("docker-compose.yml")["services"]["leap-aide"])
+    side_edge_env = _env_keys(_load("docker-compose.yml")["services"]["edge"])
+    side_webui_required = {
+        "AGENT_BUS_A2A_ENABLED",
+        "AGENT_BUS_A2A_AUTO_REGISTER",
+        "AGENT_BUS_A2A_AGENT_NAME",
+        "A2A_PORT",
+        "A2A_BEARER_TOKEN",
+        "A2A_TOKEN",
+        "A2A_PEER_TOKENS",
+    }
+    mono_required = side_webui_required | {"A2A_PUBLIC_URL", "A2A_AGENT_NAME", "A2A_AGENT_DESCRIPTION"}
+    edge_required = {
+        "AGENT_BUS_A2A_ENABLED",
+        "A2A_PORT",
+        "A2A_PUBLIC_URL",
+        "A2A_AGENT_NAME",
+        "A2A_AGENT_DESCRIPTION",
+        "A2A_BEARER_TOKEN",
+        "A2A_TOKEN",
+        "A2A_PEER_TOKENS",
+    }
+    assert mono_required <= mono_env
+    assert side_webui_required <= side_web_env
+    assert "A2A_PUBLIC_URL" not in side_web_env
+    assert edge_required <= side_edge_env
+    assert "AGENT_BUS_BASE_URL" not in side_edge_env
+    assert "AGENT_BUS_TOKEN" not in side_edge_env
 
 
 def test_every_service_mounts_the_shared_named_volume():
@@ -126,6 +175,6 @@ def test_edge_role_dispatch_is_pinned():
         encoding="utf-8"
     )
     assert 'if [[ "${LEAP_AIDE_ROLE:-mono}" == "edge" ]]; then' in shared
-    edge_entry = ROOT / "scripts" / "edge" / "entrypoint.sh"
+    edge_entry = ROOT / "scripts" / "edge" / "docker-entrypoint.sh"
     assert edge_entry.is_file()
     assert "exec hermes gateway" in edge_entry.read_text(encoding="utf-8")

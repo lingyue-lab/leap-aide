@@ -606,6 +606,22 @@ export const gateauraService = {
     api<import('@/types').GateAuraToolCallsResponse>(
       `/api/gateaura/servers/${encodeURIComponent(serverId)}/tool-calls?limit=${limit}`,
     ),
+
+  registerA2A: async () =>
+    api<import('@/types').GateAuraA2AActionResponse>('/api/gateaura/a2a/register', {
+      method: 'POST',
+    }),
+
+  unregisterA2A: async () =>
+    api<import('@/types').GateAuraA2AActionResponse>('/api/gateaura/a2a/unregister', {
+      method: 'POST',
+    }),
+
+  setA2AAgentToken: async (agentId: string, token: string) =>
+    api<{ ok: boolean; agentId: string; hasLocalToken: boolean }>(
+      `/api/gateaura/a2a/agents/${encodeURIComponent(agentId)}/token`,
+      { method: 'POST', body: JSON.stringify({ token }) },
+    ),
 };
 
 // Memory API 服务
