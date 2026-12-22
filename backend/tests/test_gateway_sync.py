@@ -203,6 +203,37 @@ def test_gateway_sessions_without_messages_are_hidden_from_sidebar():
         post('/api/settings', {'show_cron_sessions': False})
 
 
+def test_session_watcher_push_upsert_includes_workspace():
+    """Regression: live upsert_session pushes must carry workspace so new
+    gateway/A2A sessions group with HTTP-loaded rows instead of No Workspace."""
+    from unittest.mock import MagicMock
+
+    import app.api.session_watcher as session_watcher
+
+    watcher = session_watcher.SessionWatcher()
+    stream = MagicMock()
+    session_data = {
+        'session_id': 'a2a_live_001',
+        '_parent_session_id': None,
+        'source_tag': 'a2a',
+        'title': 'A2A Probe',
+        'workspace': '/home/leap-aide',
+        'message_count': 2,
+        'last_seen_msg_count': 2,
+        'updated_at': 100.0,
+    }
+
+    watcher._push_upsert(stream, session_data)
+    stream.put.assert_called_once()
+    event, payload = stream.put.call_args.args
+    assert event == 'upsert_session'
+    assert payload['workspace'] == '/home/leap-aide'
+    assert watcher._session_changed(
+        session_data,
+        {**session_data, 'workspace': '/home/leap-aide/default-workspace'},
+    )
+
+
 def test_session_watcher_hides_sessions_without_messages(monkeypatch):
     """Regression: SSE watcher must use the same importable-agent filter."""
     empty_sid = 'gw_empty_watcher_001'

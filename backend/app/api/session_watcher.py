@@ -175,6 +175,7 @@ class SessionWatcher:
         return (
             old.get('message_count') != new.get('message_count')
             or old.get('title') != new.get('title')
+            or old.get('workspace') != new.get('workspace')
             or old.get('updated_at') != new.get('updated_at')
             or old.get('last_seen_msg_count') != new.get('last_seen_msg_count')
         )
@@ -188,6 +189,7 @@ class SessionWatcher:
             'stream_id': None,
             'source_tag': session_data.get('source_tag'),
             'title': session_data.get('title'),
+            'workspace': session_data.get('workspace'),
             'message_count': session_data.get('message_count', 0),
             'last_seen_msg_count': session_data.get('last_seen_msg_count'),
             'ts': time.time(),
