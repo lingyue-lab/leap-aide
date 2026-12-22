@@ -58,11 +58,20 @@ describe('streamManager — replay error frames surface the backend message (#16
     expect(wsManager.clearSubscription).toHaveBeenCalledWith(SESSION);
   });
 
-  it('falls back to Stream error when the error frame carries no message', async () => {
+  it('falls back to Stream error when the error frame carries no usable message', async () => {
+    for (const payload of [{}, null, undefined, { message: '   ' }]) {
+      vi.mocked(showInfoCard).mockClear();
+      await beginStream();
+      StreamManager.handleReplayEvent(SESSION, 'error', payload);
+      const [, content] = vi.mocked(showInfoCard).mock.calls[0];
+      expect(content).toContain('Stream error');
+      expect(content).not.toContain('Connection lost');
+    }
+  });
+
+  it('clears the subscription when a cancel frame ends the stream', async () => {
     await beginStream();
-    StreamManager.handleReplayEvent(SESSION, 'error', {});
-    const [, content] = vi.mocked(showInfoCard).mock.calls[0];
-    expect(content).toContain('Stream error');
-    expect(content).not.toContain('Connection lost');
+    StreamManager.handleReplayEvent(SESSION, 'cancel', {});
+    expect(wsManager.clearSubscription).toHaveBeenCalledWith(SESSION);
   });
 });

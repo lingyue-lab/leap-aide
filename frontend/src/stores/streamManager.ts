@@ -796,7 +796,7 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
         });
       }
       // Reset frontend subscription tracking — backend stream is done; the
-      // outgoing unsubscribe_replay below frees the slot (sentinel has not run yet).
+      // outgoing unsubscribe_replay below frees the slot (sentinel may not have run yet).
       wsManager.clearSubscription(sessionId);
       break;
     }
@@ -836,7 +836,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
 
     case 'error': {
       _dismissCompressing(sessionId);
-      const errMsg = typeof data?.message === 'string' && data.message ? data.message : 'Stream error';
+      const rawMsg = typeof data?.message === 'string' ? data.message.trim() : '';
+      const errMsg = rawMsg || 'Stream error';
       showInfoCard(sessionId, errMsg);
       _sessionStates.set(sessionId, {
         ...s, busy: false, streaming: false, completedAt: Date.now(), error: errMsg,
@@ -864,6 +865,8 @@ export function handleReplayEvent(sessionId: string, event: string, data: any): 
       });
       _notifyImmediate(sessionId);
       window.dispatchEvent(new CustomEvent('bg-stream-done', { detail: { sessionId, streamId: s.streamId } }));
+      // Reset subscription tracking — stream ended via cancel
+      wsManager.clearSubscription(sessionId);
       break;
     }
 

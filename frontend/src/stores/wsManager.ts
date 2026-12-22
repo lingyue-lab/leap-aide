@@ -171,7 +171,7 @@ class WsManager {
   }
 
   /**
-   * Drop a session's subscription when its stream ends (done/no_stream/error).
+   * Drop a session's subscription when its stream ends (done/no_stream/apperror/error/cancel).
    * Delegates to unsubscribeReplay(), so a tracked session now gets a real
    * unsubscribe_replay frame that releases the server-side replay slot
    * immediately instead of waiting for the backend _drain_queue sentinel.
