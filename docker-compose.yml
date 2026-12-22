@@ -56,12 +56,13 @@ services:
       # PEM file (a private root CA) trusted in addition to the system bundle
       # by the GateAura client only, e.g. /home/leap-aide/.certs/rootCA.pem.
       - AGENT_BUS_CA_FILE=${AGENT_BUS_CA_FILE:-}
-      # A2A inbound exposure & GateAura self-registration (issue #171, ADR-004).
+      # A2A inbound & GateAura self-registration (issue #171, ADR-004).
+      # A2A_PUBLIC_URL lives on `edge` only; leap-aide discovers it from edge's Agent Card.
       - AGENT_BUS_A2A_ENABLED=${AGENT_BUS_A2A_ENABLED:-}
       - AGENT_BUS_A2A_AUTO_REGISTER=${AGENT_BUS_A2A_AUTO_REGISTER:-true}
       - AGENT_BUS_A2A_AGENT_NAME=${AGENT_BUS_A2A_AGENT_NAME:-}
       - A2A_PORT=${A2A_PORT:-9900}
-      - A2A_PUBLIC_URL=${A2A_PUBLIC_URL:-}
+      - A2A_BEARER_TOKEN=${A2A_BEARER_TOKEN:-}
       - A2A_TOKEN=${A2A_TOKEN:-}
       - A2A_PEER_TOKENS=${A2A_PEER_TOKENS:-}
       # Default workspace sits inside the shared `leap-aide-home` volume, so it persists across restarts and image rebuilds; the host reaches it through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.
@@ -144,14 +145,14 @@ services:
       - http_proxy=
       - https_proxy=
       - no_proxy=
-      # Agent Bus / A2A inbound config (issue #171, ADR-004).
-      - AGENT_BUS_BASE_URL=${AGENT_BUS_BASE_URL:-}
-      - AGENT_BUS_TOKEN=${AGENT_BUS_TOKEN:-}
+      # A2A inbound listener config (issue #171, ADR-004).
+      # GateAura management vars (AGENT_BUS_BASE_URL/TOKEN) stay on leap-aide only.
       - AGENT_BUS_A2A_ENABLED=${AGENT_BUS_A2A_ENABLED:-}
-      - AGENT_BUS_A2A_AUTO_REGISTER=${AGENT_BUS_A2A_AUTO_REGISTER:-true}
-      - AGENT_BUS_A2A_AGENT_NAME=${AGENT_BUS_A2A_AGENT_NAME:-}
       - A2A_PORT=${A2A_PORT:-9900}
       - A2A_PUBLIC_URL=${A2A_PUBLIC_URL:-}
+      - A2A_AGENT_NAME=${A2A_AGENT_NAME:-}
+      - A2A_AGENT_DESCRIPTION=${A2A_AGENT_DESCRIPTION:-}
+      - A2A_BEARER_TOKEN=${A2A_BEARER_TOKEN:-}
       - A2A_TOKEN=${A2A_TOKEN:-}
       - A2A_PEER_TOKENS=${A2A_PEER_TOKENS:-}
       # api_server binds inside the container only; no host port is published.

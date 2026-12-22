@@ -25,7 +25,7 @@ def _run_ensure(home: pathlib.Path, extra_env=None):
         '"${AGENT_BUS_A2A_AUTO_REGISTER:-}" '
         '"${A2A_PORT:-}" '
         '"${A2A_HOST:-}" '
-        '"${A2A_TOKEN:-}" '
+        '"${A2A_BEARER_TOKEN:-}" '
         '"${A2A_PEER_TOKENS:-}" '
         '"${AGENT_BUS_A2A_AGENT_NAME:-}"'
     )
@@ -108,7 +108,7 @@ class TestEnsureA2AConfig(unittest.TestCase):
                 {
                     "AGENT_BUS_BASE_URL": "http://bus.example:8790",
                     "AGENT_BUS_TOKEN": "tok-123",
-                    "A2A_TOKEN": "explicit-secret",
+                    "A2A_BEARER_TOKEN": "explicit-secret",
                     "AGENT_BUS_A2A_AGENT_NAME": "leap-prod.01",
                     "A2A_PORT": "9911",
                     "AGENT_BUS_A2A_AUTO_REGISTER": "false",
@@ -125,6 +125,36 @@ class TestEnsureA2AConfig(unittest.TestCase):
 
             cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
             self.assertEqual(cfg["gateway"]["platforms"]["a2a"]["extra"]["port"], 9911)
+
+    def test_edge_enables_with_public_url_without_gateaura_vars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            res = _run_ensure(
+                home,
+                {
+                    "A2A_PUBLIC_URL": "http://192.168.1.202:8791",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = _parse_kv(res.stdout)
+            self.assertEqual(kv["EN"], "true")
+            self.assertEqual(kv["HOST"], "0.0.0.0")
+            self.assertRegex(kv["TOK"], r"^[0-9a-f]{64}$")
+
+    def test_edge_enables_when_shared_token_file_already_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir()
+            existing = "a" * 64
+            tok_file = home / ".a2a_token"
+            tok_file.write_text(existing, encoding="utf-8")
+            os.chmod(tok_file, 0o600)
+            res = _run_ensure(home)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            kv = _parse_kv(res.stdout)
+            self.assertEqual(kv["EN"], "true")
+            self.assertEqual(kv["HOST"], "0.0.0.0")
+            self.assertEqual(kv["TOK"], existing)
 
     def test_explicit_peer_tokens_skips_auto_token_file(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -14,6 +14,7 @@ vi.mock('@/services/api', () => ({
     toolCalls: vi.fn(),
     registerA2A: vi.fn(),
     unregisterA2A: vi.fn(),
+    setA2AAgentToken: vi.fn(),
   },
 }));
 
@@ -172,5 +173,37 @@ describe('GateAuraPanel & GateAuraA2ADetail — A2A agents catalog', () => {
       screen.getByText('http://gateway.corp.local:9900/.well-known/agent-card.json'),
     ).toBeInTheDocument();
     expect(screen.getByText('gateaura.a2a_auth_bearer_set')).toBeInTheDocument();
+  });
+
+  it('auto-opens write-only token input on auth rejection and saves it', async () => {
+    vi.mocked(gateauraService.setA2AAgentToken).mockResolvedValue({
+      ok: true,
+      agentId: 'peer-401',
+      hasLocalToken: true,
+    });
+    useGateAuraStore.setState({
+      a2aAgents: [
+        makeAgent({
+          id: 'peer-401',
+          probe: {
+            state: 'unhealthy',
+            lastCheckedAt: '2026-12-21T00:00:00.000Z',
+            consecutiveFailures: 2,
+            lastError: 'HTTP 401 unauthorized',
+          },
+        }),
+      ],
+      selectedA2AAgentId: 'peer-401',
+    });
+
+    render(<GateAuraA2ADetail />);
+    const input = screen.getByPlaceholderText('gateaura.a2a_local_token_placeholder');
+    expect(input).toHaveAttribute('type', 'password');
+    fireEvent.change(input, { target: { value: 'tok-from-user' } });
+    fireEvent.click(screen.getByRole('button', { name: 'gateaura.a2a_local_token_save' }));
+    await waitFor(() =>
+      expect(gateauraService.setA2AAgentToken).toHaveBeenCalledWith('peer-401', 'tok-from-user'),
+    );
+    expect(screen.getByText('gateaura.a2a_local_token_saved')).toBeInTheDocument();
   });
 });

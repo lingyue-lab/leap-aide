@@ -80,6 +80,7 @@ interface GateAuraState {
   refresh: () => Promise<void>;
   registerA2A: () => Promise<void>;
   unregisterA2A: () => Promise<void>;
+  saveA2AAgentToken: (agentId: string, token: string) => Promise<void>;
   loadToolCalls: (serverId: string, force?: boolean) => Promise<void>;
 }
 
@@ -244,6 +245,24 @@ export const useGateAuraStore = create<GateAuraState>((set, get) => ({
       set({ a2aActionBusy: false, a2aActionError: errorMessage(error) });
     }
     await get().loadSnapshot();
+  },
+
+  saveA2AAgentToken: async (agentId, token) => {
+    set({ a2aActionBusy: true, a2aActionError: null });
+    try {
+      const response = await gateauraService.setA2AAgentToken(agentId, token);
+      set((state) => ({
+        a2aAgents: state.a2aAgents.map((item) =>
+          item.id === agentId
+            ? { ...item, hasLocalToken: response.hasLocalToken }
+            : item,
+        ),
+        a2aActionBusy: false,
+      }));
+    } catch (error) {
+      set({ a2aActionBusy: false, a2aActionError: errorMessage(error) });
+      throw error;
+    }
   },
 
   loadToolCalls: async (serverId, force = false) => {

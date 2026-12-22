@@ -75,12 +75,15 @@ class _A2ABackendTestBase(unittest.TestCase):
             gateaura._events_error = None
             gateaura._targets_fetched_at = None
             gateaura._events_fetched_at = None
+            gateaura._settings_gateway_endpoint = ""
             gateaura._last_snapshot_hash = None
         if hasattr(gateaura, "_reset_a2a_state_for_test"):
             gateaura._reset_a2a_state_for_test()
 
         self.audit_orig = gateaura.AUDIT_FILE
+        self.overrides_orig = gateaura.A2A_AUTH_OVERRIDES_FILE
         gateaura.AUDIT_FILE = self.home / "audit.jsonl"
+        gateaura.A2A_AUTH_OVERRIDES_FILE = self.home / "a2a_auth_overrides.json"
 
         self.bus_requests = []
         self.card_requests = []
@@ -118,6 +121,8 @@ class _A2ABackendTestBase(unittest.TestCase):
                 self._record()
                 if self.path == "/api/v1/mcp-targets":
                     return self._send_json(200, {"items": [{"id": "mcp1", "value": {"mcp": {"host": "http://m:80"}}}]})
+                if self.path == "/api/v1/settings":
+                    return self._send_json(200, {"gatewayEndpoint": "http://192.168.1.200:8788", "probeDryRun": False})
                 if self.path.startswith("/api/v1/events"):
                     return self._send_json(200, {"items": []})
                 if self.path == "/api/v1/a2a-agents":
@@ -188,6 +193,7 @@ class _A2ABackendTestBase(unittest.TestCase):
         self.card_srv.shutdown()
         self.card_srv.server_close()
         gateaura.AUDIT_FILE = self.audit_orig
+        gateaura.A2A_AUTH_OVERRIDES_FILE = self.overrides_orig
         os.environ.clear()
         os.environ.update(self._orig_env)
         self.tmp.cleanup()
@@ -203,6 +209,40 @@ class TestGateAuraA2A(_A2ABackendTestBase):
         self.assertEqual(snap["a2aInbound"]["registrationState"], "failed")
         self.assertEqual(snap["a2aInbound"]["errorCode"], "missing_public_url")
         self.assertNotIn("super-secret-a2a-token-xyz", json.dumps(snap))
+
+    def test_missing_public_url_rejects_internal_fallback_card_url(self):
+        self.card_body = {
+            "name": "Hermes Agent",
+            "version": "1.0.0",
+            "url": "http://edge:9900/",
+            "supportedInterfaces": [{"url": "http://127.0.0.1:9900/"}],
+        }
+        ok = gateaura.register_a2a_now()
+        self.assertFalse(ok)
+        self.assertEqual([r for r in self.bus_requests if r["method"] == "PUT"], [])
+        snap = gateaura.get_snapshot("default")
+        self.assertEqual(snap["a2aInbound"]["errorCode"], "missing_public_url")
+
+    def test_discovers_public_url_from_edge_agent_card_when_env_unset(self):
+        self.card_body = {
+            "name": "Hermes Agent",
+            "version": "1.0.0",
+            "url": "http://192.168.1.202:8791/",
+            "supportedInterfaces": [{"url": "http://192.168.1.202:8791/"}],
+        }
+        ok = gateaura.register_a2a_now()
+        self.assertTrue(ok)
+        puts = [r for r in self.bus_requests if r["method"] == "PUT"]
+        self.assertEqual(len(puts), 1)
+        payload = json.loads(puts[0]["body"])
+        self.assertEqual(payload["url"], "http://192.168.1.202:8791")
+        self.assertEqual(
+            payload["agentCardUrl"],
+            "http://192.168.1.202:8791/.well-known/agent-card.json",
+        )
+        snap = gateaura.get_snapshot("default")
+        self.assertEqual(snap["a2aInbound"]["publicUrl"], "http://192.168.1.202:8791")
+        self.assertEqual(snap["a2aInbound"]["registrationState"], "registered")
 
     def test_register_probes_card_with_public_host_header_and_upserts(self):
         os.environ["A2A_PUBLIC_URL"] = "http://gateway.corp.local:9900"
@@ -314,6 +354,89 @@ class TestGateAuraA2A(_A2ABackendTestBase):
         self.assertTrue(handled2)
         self.assertEqual(h2.status, 200)
         self.assertEqual(h2.json_body()["a2aInbound"]["registrationState"], "unregistered")
+
+    def test_failed_register_route_includes_error_field(self):
+        h = _FakeHandler()
+        handled = gateaura.handle_post(
+            h, urllib.parse.urlsplit("/api/gateaura/a2a/register")
+        )
+        self.assertTrue(handled)
+        self.assertEqual(h.status, 400)
+        body = h.json_body()
+        self.assertFalse(body["ok"])
+        self.assertIn("A2A_PUBLIC_URL", body["error"])
+
+    def test_gateway_url_discovered_from_settings_with_env_override(self):
+        os.environ.pop("AGENT_BUS_GATEWAY_BASE_URL", None)
+        self.assertTrue(gateaura._fetch_settings())
+        self.assertEqual(gateaura._gateway_url(), "http://192.168.1.200:8788/mcp")
+        os.environ["AGENT_BUS_GATEWAY_BASE_URL"] = "http://override.example:9000"
+        self.assertEqual(gateaura._gateway_url(), "http://override.example:9000/mcp")
+
+    def test_uses_valid_agent_card_name_when_explicit_env_unset(self):
+        os.environ.pop("AGENT_BUS_A2A_AGENT_NAME", None)
+        (self.home / ".a2a_agent_id").write_text("leap-aide-fallback1", encoding="utf-8")
+        self.card_body = {
+            "name": "ops-helper",
+            "description": "Production diagnostics helper",
+            "url": "http://192.168.1.202:8791/",
+            "supportedInterfaces": [{"url": "http://192.168.1.202:8791/"}],
+        }
+        self.assertTrue(gateaura.register_a2a_now())
+        puts = [r for r in self.bus_requests if r["method"] == "PUT"]
+        self.assertEqual(puts[0]["path"], "/api/v1/a2a-agents/ops-helper")
+        payload = json.loads(puts[0]["body"])
+        self.assertEqual(payload["description"], "Production diagnostics helper")
+        self.assertEqual(gateaura.get_snapshot("default")["a2aInbound"]["agentName"], "ops-helper")
+        gateaura.stop()
+        deletes = [r for r in self.bus_requests if r["method"] == "DELETE"]
+        self.assertEqual(deletes[0]["path"], "/api/v1/a2a-agents/ops-helper")
+
+    def test_ignores_hostname_derived_card_name_and_falls_back_to_agent_id(self):
+        os.environ.pop("AGENT_BUS_A2A_AGENT_NAME", None)
+        (self.home / ".a2a_agent_id").write_text("leap-aide-deadbeef", encoding="utf-8")
+        self.card_body = {
+            "name": "hermes-03f2aafef1b9",
+            "url": "http://192.168.1.202:8791/",
+            "supportedInterfaces": [{"url": "http://192.168.1.202:8791/"}],
+        }
+        self.assertTrue(gateaura.register_a2a_now())
+        puts = [r for r in self.bus_requests if r["method"] == "PUT"]
+        self.assertEqual(puts[0]["path"], "/api/v1/a2a-agents/leap-aide-deadbeef")
+
+    def test_local_a2a_token_override_is_0600_and_never_leaked(self):
+        self.bus_a2a_items = [
+            {
+                "id": "peer-a",
+                "url": "http://peer-a:9900",
+                "agentCardUrl": "http://peer-a:9900/.well-known/agent-card.json",
+                "auth": {"type": "bearer", "hasToken": True},
+                "probe": {"state": "unhealthy", "lastError": "HTTP 401 unauthorized"},
+            }
+        ]
+        self.assertTrue(gateaura._fetch_a2a_agents())
+
+        h1 = _FakeHandler(json.dumps({"token": "pasted-peer-secret-999"}).encode("utf-8"))
+        self.assertTrue(
+            gateaura.handle_post(h1, urllib.parse.urlsplit("/api/gateaura/a2a/agents/peer-a/token"))
+        )
+        self.assertEqual(h1.status, 200)
+        self.assertTrue(h1.json_body()["hasLocalToken"])
+        self.assertNotIn("pasted-peer-secret-999", h1.wfile.getvalue().decode("utf-8"))
+
+        ov_file = gateaura.A2A_AUTH_OVERRIDES_FILE
+        self.assertEqual(oct(ov_file.stat().st_mode & 0o777), "0o600")
+        snap = gateaura.get_snapshot("default")
+        self.assertTrue(snap["a2aAgents"][0]["hasLocalToken"])
+        self.assertNotIn("pasted-peer-secret-999", json.dumps(snap))
+
+        h2 = _FakeHandler(json.dumps({"token": ""}).encode("utf-8"))
+        self.assertTrue(
+            gateaura.handle_post(h2, urllib.parse.urlsplit("/api/gateaura/a2a/agents/peer-a/token"))
+        )
+        self.assertEqual(h2.status, 200)
+        self.assertFalse(h2.json_body()["hasLocalToken"])
+        self.assertFalse(gateaura.get_snapshot("default")["a2aAgents"][0]["hasLocalToken"])
 
 
 if __name__ == "__main__":

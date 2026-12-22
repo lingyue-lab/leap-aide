@@ -547,6 +547,7 @@ export interface GateAuraA2AAgent {
   agentCardUrl: string;
   description: string;
   auth: GateAuraA2AAuth;
+  hasLocalToken?: boolean;
   card: GateAuraA2ACard | null;
   probe: GateAuraA2AProbe;
   owner: { channel: string; mine: boolean };

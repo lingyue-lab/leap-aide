@@ -468,6 +468,12 @@
     "a2a_auth_bearer_set": "Bearer token configured",
     "a2a_auth_bearer_unset": "Bearer token missing",
     "a2a_auth_none": "None",
+    "a2a_local_token_set": "local override saved",
+    "a2a_local_token_edit": "Set token",
+    "a2a_local_token_clear": "Clear",
+    "a2a_local_token_save": "Save",
+    "a2a_local_token_saved": "Local token saved (write-only).",
+    "a2a_local_token_placeholder": "Paste Bearer token…",
     "a2a_card_summary": "Agent Card summary",
     "a2a_reg_states": {
       "idle": "Not registered",

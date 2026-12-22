@@ -468,6 +468,12 @@
     "a2a_auth_bearer_set": "已配置 Bearer 令牌",
     "a2a_auth_bearer_unset": "缺少 Bearer 令牌",
     "a2a_auth_none": "无",
+    "a2a_local_token_set": "已保存本地覆盖令牌",
+    "a2a_local_token_edit": "设置令牌",
+    "a2a_local_token_clear": "清除",
+    "a2a_local_token_save": "保存",
+    "a2a_local_token_saved": "本地令牌已保存（只写不回显）。",
+    "a2a_local_token_placeholder": "粘贴 Bearer 令牌…",
     "a2a_card_summary": "Agent Card 摘要",
     "a2a_reg_states": {
       "idle": "未注册",

@@ -64,6 +64,9 @@ services:
       - AGENT_BUS_A2A_AGENT_NAME=${AGENT_BUS_A2A_AGENT_NAME:-}
       - A2A_PORT=${A2A_PORT:-9900}
       - A2A_PUBLIC_URL=${A2A_PUBLIC_URL:-}
+      - A2A_AGENT_NAME=${A2A_AGENT_NAME:-}
+      - A2A_AGENT_DESCRIPTION=${A2A_AGENT_DESCRIPTION:-}
+      - A2A_BEARER_TOKEN=${A2A_BEARER_TOKEN:-}
       - A2A_TOKEN=${A2A_TOKEN:-}
       - A2A_PEER_TOKENS=${A2A_PEER_TOKENS:-}
       # Default workspace sits inside the shared `leap-aide-home` volume, so it persists across restarts and image rebuilds; the host reaches it through the container (`podman cp`, the container terminal, or the WebUI's own file tools), not a host directory.

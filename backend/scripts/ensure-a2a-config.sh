@@ -9,9 +9,11 @@
 #   - AGENT_BUS_A2A_AUTO_REGISTER: optional boolean, default true.
 #   - A2A_PORT: optional port, default 9900.
 #   - A2A_HOST: defaults to 0.0.0.0 when enabled so container port mapping works.
-#   - A2A_TOKEN / A2A_PEER_TOKENS: explicit env wins without creating a file.
-#     When neither is set and A2A is enabled, atomically create
-#     $HERMES_HOME/.a2a_token (O_EXCL, 0600, 64 hex chars) and export A2A_TOKEN.
+#   - A2A_BEARER_TOKEN / A2A_PEER_TOKENS (A2A_TOKEN accepted as legacy alias):
+#     explicit env wins without creating a file (A2A_TOKEN is mirrored to
+#     A2A_BEARER_TOKEN so Hermes Agent SDK reads it). When none is set and A2A
+#     is enabled, atomically create $HERMES_HOME/.a2a_token (O_EXCL, 0600, 64
+#     hex chars) and export A2A_BEARER_TOKEN.
 #   - AGENT_BUS_A2A_AGENT_NAME: explicit name is validated against the GateAura
 #     SectionName rule; when unset and enabled, atomically create
 #     $HERMES_HOME/.a2a_agent_id (O_EXCL, 0600, leap-aide-<8 hex>).
@@ -85,7 +87,11 @@ ensure_a2a_config() {
     return 1
   fi
   if [[ -z "$enabled_raw" ]]; then
-    if [[ -n "${AGENT_BUS_BASE_URL:-}" && -n "${AGENT_BUS_TOKEN:-}" ]]; then
+    if [[ -n "${A2A_PUBLIC_URL:-}" || -n "${A2A_BEARER_TOKEN:-}" || -n "${A2A_PEER_TOKENS:-}" || -n "${A2A_TOKEN:-}" ]]; then
+      enabled_raw="true"
+    elif [[ -n "${HERMES_HOME:-}" && -f "${HERMES_HOME}/.a2a_token" ]]; then
+      enabled_raw="true"
+    elif [[ -n "${AGENT_BUS_BASE_URL:-}" && -n "${AGENT_BUS_TOKEN:-}" ]]; then
       enabled_raw="true"
     else
       enabled_raw="false"
@@ -116,12 +122,16 @@ ensure_a2a_config() {
       export A2A_HOST="0.0.0.0"
     fi
 
-    if [[ -z "${A2A_TOKEN:-}" && -z "${A2A_PEER_TOKENS:-}" ]]; then
+    if [[ -z "${A2A_BEARER_TOKEN:-}" && -n "${A2A_TOKEN:-}" ]]; then
+      export A2A_BEARER_TOKEN="${A2A_TOKEN}"
+    fi
+
+    if [[ -z "${A2A_BEARER_TOKEN:-}" && -z "${A2A_PEER_TOKENS:-}" ]]; then
       local tok_val=""
       if ! tok_val="$(_a2a_atomic_file_value "${HERMES_HOME}/.a2a_token" "token")"; then
         return 1
       fi
-      export A2A_TOKEN="$tok_val"
+      export A2A_BEARER_TOKEN="$tok_val"
     fi
 
     if [[ -n "${AGENT_BUS_A2A_AGENT_NAME:-}" ]]; then
