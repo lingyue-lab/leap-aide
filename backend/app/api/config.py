@@ -1595,6 +1595,54 @@ def set_reasoning_effort(effort: str) -> dict:
     return get_reasoning_status()
 
 
+def _config_has_named_custom_provider(config_data: dict, provider_id: str) -> bool:
+    """Return True when *config_data* defines a named-custom entry for *provider_id*.
+
+    Matches the Hermes SDK's ``_get_named_custom_provider`` lookup over
+    ``providers:`` (enabled dict with a non-empty endpoint URL) and legacy
+    ``custom_providers:`` entries, operating directly on the YAML snapshot
+    being persisted so callers holding ``_cfg_lock`` avoid stale globals or
+    cross-file reads.
+    """
+    raw = str(provider_id or "").strip().lower()
+    if not raw or not isinstance(config_data, dict):
+        return False
+    wanted = {raw, raw.replace(" ", "-")}
+
+    providers_cfg = config_data.get("providers")
+    if isinstance(providers_cfg, dict):
+        for ep_name, entry in providers_cfg.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("enabled") is False:
+                continue
+            ep_slug = str(ep_name or "").strip().lower().replace(" ", "-")
+            disp_slug = str(entry.get("name") or "").strip().lower().replace(" ", "-")
+            if ep_slug not in wanted and disp_slug not in wanted:
+                continue
+            base_url = str(
+                entry.get("api") or entry.get("url") or entry.get("base_url") or ""
+            ).strip()
+            if base_url:
+                return True
+
+    entries = config_data.get("custom_providers")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("enabled") is False:
+                continue
+            name = str(entry.get("name") or "").strip()
+            if name and custom_provider_slug(name) in wanted:
+                base_url = str(
+                    entry.get("api") or entry.get("url") or entry.get("base_url") or ""
+                ).strip()
+                if base_url:
+                    return True
+    return False
+
+
 def set_hermes_default_model(model_id: str) -> dict:
     """Persist the Hermes default model in config.yaml and reload runtime config."""
     selected_model = str(model_id or "").strip()
@@ -1626,14 +1674,24 @@ def set_hermes_default_model(model_id: str) -> dict:
         # matcher — see `static/panels.js` (#895).
         persisted_model = str(resolved_model or selected_model).strip()
         persisted_provider = str(resolved_provider or previous_provider or "").strip()
-        # Gateway variant (e.g. xiaomi-token-plan): config.yaml is shared with
-        # the hermes CLI, which raises AuthError for slugs its registry does not
-        # know. Persist the SDK provider slug plus the variant's base_url — the
-        # same shape the CLI already honors for custom base URLs. The WebUI
-        # recovers the variant (and its private key) via
-        # resolve_runtime_for_provider()'s base_url reverse-lookup on each chat.
+        # Keep-rule (issue #159): when config.yaml already defines a named-custom
+        # entry (e.g. `providers.xiaomi-token-plan` with base_url + api_key),
+        # keep the variant slug verbatim instead of squashing it to the base SDK
+        # provider. Standalone Hermes processes (edge gateway / CLI) resolve
+        # `model.provider: xiaomi-token-plan` through `resolve_runtime_provider()`
+        # to that entry's own key and endpoint; squashing to `xiaomi` makes them
+        # send `XIAOMI_API_KEY` to the token-plan endpoint and fail with 401.
+        # When no named-custom entry exists, keep the legacy fallback that
+        # persists the SDK provider slug plus the variant's base_url.
         _variant_parts = resolve_gateway_variant(persisted_provider)
-        if _variant_parts is not None:
+        _keep_named_custom = (
+            _variant_parts is not None
+            and _config_has_named_custom_provider(config_data, persisted_provider)
+        )
+        if _keep_named_custom:
+            # Let providers.<slug>.base_url be the single source of truth.
+            resolved_base_url = ""
+        elif _variant_parts is not None:
             _sdk_provider, _variant_base, _variant_key = _variant_parts
             persisted_provider = _sdk_provider
             if _variant_base:
@@ -1645,6 +1703,8 @@ def set_hermes_default_model(model_id: str) -> dict:
 
         if resolved_base_url:
             model_cfg["base_url"] = str(resolved_base_url).strip().rstrip("/")
+        elif _keep_named_custom:
+            model_cfg.pop("base_url", None)
         elif persisted_provider != previous_provider:
             if persisted_provider == "openai":
                 model_cfg["base_url"] = "https://api.openai.com/v1"

@@ -697,7 +697,8 @@ def test_resolve_runtime_for_provider_empty_hint(_variant_env, monkeypatch):
 
 def test_set_default_model_persists_sdk_slug_for_variant(_variant_env, monkeypatch, tmp_path):
     """config.yaml is shared with the hermes CLI, which rejects unknown
-    provider slugs — a variant default must persist as SDK slug + base_url."""
+    provider slugs — a variant default without a named-custom entry must
+    persist as SDK slug + base_url."""
     import yaml
 
     cfgfile = tmp_path / "config.yaml"
@@ -716,6 +717,77 @@ def test_set_default_model_persists_sdk_slug_for_variant(_variant_env, monkeypat
         assert saved["model"]["provider"] == "xiaomi"
         assert saved["model"]["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
         assert saved["model"]["default"] == "mimo-v2.6-flash"
+    finally:
+        config.cfg.clear()
+        config.cfg.update(old_cfg)
+        config._cfg_mtime = old_mtime
+
+
+def test_set_default_model_keeps_variant_slug_with_named_custom_entry(
+    _variant_env, monkeypatch, tmp_path
+):
+    """When config.yaml defines providers.<variant> with a base_url, keep the
+    variant slug verbatim and drop stale model.base_url so standalone Hermes
+    processes (edge gateway / CLI) resolve the entry's own key and endpoint."""
+    import yaml
+
+    cfgfile = tmp_path / "config.yaml"
+    cfgfile.write_text(
+        "model:\n"
+        "  provider: xiaomi\n"
+        "  base_url: https://token-plan-cn.xiaomimimo.com/v1\n"
+        "  default: mimo-v2.6-flash\n"
+        "providers:\n"
+        "  xiaomi-token-plan:\n"
+        "    base_url: https://token-plan-cn.xiaomimimo.com/v1\n"
+        "    api_key: test-tp-key-not-real\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "_get_config_path", lambda: cfgfile)
+    old_cfg = dict(config.cfg)
+    old_mtime = config._cfg_mtime
+    try:
+        config.reload_config()
+        result = config.set_hermes_default_model("@xiaomi-token-plan:mimo-v2.6-flash")
+        assert result["ok"] is True
+        saved = yaml.safe_load(cfgfile.read_text(encoding="utf-8"))
+        assert saved["model"]["provider"] == "xiaomi-token-plan"
+        assert "base_url" not in saved["model"]
+        assert saved["model"]["default"] == "mimo-v2.6-flash"
+    finally:
+        config.cfg.clear()
+        config.cfg.update(old_cfg)
+        config._cfg_mtime = old_mtime
+
+
+def test_set_default_model_squashes_disabled_named_custom_entry(
+    _variant_env, monkeypatch, tmp_path
+):
+    """A disabled providers.<variant> entry must not activate the keep-rule."""
+    import yaml
+
+    cfgfile = tmp_path / "config.yaml"
+    cfgfile.write_text(
+        "model:\n"
+        "  provider: anthropic\n"
+        "  default: claude-sonnet-4.6\n"
+        "providers:\n"
+        "  xiaomi-token-plan:\n"
+        "    enabled: false\n"
+        "    base_url: https://token-plan-cn.xiaomimimo.com/v1\n"
+        "    api_key: test-tp-key-not-real\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "_get_config_path", lambda: cfgfile)
+    old_cfg = dict(config.cfg)
+    old_mtime = config._cfg_mtime
+    try:
+        config.reload_config()
+        result = config.set_hermes_default_model("@xiaomi-token-plan:mimo-v2.6-flash")
+        assert result["ok"] is True
+        saved = yaml.safe_load(cfgfile.read_text(encoding="utf-8"))
+        assert saved["model"]["provider"] == "xiaomi"
+        assert saved["model"]["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
     finally:
         config.cfg.clear()
         config.cfg.update(old_cfg)
