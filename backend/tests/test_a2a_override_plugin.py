@@ -23,7 +23,10 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
+import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -396,6 +399,12 @@ def _install_sdk_stubs() -> list[str]:
 
     adapter_mod._reply_timeout = _reply_timeout
 
+    def _safe_context_slug(value: str, max_len: int = 96) -> str:
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "")).strip("-._")
+        return (slug or "ctx")[:max_len]
+
+    adapter_mod._safe_context_slug = _safe_context_slug
+
     class _A2AServer(ThreadingHTTPServer):
         daemon_threads = True
 
@@ -444,19 +453,20 @@ def _install_sdk_stubs() -> list[str]:
             req_id = req.get("id")
             method = str(req.get("method", ""))
             params = req.get("params") or {}
+            agent = self.adapter._route_for_path(self.path)["agent"]
             if method in ("SendMessage", "message/send"):
                 self._json(200, self.adapter._rpc_message_send(
-                    req_id, params, identity, v1_response=(method == "SendMessage"),
+                    req_id, params, identity, agent=agent, v1_response=(method == "SendMessage"),
                 ))
                 return
             if method in ("SendStreamingMessage", "message/stream"):
-                self.adapter._rpc_message_stream(self, req_id, params, identity)
+                self.adapter._rpc_message_stream(self, req_id, params, identity, agent=agent)
                 return
             if method in ("GetTask", "tasks/get"):
-                self._json(200, self.adapter._rpc_tasks_get(req_id, params))
+                self._json(200, self.adapter._rpc_tasks_get(req_id, params, agent=agent))
                 return
             if method in ("CancelTask", "tasks/cancel"):
-                self._json(200, self.adapter._rpc_tasks_cancel(req_id, params))
+                self._json(200, self.adapter._rpc_tasks_cancel(req_id, params, agent=agent))
                 return
             self._json(200, protocol_mod.jsonrpc_error(
                 req_id, protocol_mod.ERR_METHOD_NOT_FOUND, f"method not found: {method}",
@@ -469,6 +479,29 @@ def _install_sdk_stubs() -> list[str]:
             self.port = int(os.getenv("A2A_PORT") or extra.get("port", 9900))
             self.host = security_mod.resolve_bind_host()
             self.agent_name = os.getenv("A2A_AGENT_NAME", "").strip() or "hermes-agent"
+            self._active_profile = os.getenv("HERMES_PROFILE", "default") or "default"
+            self._agents: dict[str, dict] = {
+                "": {
+                    "slug": "",
+                    "path": "",
+                    "tenant": "",
+                    "profile": self._active_profile,
+                    "local": True,
+                    "name": self.agent_name,
+                },
+            }
+            for key, val in (extra.get("agents") or {}).items():
+                if isinstance(val, dict):
+                    slug = str(val.get("slug") or key).strip("/")
+                    profile = str(val.get("profile") or slug).strip()
+                    self._agents[slug] = {
+                        "slug": slug,
+                        "path": "/" + str(val.get("path") or slug).strip("/"),
+                        "tenant": str(val.get("tenant") or slug).strip(),
+                        "profile": profile,
+                        "local": bool(val.get("local")) or profile in ("", "default", self._active_profile),
+                        "name": str(val.get("name") or f"Hermes {slug}"),
+                    }
             self._loop = None
             self.tasks = protocol_mod.TaskStore()
             self._turns = protocol_mod.TurnTracker()
@@ -476,6 +509,26 @@ def _install_sdk_stubs() -> list[str]:
             self._pending: dict[str, tuple[str, Future]] = {}
             self._pending_order: dict[str, deque[str]] = {}
             self._pending_lock = threading.Lock()
+
+        def _route_for_path(self, raw_path: str) -> dict:
+            path = (raw_path or "/").split("?", 1)[0] or "/"
+            for agent in sorted(self._agents.values(), key=lambda a: len(a.get("path", "")), reverse=True):
+                prefix = agent.get("path", "") or ""
+                if prefix and (path == prefix or path.startswith(prefix + "/")):
+                    subpath = path[len(prefix):] or "/"
+                    return {"agent": agent, "subpath": subpath}
+            return {"agent": self._agents[""], "subpath": path}
+
+        def _profile_state_db(self, profile: str):
+            home = os.getenv("HERMES_HOME")
+            if not home:
+                return None
+            if not profile or profile == "default":
+                return os.path.join(home, "state.db")
+            return os.path.join(home, "profiles", profile, "state.db")
+
+        def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str):
+            return (f"forwarded:{agent.get('slug')}:{context_id}", protocol_mod.STATE_COMPLETED)
 
         def _add_pending(self, task_id: str, context_id: str) -> Future:
             fut: Future = Future()
@@ -510,10 +563,15 @@ def _install_sdk_stubs() -> list[str]:
             return False
 
         def _prepare_task(self, params: dict, peer: str, agent=None):
+            agent = agent or self._agents[""]
             text = protocol_mod.extract_text(params)
             context_id = protocol_mod.extract_context_id(params) or protocol_mod.new_context_id()
             task_id = protocol_mod.new_task_id()
             rec = self.tasks.create(task_id, context_id, peer)
+            if not agent.get("local", True):
+                reply, state = self._forward_to_profile(agent, peer, context_id, security_mod.wrap_inbound(peer, text))
+                self.tasks.complete(task_id, state, reply)
+                return protocol_mod.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
             fut = self._add_pending(task_id, context_id)
             event = MessageEvent(
                 text=security_mod.wrap_inbound(peer, text),
@@ -577,7 +635,24 @@ def _install_sdk_stubs() -> list[str]:
 
         def _rpc_message_stream(self, handler, req_id, params, peer, agent=None):
             self._sse_headers(handler)
-            _terminal, pending = self._prepare_task(params, peer, agent=agent)
+            terminal, pending = self._prepare_task(params, peer, agent=agent)
+            if terminal is not None:
+                reply = protocol_mod.extract_text(terminal.get("status", {}).get("message", {}) or {})
+                state = terminal["status"]["state"]
+                task_id, context_id = terminal["id"], terminal["contextId"]
+                if reply and state == protocol_mod.STATE_COMPLETED:
+                    self._sse_write(handler, protocol_mod.sse_data(
+                        protocol_mod.artifact_update(task_id, context_id, reply), req_id,
+                    ))
+                    self._sse_write(handler, protocol_mod.sse_data(
+                        protocol_mod.status_update(task_id, context_id, state), req_id,
+                    ))
+                else:
+                    self._sse_write(handler, protocol_mod.sse_data(
+                        protocol_mod.status_update(task_id, context_id, state, reply), req_id,
+                    ))
+                self._sse_write(handler, protocol_mod.sse_done())
+                return
             task_id, context_id = pending["task_id"], pending["context_id"]
             self._sse_write(handler, protocol_mod.sse_data(
                 protocol_mod.stream_task(protocol_mod.build_task(task_id, context_id, protocol_mod.STATE_SUBMITTED)),
@@ -827,10 +902,13 @@ class TestA2ASDKContractSurface(_PluginTestBase):
             "_prepare_task",
             "_await_reply",
             "_finalize_task",
+            "_profile_state_db",
+            "_forward_to_profile",
             "send",
             "on_processing_complete",
         ):
             self.assertTrue(callable(getattr(self.upstream_adapter.A2AAdapter, method)), f"Missing A2AAdapter.{method}")
+        self.assertTrue(callable(getattr(self.upstream_adapter, "_safe_context_slug")), "Missing adapter._safe_context_slug")
 
         self.assertIs(self.upstream_adapter.A2AAdapter.supports_async_delivery, True)
         self.assertIs(self.plugin_adapter_mod.A2AAdapter.supports_async_delivery, False)
@@ -1090,6 +1168,435 @@ class TestA2AHTTPBoundary(_PluginTestBase):
         finally:
             release.set()
             worker.join(timeout=2.0)
+
+
+def _create_state_db(db_path: pathlib.Path, rows: list[dict]) -> None:
+    """Create a minimal Hermes state.db sessions table populated with rows."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT,
+                session_key TEXT,
+                chat_id TEXT,
+                chat_type TEXT,
+                ended_at REAL,
+                title TEXT,
+                started_at REAL
+            )
+            """
+        )
+        for row in rows:
+            con.execute(
+                """
+                INSERT INTO sessions (id, source, session_key, chat_id, chat_type, ended_at, title, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["id"],
+                    row.get("source", "a2a"),
+                    row.get("session_key"),
+                    row.get("chat_id"),
+                    row.get("chat_type", "dm"),
+                    row.get("ended_at"),
+                    row.get("title"),
+                    row.get("started_at", 1.0),
+                ),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+class TestA2AContextValidation(_PluginTestBase):
+    TOKEN = "test-bearer-secret"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = pathlib.Path(self._tmpdir.name)
+        self.default_db = self.tmp_path / "default" / "state.db"
+        self.coder_db = self.tmp_path / "coder" / "state.db"
+        self.worker_db = self.tmp_path / "worker" / "state.db"
+        self._profile_dbs = {
+            "default": str(self.default_db),
+            "": str(self.default_db),
+            "coder": str(self.coder_db),
+            "worker": str(self.worker_db),
+        }
+
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "A2A_BEARER_TOKEN": self.TOKEN,
+                "A2A_HOST": "127.0.0.1",
+                "A2A_AGENT_NAME": "leap-test-agent",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+        self.loop = asyncio.new_event_loop()
+        self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.loop_thread.start()
+
+        cfg = SimpleNamespace(
+            extra={
+                "enabled": True,
+                "agents": {
+                    "worker": {
+                        "slug": "worker",
+                        "path": "/worker",
+                        "profile": "worker",
+                        "local": False,
+                        "name": "Worker Profile",
+                    }
+                },
+            }
+        )
+        self.adapter = self.plugin_adapter_mod.A2AAdapter(cfg)
+        self.adapter._loop = self.loop
+        self.adapter._profile_state_db = lambda profile: self._profile_dbs.get(profile or "default")
+
+        async def _reply(event):
+            await self.adapter.send(
+                chat_id=event.source.chat_id,
+                content=f"ctx:{event.source.chat_id}",
+                metadata={"notify": True},
+            )
+
+        self.adapter._message_handler = _reply
+        self.adapter.handle_message = _reply
+
+        self.server = self.upstream_adapter._A2AServer(
+            ("127.0.0.1", 0),
+            self.upstream_adapter.A2ARequestHandler,
+            self.adapter,
+        )
+        self.port = self.server.server_address[1]
+        self.adapter.port = self.port
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.loop_thread.join(timeout=5)
+        self.loop.close()
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+        super().tearDown()
+
+    def _post_raw(self, payload: dict, path: str = "/") -> tuple[int, str, str]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.TOKEN}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("Content-Type", ""), exc.read().decode("utf-8")
+
+    def _send_payload(
+        self,
+        req_id: int,
+        text: str = "hello",
+        *,
+        method: str = "SendMessage",
+        context_id: str | None = None,
+        top_level_context_id: str | None = None,
+    ) -> dict:
+        message: dict = {
+            "role": "ROLE_USER",
+            "parts": [{"text": text}],
+            "messageId": f"msg-{req_id}",
+        }
+        if context_id is not None:
+            message["contextId"] = context_id
+        params: dict = {"message": message}
+        if top_level_context_id is not None:
+            params["contextId"] = top_level_context_id
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        }
+
+    def _assert_context_not_found(self, req_id: int, context_id: str, status: int, content_type: str, raw: str) -> None:
+        self.assertEqual(status, 200)
+        self.assertTrue(
+            content_type.startswith("application/json"),
+            f"Expected application/json response, got Content-Type={content_type!r}, body={raw!r}",
+        )
+        body = json.loads(raw)
+        self.assertEqual(
+            body,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32053,
+                    "message": "CONTEXT_NOT_FOUND",
+                    "data": {
+                        "reason": "CONTEXT_NOT_FOUND",
+                        "contextId": context_id,
+                    },
+                },
+            },
+        )
+
+    def test_err_context_not_found_constant(self):
+        self.assertEqual(self.plugin_adapter_mod.ERR_CONTEXT_NOT_FOUND, -32053)
+
+    def test_omitted_and_empty_context_create_new_context(self):
+        for idx, kwargs in enumerate(
+            [
+                {},
+                {"context_id": ""},
+                {"top_level_context_id": ""},
+                {"context_id": "", "top_level_context_id": ""},
+            ],
+            start=1,
+        ):
+            status, ctype, raw = self._post_raw(self._send_payload(idx, method="SendMessage", **kwargs))
+            self.assertEqual(status, 200)
+            self.assertTrue(ctype.startswith("application/json"))
+            body = json.loads(raw)
+            self.assertIn("result", body)
+            task = body["result"]["task"]
+            self.assertTrue(task["contextId"])
+            self.assertEqual(task["status"]["state"], self.upstream_protocol.STATE_COMPLETED)
+
+            s_status, s_ctype, s_raw = self._post_raw(
+                self._send_payload(100 + idx, method="SendStreamingMessage", **kwargs)
+            )
+            self.assertEqual(s_status, 200)
+            self.assertTrue(s_ctype.startswith("text/event-stream"))
+            self.assertIn("TASK_STATE_COMPLETED", s_raw)
+
+    def test_explicit_invalid_contexts_return_32053_without_sse_or_task(self):
+        # Populate state.db with cross-platform, ended, and reopened-then-ended rows.
+        _create_state_db(
+            self.default_db,
+            [
+                {
+                    "id": "s-telegram",
+                    "source": "telegram",
+                    "session_key": "agent:main:a2a:dm:ctx-wrong-source",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "s-ended",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-ended",
+                    "ended_at": 200.0,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "s-reopen-old-active",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-reopened-ended",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "s-reopen-new-ended",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-reopened-ended",
+                    "ended_at": 300.0,
+                    "started_at": 20.0,
+                },
+            ],
+        )
+
+        invalid_cases = [
+            "ctx-unknown",
+            "   ",
+            "ctx-wrong-source",
+            "ctx-ended",
+            "ctx-reopened-ended",
+        ]
+        for idx, bad_ctx in enumerate(invalid_cases, start=1):
+            tasks_before, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
+            status, ctype, raw = self._post_raw(
+                self._send_payload(idx, method="SendMessage", context_id=bad_ctx)
+            )
+            self._assert_context_not_found(idx, bad_ctx, status, ctype, raw)
+
+            s_status, s_ctype, s_raw = self._post_raw(
+                self._send_payload(50 + idx, method="SendStreamingMessage", context_id=bad_ctx)
+            )
+            self._assert_context_not_found(50 + idx, bad_ctx, s_status, s_ctype, s_raw)
+            tasks_after, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
+            self.assertEqual(len(tasks_after), len(tasks_before), f"No task should be created for {bad_ctx!r}")
+
+        # Top-level legacy contextId also rejected before SSE headers.
+        t_status, t_ctype, t_raw = self._post_raw(
+            self._send_payload(99, method="SendStreamingMessage", top_level_context_id="ctx-top-missing")
+        )
+        self._assert_context_not_found(99, "ctx-top-missing", t_status, t_ctype, t_raw)
+
+    def test_missing_state_db_returns_32053(self):
+        self.assertFalse(self.default_db.exists())
+        for req_id, method in ((1, "SendMessage"), (2, "SendStreamingMessage")):
+            status, ctype, raw = self._post_raw(
+                self._send_payload(req_id, method=method, context_id="ctx-no-db")
+            )
+            self._assert_context_not_found(req_id, "ctx-no-db", status, ctype, raw)
+
+    def test_valid_active_a2a_context_continues_on_send_and_stream(self):
+        _create_state_db(
+            self.default_db,
+            [
+                {
+                    "id": "s-old-ended",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-active",
+                    "ended_at": 100.0,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "s-new-active",
+                    "source": "A2A",
+                    "session_key": "agent:main:a2a:dm:ctx-active",
+                    "ended_at": None,
+                    "started_at": 20.0,
+                },
+            ],
+        )
+
+        status, ctype, raw = self._post_raw(
+            self._send_payload(1, method="SendMessage", context_id="ctx-active")
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(ctype.startswith("application/json"))
+        body = json.loads(raw)
+        task = body["result"]["task"]
+        self.assertEqual(task["contextId"], "ctx-active")
+        self.assertEqual(task["artifacts"][0]["parts"][0]["text"], "ctx:ctx-active")
+
+        s_status, s_ctype, s_raw = self._post_raw(
+            self._send_payload(2, method="SendStreamingMessage", context_id="ctx-active")
+        )
+        self.assertEqual(s_status, 200)
+        self.assertTrue(s_ctype.startswith("text/event-stream"))
+        self.assertIn("ctx:ctx-active", s_raw)
+
+    def test_named_local_profile_checks_its_session_key_namespace(self):
+        self.adapter._active_profile = "coder"
+        self.adapter._agents[""]["profile"] = "coder"
+        _create_state_db(
+            self.coder_db,
+            [
+                {
+                    "id": "s-main-wrong-ns",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-main-only",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "s-coder-active",
+                    "source": "a2a",
+                    "session_key": "agent:coder:a2a:dm:ctx-coder-ok",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                },
+            ],
+        )
+
+        bad_status, bad_ctype, bad_raw = self._post_raw(
+            self._send_payload(1, method="SendMessage", context_id="ctx-main-only")
+        )
+        self._assert_context_not_found(1, "ctx-main-only", bad_status, bad_ctype, bad_raw)
+
+        ok_status, ok_ctype, ok_raw = self._post_raw(
+            self._send_payload(2, method="SendMessage", context_id="ctx-coder-ok")
+        )
+        self.assertEqual(ok_status, 200)
+        self.assertTrue(ok_ctype.startswith("application/json"))
+        self.assertEqual(json.loads(ok_raw)["result"]["task"]["contextId"], "ctx-coder-ok")
+
+    def test_forwarded_profile_validates_target_state_db_by_title(self):
+        _create_state_db(
+            self.worker_db,
+            [
+                {
+                    "id": "w-valid",
+                    "source": "a2a",
+                    "title": "a2a-worker-ctx.ok-1",
+                    "ended_at": None,
+                    "started_at": 20.0,
+                },
+                {
+                    "id": "w-wrong-source",
+                    "source": "cli",
+                    "title": "a2a-worker-ctx-cli",
+                    "ended_at": None,
+                    "started_at": 20.0,
+                },
+                {
+                    "id": "w-old-active",
+                    "source": "a2a",
+                    "title": "a2a-worker-ctx-ended",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                },
+                {
+                    "id": "w-new-ended",
+                    "source": "a2a",
+                    "title": "a2a-worker-ctx-ended",
+                    "ended_at": 250.0,
+                    "started_at": 20.0,
+                },
+            ],
+        )
+
+        forward_calls: list[str] = []
+
+        def _fake_forward(agent, peer, context_id, framed_text):
+            forward_calls.append(context_id)
+            return (f"worker-reply:{context_id}", self.upstream_protocol.STATE_COMPLETED)
+
+        with mock.patch.object(self.adapter, "_forward_to_profile", side_effect=_fake_forward):
+            for idx, bad_ctx in enumerate(("ctx-missing", "ctx-cli", "ctx-ended", "   "), start=1):
+                status, ctype, raw = self._post_raw(
+                    self._send_payload(idx, method="SendMessage", context_id=bad_ctx),
+                    path="/worker",
+                )
+                self._assert_context_not_found(idx, bad_ctx, status, ctype, raw)
+
+                s_status, s_ctype, s_raw = self._post_raw(
+                    self._send_payload(50 + idx, method="SendStreamingMessage", context_id=bad_ctx),
+                    path="/worker",
+                )
+                self._assert_context_not_found(50 + idx, bad_ctx, s_status, s_ctype, s_raw)
+
+            self.assertEqual(forward_calls, [])
+
+            # Special character gets sanitized via _safe_context_slug -> "ctx.ok-1".
+            ok_status, ok_ctype, ok_raw = self._post_raw(
+                self._send_payload(100, method="SendMessage", context_id="ctx.ok/1"),
+                path="/worker",
+            )
+            self.assertEqual(ok_status, 200)
+            self.assertTrue(ok_ctype.startswith("application/json"))
+            task = json.loads(ok_raw)["result"]["task"]
+            self.assertEqual(task["contextId"], "ctx.ok/1")
+            self.assertEqual(task["artifacts"][0]["parts"][0]["text"], "worker-reply:ctx.ok/1")
+            self.assertEqual(forward_calls, ["ctx.ok/1"])
 
 
 if __name__ == "__main__":
