@@ -46,6 +46,8 @@ services:
       # size), which kills delegated subagents mid-generation on slow long
       # outputs. 600s matches the SDK's own reasoning-model floor.
       - HERMES_API_CALL_STALE_TIMEOUT=600
+      # Global browser desktop (Xvfb/Chromium); set to 0 for low-memory headless deployments.
+      - HERMES_GLOBAL_DESKTOP=${HERMES_GLOBAL_DESKTOP:-1}
       - HERMES_WEBUI_PASSWORD=lingyue-lab
       # Agent Bus (GateAura) integration. Leave empty to disable.
       - AGENT_BUS_BASE_URL=${AGENT_BUS_BASE_URL:-}
@@ -155,6 +157,10 @@ services:
       - A2A_BEARER_TOKEN=${A2A_BEARER_TOKEN:-}
       - A2A_TOKEN=${A2A_TOKEN:-}
       - A2A_PEER_TOKENS=${A2A_PEER_TOKENS:-}
+      # Optional A2A v1.0 turn limit (empty = SDK/plugin default 5; 0 = unlimited)
+      # and reply timeout in seconds (empty = default 300) (issue #175, ADR-005).
+      - A2A_MAX_PINGPONG_TURNS=${A2A_MAX_PINGPONG_TURNS:-}
+      - A2A_REPLY_TIMEOUT=${A2A_REPLY_TIMEOUT:-}
       # api_server binds inside the container only; no host port is published.
       # The leap-aide container reaches it as `edge` on the compose network
       # with the same API_SERVER_KEY/API_SERVER_PORT (issue #159 §9).
