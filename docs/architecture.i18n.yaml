@@ -72,3 +72,6 @@
 /leapaide-architecture-guide/architecture-decision-records-adr/adr-004-scoped-a2a-agent-self-registration-into-gateaura-while-mcp-targets-stay-read-only:
   en: a3bbec523f195302
   zh: 72c2debcdc48c8f8
+/leapaide-architecture-guide/architecture-decision-records-adr/adr-005-thin-a2a-override-plugin-for-synchronous-subagents-strict-context-validation-and-configurable-turn-limits:
+  en: 1e7dd5bf4044690c
+  zh: a4e5ebb5f339ffcc

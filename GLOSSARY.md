@@ -75,3 +75,7 @@ The A2A server endpoint exposed by LeapAide's own gateway process so Agent Gatew
 ## Self-Registration
 
 LeapAide registering, updating, and deregistering its own A2A Agent entry in GateAura automatically according to its lifecycle. It never modifies MCP targets or A2A agents owned by other instances.
+
+## A2A Context
+
+A durable conversation boundary for A2A Inbound requests, identified by a caller-visible context id. Omitting the id starts a new context; supplying an explicit id resumes only an active context and fails with a context-not-found error when missing or expired.

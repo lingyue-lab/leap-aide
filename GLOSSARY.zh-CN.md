@@ -75,3 +75,7 @@ LeapAide 本地记录的 Agent Bus 网关 ensure 尝试及其阶段。
 ## 自注册
 
 LeapAide 按自身生命周期在 GateAura 中自动注册、更新和注销自己对应的 A2A Agent 条目。它从不修改 MCP target 或归属其他实例的 A2A agent。
+
+## A2A 上下文
+
+A2A 入站请求的持久化会话边界，由调用方可见的 context id 标识。省略该 id 表示开启新上下文；显式传入该 id 仅允许续聊仍处于活动状态的上下文，若不存在或已失效则返回上下文不存在错误。
