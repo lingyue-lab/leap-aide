@@ -567,6 +567,24 @@ def _install_sdk_stubs() -> list[str]:
             text = protocol_mod.extract_text(params)
             context_id = protocol_mod.extract_context_id(params) or protocol_mod.new_context_id()
             task_id = protocol_mod.new_task_id()
+
+            # Mirror upstream anti-loop turn check (plugins/platforms/a2a/adapter.py:709-722).
+            turn = self._turns.track(context_id)
+            if turn > protocol_mod.max_pingpong_turns():
+                rec = self.tasks.create(task_id, context_id, peer)
+                self.tasks.complete(task_id, protocol_mod.STATE_REJECTED, "")
+                return protocol_mod.build_task(
+                    task_id,
+                    context_id,
+                    protocol_mod.STATE_REJECTED,
+                    (
+                        f"Anti-loop protection: context {context_id} exceeded "
+                        f"{protocol_mod.max_pingpong_turns()} turns. Start a new context or "
+                        f"increase A2A_MAX_PINGPONG_TURNS."
+                    ),
+                    created_at=rec["created_iso"],
+                ), None
+
             rec = self.tasks.create(task_id, context_id, peer)
             if not agent.get("local", True):
                 reply, state = self._forward_to_profile(agent, peer, context_id, security_mod.wrap_inbound(peer, text))
@@ -952,6 +970,8 @@ class TestA2AHTTPBoundary(_PluginTestBase):
 
     def setUp(self) -> None:
         super().setUp()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.state_db = pathlib.Path(self._tmpdir.name) / "state.db"
         self._env_patch = mock.patch.dict(
             os.environ,
             {
@@ -969,6 +989,7 @@ class TestA2AHTTPBoundary(_PluginTestBase):
 
         self.adapter = self.plugin_adapter_mod.A2AAdapter(SimpleNamespace(extra={"enabled": True}))
         self.adapter._loop = self.loop
+        self.adapter._profile_state_db = lambda _profile: str(self.state_db)
         self.handler_hook = self._default_reply_handler
 
         async def _dispatch(event):
@@ -994,7 +1015,23 @@ class TestA2AHTTPBoundary(_PluginTestBase):
         self.loop_thread.join(timeout=5)
         self.loop.close()
         self._env_patch.stop()
+        self._tmpdir.cleanup()
         super().tearDown()
+
+    def _seed_context(self, context_id: str) -> None:
+        """Seed an active A2A session row so T2 strict context validation accepts context_id."""
+        _create_state_db(
+            self.state_db,
+            [
+                {
+                    "id": f"sess-{uuid.uuid4().hex}",
+                    "source": "a2a",
+                    "session_key": f"agent:main:a2a:dm:{context_id}",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                }
+            ],
+        )
 
     async def _default_reply_handler(self, event):
         await self.adapter.send(
@@ -1024,18 +1061,25 @@ class TestA2AHTTPBoundary(_PluginTestBase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
-    def _send_message_payload(self, req_id: int, text: str, method: str = "SendMessage") -> dict:
+    def _send_message_payload(
+        self,
+        req_id: int,
+        text: str,
+        method: str = "SendMessage",
+        context_id: str | None = None,
+    ) -> dict:
+        message = {
+            "role": "ROLE_USER",
+            "parts": [{"text": text}],
+            "messageId": f"msg-{req_id}",
+        }
+        if context_id is not None:
+            message["contextId"] = context_id
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "method": method,
-            "params": {
-                "message": {
-                    "role": "ROLE_USER",
-                    "parts": [{"text": text}],
-                    "messageId": f"msg-{req_id}",
-                }
-            },
+            "params": {"message": message},
         }
 
     def test_adapter_disables_async_delivery(self):
@@ -1168,6 +1212,183 @@ class TestA2AHTTPBoundary(_PluginTestBase):
         finally:
             release.set()
             worker.join(timeout=2.0)
+
+    def test_pingpong_turns_zero_allows_more_than_25_turns(self):
+        context_id = "ctx-unlimited-turns"
+        self._seed_context(context_id)
+        with mock.patch.dict(os.environ, {"A2A_MAX_PINGPONG_TURNS": "0"}, clear=False):
+            for turn in range(1, 28):
+                status, body = self._post_jsonrpc(
+                    self._send_message_payload(100 + turn, f"turn-{turn}", context_id=context_id),
+                )
+                self.assertEqual(status, 200)
+                task = body["result"]["task"]
+                self.assertEqual(
+                    task["status"]["state"],
+                    self.upstream_protocol.STATE_COMPLETED,
+                    f"Turn {turn} was unexpectedly non-completed: {task}",
+                )
+
+    def test_pingpong_turns_positive_above_20_enforces_exact_cap(self):
+        context_id = "ctx-cap-25"
+        self._seed_context(context_id)
+        with mock.patch.dict(os.environ, {"A2A_MAX_PINGPONG_TURNS": "25"}, clear=False):
+            for turn in range(1, 26):
+                status, body = self._post_jsonrpc(
+                    self._send_message_payload(200 + turn, f"turn-{turn}", context_id=context_id),
+                )
+                self.assertEqual(status, 200)
+                task = body["result"]["task"]
+                self.assertEqual(
+                    task["status"]["state"],
+                    self.upstream_protocol.STATE_COMPLETED,
+                    f"Turn {turn} should succeed under cap 25: {task}",
+                )
+
+            status, body = self._post_jsonrpc(
+                self._send_message_payload(226, "turn-26", context_id=context_id),
+            )
+            self.assertEqual(status, 200)
+            task = body["result"]["task"]
+            self.assertEqual(task["status"]["state"], self.upstream_protocol.STATE_REJECTED)
+            reason = self.upstream_protocol.extract_text(task["status"]["message"])
+            self.assertIn("25 turns", reason)
+
+    def test_pingpong_turns_unset_invalid_and_negative_default_to_5(self):
+        cases = [
+            ("unset", None),
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("non-integer", "not-a-number"),
+            ("float", "3.5"),
+            ("negative", "-3"),
+        ]
+        for idx, (label, raw_value) in enumerate(cases):
+            with self.subTest(case=label, value=raw_value):
+                context_id = f"ctx-default-{label}"
+                self._seed_context(context_id)
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    if raw_value is None:
+                        os.environ.pop("A2A_MAX_PINGPONG_TURNS", None)
+                    else:
+                        os.environ["A2A_MAX_PINGPONG_TURNS"] = raw_value
+
+                    for turn in range(1, 6):
+                        status, body = self._post_jsonrpc(
+                            self._send_message_payload(
+                                300 + idx * 10 + turn, f"turn-{turn}", context_id=context_id,
+                            ),
+                        )
+                        self.assertEqual(status, 200)
+                        task = body["result"]["task"]
+                        self.assertEqual(
+                            task["status"]["state"],
+                            self.upstream_protocol.STATE_COMPLETED,
+                            f"[{label}] Turn {turn} should succeed under default 5: {task}",
+                        )
+
+                    status, body = self._post_jsonrpc(
+                        self._send_message_payload(
+                            300 + idx * 10 + 6, "turn-6", context_id=context_id,
+                        ),
+                    )
+                    self.assertEqual(status, 200)
+                    task = body["result"]["task"]
+                    self.assertEqual(task["status"]["state"], self.upstream_protocol.STATE_REJECTED)
+                    reason = self.upstream_protocol.extract_text(task["status"]["message"])
+                    self.assertIn("5 turns", reason)
+
+    def test_pingpong_turns_counts_initial_generated_context_id(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("A2A_MAX_PINGPONG_TURNS", None)
+            status, body = self._post_jsonrpc(self._send_message_payload(401, "turn-1"))
+            self.assertEqual(status, 200)
+            first_task = body["result"]["task"]
+            self.assertEqual(first_task["status"]["state"], self.upstream_protocol.STATE_COMPLETED)
+            context_id = first_task["contextId"]
+            # Simulate session creation performed by the real gateway for turn 1.
+            self._seed_context(context_id)
+
+            for turn in range(2, 6):
+                status, body = self._post_jsonrpc(
+                    self._send_message_payload(400 + turn, f"turn-{turn}", context_id=context_id),
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body["result"]["task"]["status"]["state"],
+                    self.upstream_protocol.STATE_COMPLETED,
+                )
+
+            status, body = self._post_jsonrpc(
+                self._send_message_payload(406, "turn-6", context_id=context_id),
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                body["result"]["task"]["status"]["state"],
+                self.upstream_protocol.STATE_REJECTED,
+            )
+
+    def test_pingpong_turns_reset_on_cancel_task(self):
+        started = threading.Event()
+        release = threading.Event()
+        captured: list[tuple[str, str]] = []
+
+        async def _blocking_once(event):
+            if not captured:
+                captured.append((event.message_id, event.source.chat_id))
+                started.set()
+                await asyncio.to_thread(release.wait, 5.0)
+                return
+            await self._default_reply_handler(event)
+
+        self.handler_hook = _blocking_once
+        context_id = "ctx-reset-on-cancel"
+        self._seed_context(context_id)
+        with mock.patch.dict(os.environ, {"A2A_MAX_PINGPONG_TURNS": "2"}, clear=False):
+            # Consume turn 1 in a request we cancel.
+            worker = threading.Thread(
+                target=lambda: self._post_jsonrpc(
+                    self._send_message_payload(501, "turn-1", context_id=context_id),
+                ),
+                daemon=True,
+            )
+            worker.start()
+            try:
+                self.assertTrue(started.wait(timeout=3.0), "Handler did not start")
+                task_id = captured[0][0]
+                cancel_status, cancel_body = self._post_jsonrpc({
+                    "jsonrpc": "2.0",
+                    "id": 502,
+                    "method": "CancelTask",
+                    "params": {"id": task_id},
+                })
+                self.assertEqual(cancel_status, 200)
+                self.assertEqual(cancel_body["result"]["status"]["state"], self.upstream_protocol.STATE_CANCELED)
+                worker.join(timeout=3.0)
+                self.assertFalse(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(timeout=2.0)
+
+            # Turn count was reset by CancelTask, so 2 fresh turns must succeed.
+            for turn in (1, 2):
+                status, body = self._post_jsonrpc(
+                    self._send_message_payload(510 + turn, f"fresh-{turn}", context_id=context_id),
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body["result"]["task"]["status"]["state"],
+                    self.upstream_protocol.STATE_COMPLETED,
+                )
+
+            status, body = self._post_jsonrpc(
+                self._send_message_payload(513, "fresh-3", context_id=context_id),
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                body["result"]["task"]["status"]["state"],
+                self.upstream_protocol.STATE_REJECTED,
+            )
 
 
 def _create_state_db(db_path: pathlib.Path, rows: list[dict]) -> None:
@@ -1428,25 +1649,31 @@ class TestA2AContextValidation(_PluginTestBase):
             "ctx-ended",
             "ctx-reopened-ended",
         ]
-        for idx, bad_ctx in enumerate(invalid_cases, start=1):
-            tasks_before, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
-            status, ctype, raw = self._post_raw(
-                self._send_payload(idx, method="SendMessage", context_id=bad_ctx)
-            )
-            self._assert_context_not_found(idx, bad_ctx, status, ctype, raw)
+        with mock.patch.object(
+            self.adapter._pingpong_turns,
+            "track",
+            wraps=self.adapter._pingpong_turns.track,
+        ) as track_mock:
+            for idx, bad_ctx in enumerate(invalid_cases, start=1):
+                tasks_before, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
+                status, ctype, raw = self._post_raw(
+                    self._send_payload(idx, method="SendMessage", context_id=bad_ctx)
+                )
+                self._assert_context_not_found(idx, bad_ctx, status, ctype, raw)
 
-            s_status, s_ctype, s_raw = self._post_raw(
-                self._send_payload(50 + idx, method="SendStreamingMessage", context_id=bad_ctx)
-            )
-            self._assert_context_not_found(50 + idx, bad_ctx, s_status, s_ctype, s_raw)
-            tasks_after, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
-            self.assertEqual(len(tasks_after), len(tasks_before), f"No task should be created for {bad_ctx!r}")
+                s_status, s_ctype, s_raw = self._post_raw(
+                    self._send_payload(50 + idx, method="SendStreamingMessage", context_id=bad_ctx)
+                )
+                self._assert_context_not_found(50 + idx, bad_ctx, s_status, s_ctype, s_raw)
+                tasks_after, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
+                self.assertEqual(len(tasks_after), len(tasks_before), f"No task should be created for {bad_ctx!r}")
 
-        # Top-level legacy contextId also rejected before SSE headers.
-        t_status, t_ctype, t_raw = self._post_raw(
-            self._send_payload(99, method="SendStreamingMessage", top_level_context_id="ctx-top-missing")
-        )
-        self._assert_context_not_found(99, "ctx-top-missing", t_status, t_ctype, t_raw)
+            # Top-level legacy contextId also rejected before SSE headers.
+            t_status, t_ctype, t_raw = self._post_raw(
+                self._send_payload(99, method="SendStreamingMessage", top_level_context_id="ctx-top-missing")
+            )
+            self._assert_context_not_found(99, "ctx-top-missing", t_status, t_ctype, t_raw)
+            track_mock.assert_not_called()
 
     def test_missing_state_db_returns_32053(self):
         self.assertFalse(self.default_db.exists())
