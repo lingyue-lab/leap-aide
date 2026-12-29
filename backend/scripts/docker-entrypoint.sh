@@ -420,26 +420,133 @@ if [ -d /app/skills ]; then
   sudo env HERMES_HOME="$HERMES_HOME" bash /app/backend/scripts/install-skills.sh \
     --source /app/skills || echo "!! WARNING: install-skills.sh failed (continuing)"
 fi
-# LeapAide-managed default plugins (issue #79): merge the image seed's
-# plugins/ tree into $HERMES_HOME/plugins. The seed copy above skips existing
-# top-level entries, so an upgrade volume with its own plugins/ dir would
-# never receive the image's plugins — this runs on every boot instead.
+# LeapAide-managed default plugins (issue #79, #175): merge the image seed's
+# plugins/ tree and optional workspace overlay (/app/backend/plugins) into one
+# temporary source directory before invoking install-plugins.sh once. Never
+# call install-plugins.sh twice against separate --source dirs: its prune pass
+# removes managed plugins absent from the second source. The seed copy above
+# skips existing top-level entries, so an upgrade volume keeps its old
+# plugins/ and config.yaml — this merge runs on every boot instead.
 # Idempotent; respects user-owned (unmanaged) dirs. Same sudo-env pattern as
 # install-skills.sh above (sudo resets the environment).
-if [ -d "$_seed/plugins" ]; then
-  echo "-- Installing LeapAide-managed plugins from $_seed/plugins"
-  sudo env HERMES_HOME="$HERMES_HOME" bash /app/backend/scripts/install-plugins.sh \
-    --source "$_seed/plugins" || echo "!! WARNING: install-plugins.sh failed (continuing)"
-fi
-# plugins.enabled merge: the seed config carries the build-time enabled list,
-# but an upgrade volume keeps its own config.yaml (seed copy never overwrites
-# existing entries) — append the missing names so the copied plugins actually
-# load. Preserves every user entry; rewrites the file only when changed.
-if [ -f "$_seed/config.yaml" ]; then
-  sudo python3 /app/backend/scripts/merge_plugins_config.py \
-    "$_seed/config.yaml" "$HERMES_HOME/config.yaml" \
-    || echo "!! WARNING: merge_plugins_config.py failed (continuing)"
-fi
+_sync_managed_plugins() {
+  local seed_dir="$1"
+  local app_plugins_dir="$2"
+  local hermes_home="$3"
+  local install_script="${4:-/app/backend/scripts/install-plugins.sh}"
+  local merge_script="${5:-/app/backend/scripts/merge_plugins_config.py}"
+  local use_sudo="${6:-1}"
+  local -a priv=()
+  [ "$use_sudo" = "1" ] && priv=(sudo)
+
+  local seed_plugins="${seed_dir}/plugins"
+  local seed_config="${seed_dir}/config.yaml"
+  local has_seed_plugins=0
+  local has_app_plugins=0
+  [ -d "$seed_plugins" ] && has_seed_plugins=1
+  [ -d "$app_plugins_dir" ] && has_app_plugins=1
+
+  if [ "$has_seed_plugins" = "1" ] || [ "$has_app_plugins" = "1" ]; then
+    local merged_plugins=""
+    merged_plugins="$(mktemp -d)" || return 1
+    local _src_entry="" _src_dir="" _require_manifest="" _p="" _name="" _stage_rc=0
+    for _src_entry in "0:${seed_plugins}" "1:${app_plugins_dir}"; do
+      _require_manifest="${_src_entry%%:*}"
+      _src_dir="${_src_entry#*:}"
+      [ -d "$_src_dir" ] || continue
+      for _p in "$_src_dir"/*/; do
+        [ -d "$_p" ] || continue
+        _name=$(basename "$_p")
+        case "$_name" in __pycache__) continue ;; esac
+        if [ "$_require_manifest" = "1" ] && [ ! -f "${_p%/}/plugin.yaml" ]; then
+          continue
+        fi
+        ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins/$_name"
+        ${priv[@]+"${priv[@]}"} cp -a "${_p%/}" "$merged_plugins/$_name" \
+          || { _stage_rc=1; break 2; }
+      done
+    done
+    if [ "$_stage_rc" -ne 0 ]; then
+      ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins"
+      return 1
+    fi
+    echo "-- Installing LeapAide-managed plugins from unified source (seed=${seed_plugins}, overlay=${app_plugins_dir})"
+    ${priv[@]+"${priv[@]}"} env HERMES_HOME="$hermes_home" bash "$install_script" \
+      --source "$merged_plugins" || echo "!! WARNING: install-plugins.sh failed (continuing)"
+    ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins"
+  fi
+
+  # plugins.enabled merge: the seed config carries the build-time enabled list,
+  # but an upgrade volume keeps its own config.yaml (and a debug container may
+  # run against an older image seed whose config.yaml predates a2a-platform).
+  # Stage a temporary merged seed config when an overlay dir is present so
+  # workspace plugins with plugin.yaml are enabled via merge_plugins_config.py
+  # without mutating the image seed or rewriting an up-to-date config.yaml.
+  local merge_seed="$seed_config"
+  local tmp_seed_cfg=""
+  if [ "$has_app_plugins" = "1" ] && [ -f "$merge_script" ]; then
+    tmp_seed_cfg="$(mktemp)" || return 1
+    if ${priv[@]+"${priv[@]}"} python3 - "$seed_config" "$app_plugins_dir" "$tmp_seed_cfg" "$merge_script" <<'PYEOF'
+import importlib.util
+import pathlib
+import sys
+import yaml
+
+seed_path = pathlib.Path(sys.argv[1])
+overlay_dir = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[3])
+merge_script = pathlib.Path(sys.argv[4])
+
+spec = importlib.util.spec_from_file_location("merge_plugins_config", merge_script)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load {merge_script}")
+merge_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(merge_mod)
+
+seed_enabled = merge_mod._enabled_list(merge_mod._load(str(seed_path))) or []
+enabled = list(dict.fromkeys(seed_enabled))
+
+if overlay_dir.is_dir():
+    for entry in sorted(overlay_dir.iterdir()):
+        if (
+            entry.is_dir()
+            and not entry.name.startswith(".")
+            and entry.name != "__pycache__"
+            and (entry / "plugin.yaml").is_file()
+            and entry.name not in enabled
+        ):
+            enabled.append(entry.name)
+
+out_path.write_text(
+    yaml.safe_dump(
+        {"plugins": {"enabled": enabled}},
+        default_flow_style=False,
+        sort_keys=False,
+        allow_unicode=True,
+    ),
+    encoding="utf-8",
+)
+PYEOF
+    then
+      merge_seed="$tmp_seed_cfg"
+    else
+      ${priv[@]+"${priv[@]}"} rm -f "$tmp_seed_cfg"
+      tmp_seed_cfg=""
+    fi
+  fi
+  if [ -f "$merge_seed" ]; then
+    ${priv[@]+"${priv[@]}"} python3 "$merge_script" \
+      "$merge_seed" "$hermes_home/config.yaml" \
+      || echo "!! WARNING: merge_plugins_config.py failed (continuing)"
+  fi
+  if [ -n "$tmp_seed_cfg" ]; then
+    ${priv[@]+"${priv[@]}"} rm -f "$tmp_seed_cfg"
+  fi
+}
+
+_app_plugins="${LEAP_AIDE_PLUGINS_DIR:-/app/backend/plugins}"
+_sync_managed_plugins "$_seed" "$_app_plugins" "$HERMES_HOME" \
+  || echo "!! WARNING: _sync_managed_plugins failed (continuing)"
 # Credential hygiene on the runtime copy (the seed .env is world-readable so
 # the cicd stage can import env_loader without root; the runtime copy must not be).
 [ -f "$HERMES_HOME/.env" ] && sudo chmod 600 "$HERMES_HOME/.env"

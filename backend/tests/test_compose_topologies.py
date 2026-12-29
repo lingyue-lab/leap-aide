@@ -42,10 +42,17 @@ def test_both_topologies_define_leap_aide_service():
 def test_sidecar_leap_aide_env_superset_of_mono():
     mono = _load("docker-compose.mono.yml")["services"]["leap-aide"]
     side = _load("docker-compose.yml")["services"]["leap-aide"]
-    # A2A_PUBLIC_URL, A2A_AGENT_NAME, and A2A_AGENT_DESCRIPTION belong solely
-    # to the gateway container (`edge` in sidecar topology); sidecar leap-aide
-    # discovers them from edge's Agent Card.
-    gateway_only = {"A2A_PUBLIC_URL", "A2A_AGENT_NAME", "A2A_AGENT_DESCRIPTION"}
+    # A2A_PUBLIC_URL, A2A_AGENT_NAME, A2A_AGENT_DESCRIPTION,
+    # A2A_MAX_PINGPONG_TURNS, and A2A_REPLY_TIMEOUT belong solely to the
+    # gateway container (`edge` in sidecar topology); sidecar leap-aide
+    # discovers the agent card from edge and never handles inbound A2A turns.
+    gateway_only = {
+        "A2A_PUBLIC_URL",
+        "A2A_AGENT_NAME",
+        "A2A_AGENT_DESCRIPTION",
+        "A2A_MAX_PINGPONG_TURNS",
+        "A2A_REPLY_TIMEOUT",
+    }
     missing = _env_keys(mono) - _env_keys(side) - gateway_only
     assert not missing, f"sidecar leap-aide env missing mono keys: {sorted(missing)}"
     # Value pin (R2): a flip to edge would ship a second cron executor
@@ -98,9 +105,12 @@ def test_mono_publishes_a2a_port_without_8642():
 
 
 def test_a2a_env_contract_is_present_in_both_topologies():
-    mono_env = _env_keys(_load("docker-compose.mono.yml")["services"]["leap-aide"])
-    side_web_env = _env_keys(_load("docker-compose.yml")["services"]["leap-aide"])
-    side_edge_env = _env_keys(_load("docker-compose.yml")["services"]["edge"])
+    mono_svc = _load("docker-compose.mono.yml")["services"]["leap-aide"]
+    side_web_svc = _load("docker-compose.yml")["services"]["leap-aide"]
+    side_edge_svc = _load("docker-compose.yml")["services"]["edge"]
+    mono_env = _env_keys(mono_svc)
+    side_web_env = _env_keys(side_web_svc)
+    side_edge_env = _env_keys(side_edge_svc)
     side_webui_required = {
         "AGENT_BUS_A2A_ENABLED",
         "AGENT_BUS_A2A_AUTO_REGISTER",
@@ -110,7 +120,15 @@ def test_a2a_env_contract_is_present_in_both_topologies():
         "A2A_TOKEN",
         "A2A_PEER_TOKENS",
     }
-    mono_required = side_webui_required | {"A2A_PUBLIC_URL", "A2A_AGENT_NAME", "A2A_AGENT_DESCRIPTION"}
+    gateway_a2a_passthrough = {
+        "A2A_MAX_PINGPONG_TURNS": "${A2A_MAX_PINGPONG_TURNS:-}",
+        "A2A_REPLY_TIMEOUT": "${A2A_REPLY_TIMEOUT:-}",
+    }
+    mono_required = (
+        side_webui_required
+        | {"A2A_PUBLIC_URL", "A2A_AGENT_NAME", "A2A_AGENT_DESCRIPTION"}
+        | set(gateway_a2a_passthrough)
+    )
     edge_required = {
         "AGENT_BUS_A2A_ENABLED",
         "A2A_PORT",
@@ -120,13 +138,27 @@ def test_a2a_env_contract_is_present_in_both_topologies():
         "A2A_BEARER_TOKEN",
         "A2A_TOKEN",
         "A2A_PEER_TOKENS",
-    }
+    } | set(gateway_a2a_passthrough)
     assert mono_required <= mono_env
     assert side_webui_required <= side_web_env
     assert "A2A_PUBLIC_URL" not in side_web_env
+    assert "A2A_MAX_PINGPONG_TURNS" not in side_web_env
+    assert "A2A_REPLY_TIMEOUT" not in side_web_env
     assert edge_required <= side_edge_env
     assert "AGENT_BUS_BASE_URL" not in side_edge_env
     assert "AGENT_BUS_TOKEN" not in side_edge_env
+    mono_map = _env_map(mono_svc)
+    edge_map = _env_map(side_edge_svc)
+    for key, expected in gateway_a2a_passthrough.items():
+        assert mono_map[key] == expected, f"mono {key} must be {expected}"
+        assert edge_map[key] == expected, f"edge {key} must be {expected}"
+
+
+def test_global_desktop_env_defaults_to_enabled_in_both_topologies():
+    mono_map = _env_map(_load("docker-compose.mono.yml")["services"]["leap-aide"])
+    side_map = _env_map(_load("docker-compose.yml")["services"]["leap-aide"])
+    assert mono_map.get("HERMES_GLOBAL_DESKTOP") == "${HERMES_GLOBAL_DESKTOP:-1}"
+    assert side_map.get("HERMES_GLOBAL_DESKTOP") == "${HERMES_GLOBAL_DESKTOP:-1}"
 
 
 def test_every_service_mounts_the_shared_named_volume():

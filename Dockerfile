@@ -1122,6 +1122,17 @@ RUN set -e; \
         echo "=== $_docs: $(ls "$_docs" | wc -l) discovery documents left"; \
     done
 
+# Seed LeapAide's A2A override plugin (issue #175) into the hermes state seed
+# after the SDK install/prune layers so plugin updates stay cheap to rebuild.
+# Both `testing` (FROM sdk) and `runtime` (COPY --from=sdk) inherit it.
+COPY backend/plugins/a2a-platform /var/lib/leap-aide/hermes-seed/plugins/a2a-platform
+RUN set -e; \
+    _seed_tmp=$(mktemp); \
+    trap 'rm -f "$_seed_tmp"' EXIT; \
+    printf 'plugins:\n  enabled:\n    - a2a-platform\n' > "$_seed_tmp"; \
+    python3 /app/backend/scripts/merge_plugins_config.py \
+        "$_seed_tmp" /var/lib/leap-aide/hermes-seed/config.yaml
+
 # ---- testing: test + build image -------------------------------------------
 FROM sdk AS testing
 

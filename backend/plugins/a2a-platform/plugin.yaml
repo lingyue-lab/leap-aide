@@ -1,0 +1,58 @@
+name: a2a-platform
+label: A2A
+kind: platform
+version: 1.0.0
+description: >
+  LeapAide thin override wrapper around the bundled Hermes A2A (Agent-to-Agent)
+  v1.0 platform plugin. Reuses the bundled outbound tools and inbound adapter
+  without modifying /usr/local/lib/hermes-agent, and forces synchronous
+  subagent delivery so delegated tasks complete within the single A2A HTTP/SSE
+  turn.
+
+  Pure stdlib transport (http.server + urllib) — no a2a-sdk dependency required.
+author: LeapAide
+# Re-declare outbound client tools so discovery matches the bundled plugin.
+provides_tools:
+  - a2a_discover
+  - a2a_call
+  - a2a_list
+  - a2a_history
+  - a2a_orchestrate
+requires_env: []
+optional_env:
+  - name: A2A_PEER_TOKENS
+    description: "Per-peer bearer tokens ('alice:tok1,bob:tok2'). Each remote agent gets its own credential; the matched name is the authenticated identity used for rate limiting, trust, and audit."
+    prompt: "A2A per-peer tokens (name:token, comma-separated; or empty)"
+    password: true
+  - name: A2A_BEARER_TOKEN
+    description: "Shared bearer token for inbound A2A calls (identity falls back to caller IP). With no token of any kind => bind to 127.0.0.1 only (no remote access)."
+    prompt: "A2A shared bearer token (or empty for localhost-only)"
+    password: true
+  - name: A2A_HOST
+    description: "Inbound bind host. Upstream defaults to 127.0.0.1; LeapAide's container bootstrap (ensure-a2a-config.sh) defaults it to 0.0.0.0 when A2A is enabled (still constrained to 127.0.0.1 if no bearer token is configured)."
+    prompt: "A2A bind host (default 127.0.0.1)"
+    password: false
+  - name: A2A_PORT
+    description: "Inbound A2A server port (default 9900)."
+    prompt: "A2A port (default 9900)"
+    password: false
+  - name: A2A_AGENT_NAME
+    description: "Name advertised on this agent's Agent Card (default: hostname-derived)."
+    prompt: "A2A agent name"
+    password: false
+  - name: A2A_ALLOW_ALL_USERS
+    description: "Allow any authenticated A2A peer to reach the agent (dev only)."
+    prompt: "Allow all A2A peers? (true/false)"
+    password: false
+  - name: A2A_HOME_CHANNEL
+    description: "Task/context id used as the cron / notification delivery target for deliver=a2a."
+    prompt: "A2A home channel (or empty)"
+    password: false
+  - name: A2A_MAX_PINGPONG_TURNS
+    description: "Maximum inbound turns per A2A context before anti-loop rejection (default 5; 0 = unlimited; positive integer N = cap at N)."
+    prompt: "A2A max ping-pong turns (default 5; 0 = unlimited)"
+    password: false
+  - name: A2A_REPLY_TIMEOUT
+    description: "Seconds to wait for the agent to answer an inbound A2A task (default 300)."
+    prompt: "A2A reply timeout in seconds (default 300)"
+    password: false
