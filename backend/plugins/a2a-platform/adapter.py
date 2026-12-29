@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 from typing import Any, Optional
+import urllib.parse
 
 from plugins.platforms.a2a import adapter as _upstream_adapter
 from plugins.platforms.a2a import protocol as _upstream_protocol
@@ -64,11 +65,12 @@ def _query_session_active(db_path: Optional[str], query: str, param: str) -> boo
         return False
     con = None
     try:
-        con = sqlite3.connect(db_path, timeout=5)
+        uri = f"file:{urllib.parse.quote(db_path)}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=5)
         row = con.execute(query, (param,)).fetchone()
         return row is not None and row[0] is None
     except Exception:
-        logger.debug("A2A override: failed to validate context in %s", db_path, exc_info=True)
+        logger.warning("A2A override: failed to validate context in %s", db_path, exc_info=True)
         return False
     finally:
         if con is not None:
@@ -141,8 +143,8 @@ class A2AAdapter(_upstream_adapter.A2AAdapter):
 
     def __init__(self, config: Any, **kwargs: Any) -> None:
         super().__init__(config, **kwargs)
-        self._pingpong_turns = self._turns
-        self._turns = _PassThroughTurnTracker(self._pingpong_turns)
+        self._real_turns = self._turns
+        self._turns = _PassThroughTurnTracker(self._real_turns)
 
     def _is_valid_context(self, context_id: str, agent: Optional[dict] = None) -> bool:
         """Validate an explicit non-empty A2A contextId against state.db."""
@@ -232,7 +234,7 @@ class A2AAdapter(_upstream_adapter.A2AAdapter):
             max_turns,
         )
         task_id = _upstream_protocol.new_task_id()
-        scope = self._scope_for_agent(agent) if hasattr(self, "_scope_for_agent") else ()
+        scope = self._scope_for_agent(agent)
         rec = self.tasks.create(task_id, context_id, peer, *scope)
         self.tasks.complete(task_id, _upstream_protocol.STATE_REJECTED, "")
         return _upstream_protocol.build_task(
@@ -263,7 +265,7 @@ class A2AAdapter(_upstream_adapter.A2AAdapter):
             params["contextId"] = context_id
 
         if max_turns > 0:
-            turn = self._pingpong_turns.track(context_id)
+            turn = self._real_turns.track(context_id)
             if turn > max_turns:
                 return self._reject_for_turn_limit(context_id, peer, turn, max_turns, agent), None
 

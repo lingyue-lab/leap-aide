@@ -527,6 +527,10 @@ def _install_sdk_stubs() -> list[str]:
                 return os.path.join(home, "state.db")
             return os.path.join(home, "profiles", profile, "state.db")
 
+        def _scope_for_agent(self, agent=None):
+            resolved = agent or self._agents[""]
+            return (str(resolved.get("slug") or ""), str(resolved.get("tenant") or ""))
+
         def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str):
             return (f"forwarded:{agent.get('slug')}:{context_id}", protocol_mod.STATE_COMPLETED)
 
@@ -921,6 +925,7 @@ class TestA2ASDKContractSurface(_PluginTestBase):
             "_await_reply",
             "_finalize_task",
             "_profile_state_db",
+            "_scope_for_agent",
             "_forward_to_profile",
             "send",
             "on_processing_complete",
@@ -1216,7 +1221,11 @@ class TestA2AHTTPBoundary(_PluginTestBase):
     def test_pingpong_turns_zero_allows_more_than_25_turns(self):
         context_id = "ctx-unlimited-turns"
         self._seed_context(context_id)
-        with mock.patch.dict(os.environ, {"A2A_MAX_PINGPONG_TURNS": "0"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"A2A_MAX_PINGPONG_TURNS": "0", "A2A_RATE_LIMIT": "1000"},
+            clear=False,
+        ):
             for turn in range(1, 28):
                 status, body = self._post_jsonrpc(
                     self._send_message_payload(100 + turn, f"turn-{turn}", context_id=context_id),
@@ -1232,7 +1241,11 @@ class TestA2AHTTPBoundary(_PluginTestBase):
     def test_pingpong_turns_positive_above_20_enforces_exact_cap(self):
         context_id = "ctx-cap-25"
         self._seed_context(context_id)
-        with mock.patch.dict(os.environ, {"A2A_MAX_PINGPONG_TURNS": "25"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"A2A_MAX_PINGPONG_TURNS": "25", "A2A_RATE_LIMIT": "1000"},
+            clear=False,
+        ):
             for turn in range(1, 26):
                 status, body = self._post_jsonrpc(
                     self._send_message_payload(200 + turn, f"turn-{turn}", context_id=context_id),
@@ -1650,9 +1663,9 @@ class TestA2AContextValidation(_PluginTestBase):
             "ctx-reopened-ended",
         ]
         with mock.patch.object(
-            self.adapter._pingpong_turns,
+            self.adapter._real_turns,
             "track",
-            wraps=self.adapter._pingpong_turns.track,
+            wraps=self.adapter._real_turns.track,
         ) as track_mock:
             for idx, bad_ctx in enumerate(invalid_cases, start=1):
                 tasks_before, _ = self.adapter.tasks.list() if hasattr(self.adapter.tasks, "list") else ([], 0)
@@ -1682,6 +1695,40 @@ class TestA2AContextValidation(_PluginTestBase):
                 self._send_payload(req_id, method=method, context_id="ctx-no-db")
             )
             self._assert_context_not_found(req_id, "ctx-no-db", status, ctype, raw)
+
+    def test_query_session_active_opens_state_db_read_only(self):
+        ro_db = self.tmp_path / "dir with space#1" / "state.db"
+        _create_state_db(
+            ro_db,
+            [
+                {
+                    "id": "s-ro",
+                    "source": "a2a",
+                    "session_key": "agent:main:a2a:dm:ctx-ro",
+                    "ended_at": None,
+                    "started_at": 10.0,
+                }
+            ],
+        )
+        os.chmod(ro_db, 0o444)
+        try:
+            with mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect_mock:
+                self.assertTrue(
+                    self.plugin_adapter_mod._query_session_active(
+                        str(ro_db),
+                        self.plugin_adapter_mod._LOCAL_SESSION_QUERY,
+                        "agent:main:a2a:dm:ctx-ro",
+                    )
+                )
+            connect_mock.assert_called_once()
+            args, kwargs = connect_mock.call_args
+            self.assertTrue(args[0].startswith("file:"), args[0])
+            self.assertTrue(args[0].endswith("?mode=ro"), args[0])
+            self.assertIn("dir%20with%20space%231", args[0])
+            self.assertTrue(kwargs.get("uri"))
+            self.assertEqual(kwargs.get("timeout"), 5)
+        finally:
+            os.chmod(ro_db, 0o644)
 
     def test_valid_active_a2a_context_continues_on_send_and_stream(self):
         _create_state_db(

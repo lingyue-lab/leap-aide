@@ -449,24 +449,26 @@ _sync_managed_plugins() {
   if [ "$has_seed_plugins" = "1" ] || [ "$has_app_plugins" = "1" ]; then
     local merged_plugins=""
     merged_plugins="$(mktemp -d)" || return 1
-    local _p="" _name=""
-    if [ "$has_seed_plugins" = "1" ]; then
-      for _p in "$seed_plugins"/*/; do
-        [ -d "$_p" ] || continue
-        _name=$(basename "$_p")
-        ${priv[@]+"${priv[@]}"} cp -a "${_p%/}" "$merged_plugins/$_name" \
-          || { ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins"; return 1; }
-      done
-    fi
-    if [ "$has_app_plugins" = "1" ]; then
-      for _p in "$app_plugins_dir"/*/; do
+    local _src_entry="" _src_dir="" _require_manifest="" _p="" _name="" _stage_rc=0
+    for _src_entry in "0:${seed_plugins}" "1:${app_plugins_dir}"; do
+      _require_manifest="${_src_entry%%:*}"
+      _src_dir="${_src_entry#*:}"
+      [ -d "$_src_dir" ] || continue
+      for _p in "$_src_dir"/*/; do
         [ -d "$_p" ] || continue
         _name=$(basename "$_p")
         case "$_name" in __pycache__) continue ;; esac
+        if [ "$_require_manifest" = "1" ] && [ ! -f "${_p%/}/plugin.yaml" ]; then
+          continue
+        fi
         ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins/$_name"
         ${priv[@]+"${priv[@]}"} cp -a "${_p%/}" "$merged_plugins/$_name" \
-          || { ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins"; return 1; }
+          || { _stage_rc=1; break 2; }
       done
+    done
+    if [ "$_stage_rc" -ne 0 ]; then
+      ${priv[@]+"${priv[@]}"} rm -rf "$merged_plugins"
+      return 1
     fi
     echo "-- Installing LeapAide-managed plugins from unified source (seed=${seed_plugins}, overlay=${app_plugins_dir})"
     ${priv[@]+"${priv[@]}"} env HERMES_HOME="$hermes_home" bash "$install_script" \
@@ -482,9 +484,10 @@ _sync_managed_plugins() {
   # without mutating the image seed or rewriting an up-to-date config.yaml.
   local merge_seed="$seed_config"
   local tmp_seed_cfg=""
-  if [ "$has_app_plugins" = "1" ]; then
+  if [ "$has_app_plugins" = "1" ] && [ -f "$merge_script" ]; then
     tmp_seed_cfg="$(mktemp)" || return 1
-    if python3 - "$seed_config" "$app_plugins_dir" "$tmp_seed_cfg" <<'PYEOF'
+    if ${priv[@]+"${priv[@]}"} python3 - "$seed_config" "$app_plugins_dir" "$tmp_seed_cfg" "$merge_script" <<'PYEOF'
+import importlib.util
 import pathlib
 import sys
 import yaml
@@ -492,16 +495,16 @@ import yaml
 seed_path = pathlib.Path(sys.argv[1])
 overlay_dir = pathlib.Path(sys.argv[2])
 out_path = pathlib.Path(sys.argv[3])
+merge_script = pathlib.Path(sys.argv[4])
 
-enabled = []
-if seed_path.is_file():
-    data = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
-        plugins = data.get("plugins")
-        if isinstance(plugins, dict) and isinstance(plugins.get("enabled"), list):
-            for item in plugins["enabled"]:
-                if item not in enabled:
-                    enabled.append(item)
+spec = importlib.util.spec_from_file_location("merge_plugins_config", merge_script)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load {merge_script}")
+merge_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(merge_mod)
+
+seed_enabled = merge_mod._enabled_list(merge_mod._load(str(seed_path))) or []
+enabled = list(dict.fromkeys(seed_enabled))
 
 if overlay_dir.is_dir():
     for entry in sorted(overlay_dir.iterdir()):
@@ -527,7 +530,7 @@ PYEOF
     then
       merge_seed="$tmp_seed_cfg"
     else
-      rm -f "$tmp_seed_cfg"
+      ${priv[@]+"${priv[@]}"} rm -f "$tmp_seed_cfg"
       tmp_seed_cfg=""
     fi
   fi
@@ -537,7 +540,7 @@ PYEOF
       || echo "!! WARNING: merge_plugins_config.py failed (continuing)"
   fi
   if [ -n "$tmp_seed_cfg" ]; then
-    rm -f "$tmp_seed_cfg"
+    ${priv[@]+"${priv[@]}"} rm -f "$tmp_seed_cfg"
   fi
 }
 

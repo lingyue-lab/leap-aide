@@ -29,7 +29,7 @@ optional_env:
     prompt: "A2A shared bearer token (or empty for localhost-only)"
     password: true
   - name: A2A_HOST
-    description: "Inbound bind host. Defaults to 127.0.0.1; only widens to 0.0.0.0 when a bearer token is set AND you opt in here."
+    description: "Inbound bind host. Upstream defaults to 127.0.0.1; LeapAide's container bootstrap (ensure-a2a-config.sh) defaults it to 0.0.0.0 when A2A is enabled (still constrained to 127.0.0.1 if no bearer token is configured)."
     prompt: "A2A bind host (default 127.0.0.1)"
     password: false
   - name: A2A_PORT

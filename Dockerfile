@@ -1126,7 +1126,12 @@ RUN set -e; \
 # after the SDK install/prune layers so plugin updates stay cheap to rebuild.
 # Both `testing` (FROM sdk) and `runtime` (COPY --from=sdk) inherit it.
 COPY backend/plugins/a2a-platform /var/lib/leap-aide/hermes-seed/plugins/a2a-platform
-RUN python3 -c "import pathlib, yaml; p = pathlib.Path('/var/lib/leap-aide/hermes-seed/config.yaml'); d = yaml.safe_load(p.read_text(encoding='utf-8')) if p.exists() else {}; d = {} if d is None else d; assert isinstance(d, dict), f'{p}: top level must be a mapping'; pl = d.get('plugins'); pl = {} if not isinstance(pl, dict) else pl; d['plugins'] = pl; en = pl.get('enabled'); en = [] if en is None else en; assert isinstance(en, list), f'{p}: plugins.enabled must be a list'; 'a2a-platform' in en or (en.append('a2a-platform'), pl.__setitem__('enabled', en), p.parent.mkdir(parents=True, exist_ok=True), p.write_text(yaml.safe_dump(d, default_flow_style=False, sort_keys=False, allow_unicode=True), encoding='utf-8'))"
+RUN set -e; \
+    _seed_tmp=$(mktemp); \
+    trap 'rm -f "$_seed_tmp"' EXIT; \
+    printf 'plugins:\n  enabled:\n    - a2a-platform\n' > "$_seed_tmp"; \
+    python3 /app/backend/scripts/merge_plugins_config.py \
+        "$_seed_tmp" /var/lib/leap-aide/hermes-seed/config.yaml
 
 # ---- testing: test + build image -------------------------------------------
 FROM sdk AS testing

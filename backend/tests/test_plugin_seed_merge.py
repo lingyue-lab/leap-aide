@@ -371,16 +371,17 @@ def _make_plugin(root: Path, name: str, body: str = "", extra_files=None) -> Pat
     return plugin
 
 
-def _extract_dockerfile_seed_enable_cmd() -> str:
-    """Return the python3 -c command from Dockerfile that enables a2a-platform."""
+def _extract_dockerfile_seed_enable_block() -> str:
+    """Return the Dockerfile RUN block that merges a2a-platform via merge_plugins_config.py."""
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
     pattern = (
-        r'RUN python3 -c "([^"]*hermes-seed/config\.yaml[^"]*a2a-platform[^"]*)"'
+        r"COPY backend/plugins/a2a-platform /var/lib/leap-aide/hermes-seed/plugins/a2a-platform\n"
+        r"RUN (.*?hermes-seed/config\.yaml)"
     )
-    match = re.search(pattern, dockerfile)
+    match = re.search(pattern, dockerfile, re.DOTALL)
     assert match, (
         "Dockerfile must enable a2a-platform in "
-        "/var/lib/leap-aide/hermes-seed/config.yaml via python3 -c"
+        "/var/lib/leap-aide/hermes-seed/config.yaml via merge_plugins_config.py"
     )
     return match.group(1)
 
@@ -400,7 +401,10 @@ class TestA2APluginSeedPackaging(unittest.TestCase):
         testing_pos = dockerfile.index("FROM sdk AS testing")
         self.assertLess(dockerfile.index(copy_line), testing_pos)
 
-        snippet = _extract_dockerfile_seed_enable_cmd()
+        run_block = _extract_dockerfile_seed_enable_block()
+        self.assertIn("/app/backend/scripts/merge_plugins_config.py", run_block)
+        self.assertIn("a2a-platform", run_block)
+        self.assertNotIn("python3 -c", run_block)
         with tempfile.TemporaryDirectory() as td:
             seed_cfg = Path(td) / "config.yaml"
             seed_cfg.write_text(
@@ -414,11 +418,13 @@ class TestA2APluginSeedPackaging(unittest.TestCase):
                 "    - legacy\n",
                 encoding="utf-8",
             )
-            patched = snippet.replace(
-                "/var/lib/leap-aide/hermes-seed/config.yaml", str(seed_cfg)
+            cmd = (
+                run_block.replace("\\\n", " ")
+                .replace("/app/backend/scripts/merge_plugins_config.py", str(MERGE_CONFIG))
+                .replace("/var/lib/leap-aide/hermes-seed/config.yaml", str(seed_cfg))
             )
             proc = subprocess.run(
-                [sys.executable, "-c", patched],
+                ["sh", "-c", cmd],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -436,7 +442,7 @@ class TestA2APluginSeedPackaging(unittest.TestCase):
             # Repeat run must be idempotent and byte-stable.
             before = seed_cfg.read_bytes()
             proc2 = subprocess.run(
-                [sys.executable, "-c", patched],
+                ["sh", "-c", cmd],
                 capture_output=True,
                 text=True,
                 timeout=30,
